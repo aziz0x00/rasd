@@ -6,13 +6,14 @@ A small recorder runs in the background and keeps years of history. You can ask 
 computer is doing now, or what it was doing at nine in the evening on a day last year, and get an
 answer per app instead of per process.
 
-So far it has recording, grouping by app, network use per app, and history, with plain text
-output. The full-screen interface and the log of what is new come later.
+It has a full-screen interface with Vim-style keys, and plain text output for scripts. The log of
+what is new comes later.
 
 ## Try it
 
 ```sh
 cargo install --path .
+rasd                        # the full-screen interface; press ? for its keys
 rasd now                    # what each app is using
 rasd apps                   # which app each process was given to, and why
 
@@ -43,6 +44,35 @@ rasd net 2025-11-14 21      # the same for that hour, for the last 90 days
 This needs Linux 5.19 or later with BTF, which the usual distributions have. To undo it, run
 `sudo systemctl disable --now rasd-net@$USER`.
 
+## The interface
+
+| Page | |
+|---|---|
+| Now | every app, what it uses, and its last 24 hours as a heat map |
+| Usage | what used the most over a day, a week, a month, a year or all time |
+| History | a calendar of the year; pick any hour, and every page shows it |
+
+`j` `k` move, `enter` opens an app and `esc` goes back. `[` `]` step through the hours, and `t` goes
+to a time in words, like `last fri 21`. `:` goes to anything by name. The mouse works too.
+Percentages are of the whole computer, while `rasd now` counts one thread as 100%.
+
+Settings are optional. `,` changes them, and keeps them in `~/.config/rasd/config.toml`:
+
+```toml
+theme = "nord"     # rasd, paper, gruvbox, catppuccin, nord or tokyo-night
+meters = true      # the four charts on top
+heat = true        # the last 24 hours of each app
+panels = false     # what is below the apps
+timeline = true    # all of time, along the bottom
+```
+
+To try it without waiting for a history of your own, make one up:
+
+```sh
+cargo run --release --example demo -- /tmp/rasd-demo
+RASD_DIR=/tmp/rasd-demo rasd
+```
+
 ## What it costs
 
 | | |
@@ -50,8 +80,10 @@ This needs Linux 5.19 or later with BTF, which the usual distributions have. To 
 | Memory | 3 MB, plus 4 KB per process inside the kernel, and up to 20 MB for a moment when it rewrites a finished file |
 | Processor | about 0.4% of one thread with 490 processes, and 0.5% during a Rust build |
 | Disk | about 70 MB for 20 years |
+| The interface, while open | about 1.3% of one thread and 4 to 8 MB with three years of history |
 
-Memory and processor use were measured on a 4-thread cloud machine. The disk figure comes from
+The recorder was measured on a 4-thread cloud machine, and the interface on a laptop with 12 threads
+and 470 processes. The disk figure comes from
 `cargo run --release --example size`, which makes up 20 years of noisy data for a computer that is
 never off.
 

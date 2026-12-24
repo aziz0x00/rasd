@@ -36,6 +36,37 @@ pub fn format(ts: i64) -> String {
     )
 }
 
+/// A moment in local time. Weekdays count from Monday, which is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Local {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub weekday: i64,
+}
+
+pub fn local(ts: i64) -> Local {
+    let t = broken_down(ts);
+    let [month, day, hour, minute, second, weekday] =
+        [t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, (t.tm_wday + 6) % 7].map(i64::from);
+    Local { year: t.tm_year as i64 + 1900, month, day, hour, minute, second, weekday }
+}
+
+/// The start of an hour in local time. Days and hours past the end of a month or day carry over,
+/// so `day - 1` is always yesterday, also when the clocks change.
+pub fn at(year: i64, month: i64, day: i64, hour: i64) -> i64 {
+    // SAFETY: an all-zero `tm` is valid, and mktime only reads and normalizes it.
+    unsafe {
+        let mut t: libc::tm = std::mem::zeroed();
+        (t.tm_year, t.tm_mon, t.tm_mday) = (year as i32 - 1900, month as i32 - 1, day as i32);
+        (t.tm_hour, t.tm_isdst) = (hour as i32, -1);
+        libc::mktime(&mut t)
+    }
+}
+
 fn broken_down(ts: i64) -> libc::tm {
     // SAFETY: both pointers are valid, and an all-zero `tm` is a valid value.
     unsafe {

@@ -75,6 +75,11 @@ pub struct Assigned<'a> {
     pub cgroup: &'a str,
     pub app: &'a str,
     pub via: app::Via,
+    /// When it started, and the time it has used, both in clock ticks.
+    pub start: u64,
+    pub ticks: u64,
+    /// KiB, without what is counted for the processes that it shares it with.
+    pub mem_kib: u64,
 }
 
 impl Sampler {
@@ -113,6 +118,9 @@ impl Sampler {
             cgroup: &p.info.cgroup,
             app: &p.app,
             via: p.via,
+            start: p.stat.start,
+            ticks: p.stat.time,
+            mem_kib: p.mem_kib.saturating_sub(p.shared_kib),
         })
     }
 

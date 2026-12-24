@@ -1,4 +1,4 @@
-//! The command people type. For now it prints plain text; the full-screen interface comes later.
+//! The command people type: the full-screen interface, or plain text for one question.
 
 use rasd::app::Via;
 use rasd::codec;
@@ -7,15 +7,18 @@ use rasd::net::log;
 use rasd::row::*;
 use rasd::sample::Sampler;
 use rasd::store::{HOURS, MINUTES, Store, TALKS, TIERS, default_dir};
-use rasd::time;
+use rasd::units::{bytes, kib, percent};
+use rasd::{time, ui};
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::thread::sleep;
 use std::time::Duration;
 
 const HELP: &str = "\
-Usage: rasd <command>
+Usage: rasd [command]
+
+  rasd alone opens the full-screen interface. Press ? there for its keys.
 
   now                    What each app is using
   at <date> [hour[:min]] What each app used then, such as: rasd at 2025-11-14 21
@@ -37,6 +40,9 @@ fn main() {
         ["net", when @ ..] => net_at(&mut out, &when.join(" ")),
         ["apps"] => apps(&mut out),
         ["status"] => status(&mut out),
+        [] if io::stdin().is_terminal() && io::stdout().is_terminal() => {
+            store().and_then(|s| Ok(ui::run(s)?))
+        }
         [] | ["help" | "-h" | "--help"] => {
             out.push_str(HELP);
             Ok(())
@@ -289,23 +295,4 @@ fn status(out: &mut String) -> Done {
         out.push('\n');
     }
     Ok(())
-}
-
-fn percent(v: u64) -> String {
-    format!("{:.1}%", v as f64 / 100.0)
-}
-
-fn kib(v: u64) -> String {
-    bytes(v.saturating_mul(1024))
-}
-
-fn bytes(v: u64) -> String {
-    let mut n = v as f64;
-    for unit in ["B", "KB", "MB", "GB"] {
-        if n < 1000.0 {
-            return if unit == "B" || n >= 100.0 { format!("{n:.0} {unit}") } else { format!("{n:.1} {unit}") };
-        }
-        n /= 1024.0;
-    }
-    format!("{n:.1} TB")
 }
