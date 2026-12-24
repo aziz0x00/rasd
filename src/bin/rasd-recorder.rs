@@ -1,0 +1,59 @@
+//! The background half of Rasd: looks at the system once a second and keeps the history.
+
+use rasd::sample::Sampler;
+use rasd::store::{Recorder, Store, default_dir};
+use rasd::time;
+use std::error::Error;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    if std::env::args().len() > 1 {
+        println!("Records system use until stopped. Set RASD_DIR to choose where.");
+        return Ok(());
+    }
+    let handler = stop as extern "C" fn(libc::c_int);
+    // SAFETY: the handler only stores to an atomic, and `action` is fully initialized.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handler as libc::sighandler_t;
+        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+        // Let the kernel group this wake-up with others, which saves battery.
+        libc::prctl(libc::PR_SET_TIMERSLACK, 50_000_000 as libc::c_ulong);
+    }
+
+    let dir = default_dir().ok_or("no home directory; set RASD_DIR")?;
+    let mut recorder = Recorder::open(Store::open(&dir), time::now())
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut sampler = Sampler::new()?;
+    let mut complaint = String::new();
+    let mut next = time::awake() + time::to_next_second();
+    while !STOP.load(Ordering::Relaxed) {
+        let wait = next - time::awake();
+        if wait > 0.0 {
+            // std's sleep resumes after a signal, so wait in a call that doesn't.
+            let ms = (wait * 1000.0) as libc::c_int + 1;
+            // SAFETY: no descriptors are passed.
+            unsafe { libc::poll(std::ptr::null_mut(), 0, ms) };
+            continue;
+        }
+        next = time::awake() + time::to_next_second();
+        // A failed look is made up for by the next one, and rows that can't be written wait in
+        // memory. Say so once per problem.
+        if let Err(e) = sampler.sample(time::now()).and_then(|row| recorder.push(row)) {
+            let e = e.to_string();
+            if e != complaint {
+                eprintln!("can't record, will keep trying: {e}");
+                complaint = e;
+            }
+        }
+    }
+    recorder.close()?;
+    Ok(())
+}
