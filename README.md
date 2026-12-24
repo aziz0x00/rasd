@@ -6,8 +6,8 @@ A small recorder runs in the background and keeps years of history. You can ask 
 computer is doing now, or what it was doing at nine in the evening on a day last year, and get an
 answer per app instead of per process.
 
-This is the foundation: recording, grouping by app, and history, with plain text output. The
-full-screen interface, network use per app and the log of what is new come later.
+So far it has recording, grouping by app, network use per app, and history, with plain text
+output. The full-screen interface and the log of what is new come later.
 
 ## Try it
 
@@ -24,13 +24,32 @@ rasd status                 # what is recorded, and its size
 
 It needs no root. Without root, disk use per app is only known for your own processes.
 
+### Network use per app
+
+Only the kernel sees which program sends what, and it takes root to have it keep count. A small
+separate program does that once each time the computer starts, and exits. The recorder and `rasd`
+itself stay without root.
+
+```sh
+# Owned by root, so that nothing running as you can replace a program that root runs.
+sudo install -m 755 ~/.cargo/bin/rasd-net /usr/local/bin/
+sudo cp contrib/rasd-net@.service /etc/systemd/system/
+sudo systemctl enable --now rasd-net@$USER
+
+rasd net                    # how much each app sends and receives, and who it talks to
+rasd net 2025-11-14 21      # the same for that hour, for the last 90 days
+```
+
+This needs Linux 5.19 or later with BTF, which the usual distributions have. To undo it, run
+`sudo systemctl disable --now rasd-net@$USER`.
+
 ## What it costs
 
 | | |
 |---|---|
 | Memory | 3 MB, plus 4 KB per process inside the kernel, and up to 20 MB for a moment when it rewrites a finished file |
 | Processor | about 0.4% of one thread with 490 processes, and 0.5% during a Rust build |
-| Disk | about 55 MB for 20 years |
+| Disk | about 70 MB for 20 years |
 
 Memory and processor use were measured on a 4-thread cloud machine. The disk figure comes from
 `cargo run --release --example size`, which makes up 20 years of noisy data for a computer that is
@@ -51,8 +70,22 @@ can't be tied to an app is shown as such.
 Each hour also keeps its busiest moment and the app behind it. Values are rounded to within 1.6%.
 Files are plain, independent and named by date, so damage to one never affects another.
 
+**Network use.** `rasd-net` loads a few small programs into the kernel (`src/net/kernel.rs`). They
+run when a TCP or UDP system call has sent or received data, and add its size to two small tables,
+one per process and one per process and address. The user named at setup can read those tables, and
+nobody but the kernel can change them. That user sees the traffic of every user and container.
+Only one user at a time can be named.
+
+Counted is what programs send and receive over TCP and UDP. Packet headers, repeated packets, ping
+and traffic within the computer (`127.0.0.1`, `::1`) are left out, so the apps add up to a bit less
+than the network card reports. UDP to the computer's own address on its network, and local UDP
+whose sender a program doesn't ask for, can slip in. Containers and virtual networks count as network. Multipath TCP and
+sending with encryption done by the kernel (kTLS) aren't counted. A connection from outside is only
+recognized if it was accepted after counting began, and only for TCP.
+
 **Privacy.** Only you can read the history. Command arguments are never stored. For scripts, the
-script's file name is.
+script's file name is. Who each app talked to is stored as addresses and ports, without website
+names or contents, and the recorder deletes it after 90 days. The totals per app are kept.
 
 **Memory per app** is what its processes hold for themselves. Shared libraries, files and shared
 memory are left out, and memory shared by forked processes is divided among them. Linux only allows
@@ -60,4 +93,5 @@ that last step for your own processes, so without root, other users' forks can l
 
 ## License
 
-MIT
+MIT. The programs that `rasd-net` loads into the kernel are dual-licensed MIT/GPL, as the kernel
+requires.

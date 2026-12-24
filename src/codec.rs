@@ -10,7 +10,8 @@ use crate::row::{APP_COLS, App, CPUS, MEM_TOTAL, Row, SYS_COLS};
 use std::collections::HashMap;
 use std::io;
 
-const MAGIC: [u8; 4] = *b"RSD\x01";
+pub(crate) type Magic = [u8; 4];
+const MAGIC: Magic = *b"RSD\x01";
 const HEADER: usize = 8;
 /// No real frame is near this. It stops a damaged one from using up the memory.
 const MAX_PAYLOAD: usize = 64 << 20;
@@ -19,13 +20,13 @@ const MAX_PAYLOAD: usize = 64 << 20;
 const BITS: u32 = 5;
 
 /// Rounds a value to a small code that keeps its order.
-fn quantize(v: u64) -> u64 {
+pub(crate) fn quantize(v: u64) -> u64 {
     let extra = (u64::BITS - v.leading_zeros()).saturating_sub(BITS + 1);
     ((extra as u64) << BITS) + (v >> extra)
 }
 
 /// Returns the middle of the range that a code stands for.
-fn restore(code: u64) -> u64 {
+pub(crate) fn restore(code: u64) -> u64 {
     if code < 2 << BITS {
         return code;
     }
@@ -39,7 +40,7 @@ fn is_exact(sys_col: usize) -> bool {
     sys_col == CPUS || sys_col == MEM_TOTAL
 }
 
-fn put(out: &mut Vec<u8>, mut v: u64) {
+pub(crate) fn put(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push(v as u8 | 0x80);
         v >>= 7;
@@ -47,20 +48,20 @@ fn put(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
-fn put_signed(out: &mut Vec<u8>, v: i64) {
+pub(crate) fn put_signed(out: &mut Vec<u8>, v: i64) {
     put(out, ((v << 1) ^ (v >> 63)) as u64);
 }
 
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
+    pub(crate) fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
         let (head, tail) = self.0.split_at_checked(n)?;
         self.0 = tail;
         Some(head)
     }
 
-    fn get(&mut self) -> Option<u64> {
+    pub(crate) fn get(&mut self) -> Option<u64> {
         let mut v = 0;
         for shift in (0..64).step_by(7) {
             let b = self.bytes(1)?[0];
@@ -72,13 +73,13 @@ impl<'a> Reader<'a> {
         None
     }
 
-    fn signed(&mut self) -> Option<i64> {
+    pub(crate) fn signed(&mut self) -> Option<i64> {
         let v = self.get()?;
         Some((v >> 1) as i64 ^ -((v & 1) as i64))
     }
 
     /// A count of things that take at least one byte each, or one bit for `per_byte` of 8.
-    fn count(&mut self) -> Option<usize> {
+    pub(crate) fn count(&mut self) -> Option<usize> {
         let n = self.get()? as usize;
         (n <= MAX_PAYLOAD).then_some(n)
     }
@@ -145,23 +146,31 @@ pub fn encode(rows: &[Row], level: i32) -> io::Result<Vec<u8>> {
         }
     }
 
+    seal(MAGIC, &p, level)
+}
+
+/// Compresses a payload into a frame.
+pub(crate) fn seal(magic: Magic, payload: &[u8], level: i32) -> io::Result<Vec<u8>> {
     let mut z = zstd::bulk::Compressor::new(level)?;
     z.include_checksum(true)?;
-    let body = z.compress(&p)?;
+    let body = z.compress(payload)?;
     let mut out = Vec::with_capacity(HEADER + body.len());
-    out.extend_from_slice(&MAGIC);
+    out.extend_from_slice(&magic);
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     out.extend_from_slice(&body);
     Ok(out)
 }
 
-fn decode(body: &[u8]) -> Option<Vec<Row>> {
+fn unpack(body: &[u8]) -> Option<Vec<u8>> {
     let size = zstd::zstd_safe::get_frame_content_size(body).ok()??;
     if size > MAX_PAYLOAD as u64 {
         return None;
     }
-    let payload = zstd::bulk::decompress(body, size as usize).ok()?;
-    let mut p = Reader(&payload);
+    zstd::bulk::decompress(body, size as usize).ok()
+}
+
+fn decode(payload: &[u8]) -> Option<Vec<Row>> {
+    let mut p = Reader(payload);
     let (rows, sys_cols, app_cols, apps) = (p.count()?, p.count()?, p.count()?, p.count()?);
     // Every row takes at least one byte, so these can't ask for more memory than the payload.
     if rows > payload.len() || apps > payload.len() {
@@ -233,9 +242,8 @@ fn decode(body: &[u8]) -> Option<Vec<Row>> {
 }
 
 /// What reading a file found.
-#[derive(Default)]
-pub struct Decoded {
-    pub rows: Vec<Row>,
+pub struct Decoded<T = Row> {
+    pub rows: Vec<T>,
     pub frames: usize,
     /// Bytes that belong to no readable frame.
     pub damaged: usize,
@@ -243,15 +251,24 @@ pub struct Decoded {
 
 /// Reads every intact frame, skipping over damage to the next one.
 pub fn read(data: &[u8]) -> Decoded {
-    let mut out = Decoded::default();
+    read_frames(MAGIC, data, decode)
+}
+
+/// Reads frames of any kind, given how to decode a payload.
+pub(crate) fn read_frames<T>(
+    magic: Magic,
+    data: &[u8],
+    decode: impl Fn(&[u8]) -> Option<Vec<T>>,
+) -> Decoded<T> {
+    let mut out = Decoded { rows: Vec::new(), frames: 0, damaged: 0 };
     let mut at = 0;
     while at < data.len() {
-        if let Some((rows, len)) = frame(&data[at..]) {
+        if let Some((rows, len)) = frame(magic, &data[at..], &decode) {
             out.rows.extend(rows);
             out.frames += 1;
             at += len;
         } else {
-            let next = data[at + 1..].windows(MAGIC.len()).position(|w| w == MAGIC);
+            let next = data[at + 1..].windows(magic.len()).position(|w| w == magic);
             let skipped = next.map_or(data.len() - at, |n| n + 1);
             out.damaged += skipped;
             at += skipped;
@@ -260,10 +277,14 @@ pub fn read(data: &[u8]) -> Decoded {
     out
 }
 
-fn frame(data: &[u8]) -> Option<(Vec<Row>, usize)> {
-    let len = data.strip_prefix(&MAGIC)?.first_chunk().map(|n| u32::from_le_bytes(*n))? as usize;
+fn frame<T>(
+    magic: Magic,
+    data: &[u8],
+    decode: impl Fn(&[u8]) -> Option<Vec<T>>,
+) -> Option<(Vec<T>, usize)> {
+    let len = data.strip_prefix(&magic)?.first_chunk().map(|n| u32::from_le_bytes(*n))? as usize;
     let end = HEADER.checked_add(len)?;
-    Some((decode(data.get(HEADER..end)?)?, end))
+    Some((decode(&unpack(data.get(HEADER..end)?)?)?, end))
 }
 
 #[cfg(test)]
@@ -334,9 +355,9 @@ mod tests {
             for bad in [0, 0x7f, 0xff] {
                 let mut p = payload.clone();
                 p[i] = bad;
-                // Compressed again, so the damage gets past the checksum.
-                decode(&zstd::bulk::compress(&p, 1).unwrap());
-                decode(&zstd::bulk::compress(&p[..i], 1).unwrap());
+                // Decoded directly, because the checksum would catch the damage.
+                decode(&p);
+                decode(&p[..i]);
             }
         }
     }

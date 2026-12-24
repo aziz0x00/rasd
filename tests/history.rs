@@ -1,5 +1,6 @@
 //! The recorder and its files, driven with made-up time.
 
+use rasd::net::counters::{Peer, Talk};
 use rasd::row::*;
 use rasd::store::*;
 use std::fs;
@@ -29,7 +30,7 @@ const START: i64 = 1_763_154_000;
 
 /// Ten seconds in which `app` used one thread and wrote 10 bytes.
 fn row(ts: i64, app: &str) -> Row {
-    let cols = [10_000, 10_000, 64, 64, 0, 10];
+    let cols = [10_000, 10_000, 64, 64, 0, 10, 0, 0];
     let mut sys = [0; SYS_COLS];
     sys[..APP_COLS].copy_from_slice(&cols);
     Row { ts, secs: 10, sys, peak_ts: ts, peak_app: Some(app.into()), apps: vec![(app.into(), cols)] }
@@ -191,4 +192,46 @@ fn a_clock_that_was_ahead_costs_nothing_later() {
     r.close().unwrap();
     assert_eq!(hours(&store)[0], (START, 1800));
     assert_eq!(store.range(&SECONDS, START, START + 1800).unwrap().len(), 180);
+}
+
+fn talk(app: &str, host: u8, bytes: u64) -> Talk {
+    let peer = Peer { addr: [10, 0, 0, host].into(), port: 443, udp: false, incoming: false };
+    Talk { app: app.into(), peer, bytes: [bytes, 0] }
+}
+
+#[test]
+fn talks_add_up_and_go_after_90_days() {
+    let dir = Dir::new("talks");
+    let store = dir.store();
+    let mut r = Recorder::open(store.clone(), START).unwrap();
+    for minute in 0..120 {
+        r.push_talks(START + minute * 60, vec![talk("a", 1, 10), talk("b", 2, 1)]).unwrap();
+    }
+    r.close().unwrap();
+    let mut r = Recorder::open(store.clone(), START + 7200).unwrap();
+    let check = || {
+        let hours = store.talks(START, START + 7200).unwrap();
+        assert_eq!(hours.iter().map(|h| h.0).collect::<Vec<_>>(), [START, START + 3600]);
+        for mut talks in hours.into_iter().map(|h| h.1) {
+            talks.sort_by_key(|t| t.peer);
+            assert_eq!(talks.iter().map(|t| &*t.app).collect::<Vec<_>>(), ["a", "b"]);
+            assert!(talks[0].bytes[0].abs_diff(600) < 20 && talks[1].bytes[0].abs_diff(60) < 2);
+        }
+    };
+    check();
+    // The next day, the finished file is rewritten as one.
+    let day = 86400;
+    let file = store.files(&TALKS).unwrap().remove(0);
+    let before = fs::metadata(&file).unwrap().len();
+    r.push_talks(START + day, vec![talk("a", 1, 10)]).unwrap();
+    assert!(fs::metadata(&file).unwrap().len() * 3 < before);
+    check();
+    // Days without any talks count as well.
+    r.push_talks(START + 90 * day, Vec::new()).unwrap();
+    assert_eq!(store.files(&TALKS).unwrap().len(), 2);
+    r.push_talks(START + 91 * day, Vec::new()).unwrap();
+    assert_eq!(store.files(&TALKS).unwrap().len(), 1);
+    r.close().unwrap();
+    Recorder::open(store.clone(), START + 99 * day).unwrap().close().unwrap();
+    assert!(store.files(&TALKS).unwrap().is_empty());
 }

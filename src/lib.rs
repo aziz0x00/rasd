@@ -3,6 +3,7 @@
 pub mod app;
 pub mod codec;
 pub mod container;
+pub mod net;
 pub mod procfs;
 pub mod row;
 pub mod sample;

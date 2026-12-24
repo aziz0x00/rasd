@@ -5,8 +5,10 @@
 //! small frames, and a finished file is rewritten once as a single, much smaller one.
 
 use crate::codec;
+use crate::net::counters::{Talk, merge};
+use crate::net::log;
 use crate::row::{Rollup, Row};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
@@ -29,7 +31,17 @@ pub struct Tier {
 pub const SECONDS: Tier = Tier { name: "seconds", step: 1, name_len: 13, keep: 25, top: 10 };
 pub const MINUTES: Tier = Tier { name: "minutes", step: 60, name_len: 10, keep: 32, top: 20 };
 pub const HOURS: Tier = Tier { name: "hours", step: 3600, name_len: 7, keep: usize::MAX, top: 40 };
+/// Who each app talked to, by the hour. This says far more about a person than totals do, so it
+/// is only kept for [`TALKS_DAYS`].
+pub const TALKS: Tier = Tier { name: "talks", step: 3600, name_len: 10, keep: usize::MAX, top: 200 };
+/// Unlike with the others, this is about age: old talks go even when there are no new ones.
+pub const TALKS_DAYS: i64 = 90;
 pub const TIERS: [&Tier; 3] = [&SECONDS, &MINUTES, &HOURS];
+
+/// How often talks are written, in seconds.
+const TALKS_EVERY: i64 = 600;
+/// Hours of talks held back while the disk refuses them.
+const MAX_WAITING_TALKS: usize = 12;
 
 /// Rows held back while the disk refuses them, about ten minutes of seconds.
 const MAX_WAITING: usize = 600;
@@ -86,6 +98,18 @@ impl Store {
         Ok(tidy(rows))
     }
 
+    /// Who each app talked to, for each hour that starts within `from..to`. The hour in progress
+    /// is up to ten minutes behind.
+    pub fn talks(&self, from: i64, to: i64) -> io::Result<Vec<(i64, Vec<Talk>)>> {
+        let (first, last) = (self.path(&TALKS, from), self.path(&TALKS, to));
+        let mut hours = Vec::new();
+        for file in self.files(&TALKS)?.into_iter().filter(|f| *f >= first && *f <= last) {
+            hours.extend(log::read(&fs::read(file)?).rows);
+        }
+        hours.retain(|h| (from..to).contains(&h.0));
+        Ok(log::tidy(hours))
+    }
+
     /// The hour or minute that holds `ts`, built from finer rows if it isn't finished yet.
     pub fn at(&self, tier: &Tier, ts: i64) -> io::Result<Option<Row>> {
         let start = ts - ts.rem_euclid(tier.step);
@@ -109,15 +133,19 @@ impl Store {
         File::open(self.dir.join("lock")).is_ok_and(|f| !try_lock(&f))
     }
 
-    /// Adds rows to one file. Either all of them are added, or none.
-    fn append(&self, tier: &Tier, path: &Path, rows: &[Row]) -> io::Result<()> {
-        let frame = codec::encode(rows, 3)?;
+    /// Deletes talks that are too old.
+    fn expire_talks(&self, now: i64) -> io::Result<()> {
+        let oldest = self.path(&TALKS, now - TALKS_DAYS * 86400);
+        self.files(&TALKS)?.iter().filter(|f| **f < oldest).try_for_each(fs::remove_file)
+    }
+
+    /// Adds a frame to a file. Either all of it is added, or nothing.
+    fn append(&self, tier: &Tier, path: &Path, frame: &[u8]) -> io::Result<()> {
         let mut f = OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
         let before = f.metadata()?.len();
-        let written = f.write_all(&frame).and_then(|()| {
-            // Seconds and minutes may lose their last moments to a power cut. An hour is meant
-            // to last for years.
-            if tier.step == HOURS.step { f.sync_all() } else { Ok(()) }
+        let written = f.write_all(frame).and_then(|()| {
+            // Others may lose their last moments to a power cut. This is meant to last for years.
+            if tier.name == HOURS.name { f.sync_all() } else { Ok(()) }
         });
         if written.is_err() {
             // Without this, every retry on a full disk would leave a broken frame behind.
@@ -126,8 +154,14 @@ impl Store {
         written
     }
 
-    /// Rewrites finished files as one frame each, and drops the ones past their time.
-    fn compact(&self, tier: &Tier, current: &Path) -> io::Result<()> {
+    /// Rewrites finished files as one frame each, and drops the ones past their time. `rewrite`
+    /// returns that frame, or nothing if a file should stay as it is.
+    fn compact(
+        &self,
+        tier: &Tier,
+        current: &Path,
+        rewrite: impl Fn(&[u8]) -> io::Result<Option<Vec<u8>>>,
+    ) -> io::Result<()> {
         // Files dated later than now come from a clock that was wrong, either then or now. They
         // are counted apart, so that they never take the place of the others.
         let (past, future): (Vec<_>, Vec<_>) =
@@ -143,13 +177,9 @@ impl Store {
             if is_single(path)? {
                 continue;
             }
-            let read = codec::read(&fs::read(path)?);
-            // Never rewrite what can't be read in full. A newer version may understand it.
-            if read.damaged > 0 || read.rows.is_empty() {
-                continue;
+            if let Some(frame) = rewrite(&fs::read(path)?)? {
+                replace(path, &frame)?;
             }
-            let frame = codec::encode(&tidy(read.rows), 19)?;
-            replace(path, &frame)?;
         }
         Ok(())
     }
@@ -235,10 +265,15 @@ impl Queue {
         while let Some(first) = self.waiting.first() {
             let file = store.path(self.tier, first.ts);
             let n = self.waiting.iter().take_while(|r| store.path(self.tier, r.ts) == file).count();
-            store.append(self.tier, &file, &self.waiting[..n])?;
+            store.append(self.tier, &file, &codec::encode(&self.waiting[..n], 3)?)?;
             self.waiting.drain(..n);
             if self.waiting.is_empty() && self.file.as_ref() != Some(&file) {
-                store.compact(self.tier, &file)?;
+                store.compact(self.tier, &file, |data| {
+                    let read = codec::read(data);
+                    // Never rewrite what can't be read in full. A newer version may understand it.
+                    let whole = read.damaged == 0 && !read.rows.is_empty();
+                    whole.then(|| codec::encode(&tidy(read.rows), 19)).transpose()
+                })?;
                 release_memory();
                 self.file = Some(file);
             }
@@ -256,12 +291,59 @@ fn release_memory() {
     }
 }
 
+/// Talks on their way to disk, by hour.
+#[derive(Default)]
+struct TalkQueue {
+    waiting: BTreeMap<i64, Vec<Talk>>,
+    written: i64,
+    file: Option<PathBuf>,
+}
+
+impl TalkQueue {
+    fn push(&mut self, ts: i64, new: Vec<Talk>) {
+        let hour = self.waiting.entry(ts - ts.rem_euclid(TALKS.step)).or_default();
+        if !new.is_empty() {
+            *hour = merge(hour.drain(..).chain(new));
+        }
+        if self.waiting.len() > MAX_WAITING_TALKS {
+            self.waiting.pop_first();
+        }
+    }
+
+    fn flush(&mut self, store: &Store) -> io::Result<()> {
+        while let Some(hour) = self.waiting.first_entry() {
+            if hour.get().is_empty() {
+                hour.remove();
+                continue;
+            }
+            let ts = *hour.key();
+            let file = store.path(&TALKS, ts);
+            let rows = [(ts, log::keep_top(hour.get().clone(), TALKS.top))];
+            store.append(&TALKS, &file, &log::encode(&rows, 3)?)?;
+            hour.remove();
+            if self.waiting.is_empty() && self.file.as_ref() != Some(&file) {
+                store.compact(&TALKS, &file, |data| {
+                    let read = log::read(data);
+                    let whole = read.damaged == 0 && !read.rows.is_empty();
+                    let top = |(ts, talks)| (ts, log::keep_top(talks, TALKS.top));
+                    let rows = || log::tidy(read.rows).into_iter().map(top).collect::<Vec<_>>();
+                    whole.then(|| log::encode(&rows(), 19)).transpose()
+                })?;
+                release_memory();
+                self.file = Some(file);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Writes seconds as they come, and builds minutes and hours from them.
 pub struct Recorder {
     store: Store,
     seconds: Queue,
     minutes: Queue,
     hours: Queue,
+    talks: TalkQueue,
     minute: Rollup,
     hour: Rollup,
     minute_start: i64,
@@ -274,7 +356,7 @@ impl Recorder {
     pub fn open(store: Store, now: i64) -> io::Result<Self> {
         // Only the owner may look: the history shows when someone was at the computer.
         let private = |d: &Path| fs::DirBuilder::new().recursive(true).mode(0o700).create(d);
-        TIERS.iter().try_for_each(|t| private(&store.dir.join(t.name)))?;
+        TIERS.iter().chain([&&TALKS]).try_for_each(|t| private(&store.dir.join(t.name)))?;
         let lock = store.dir.join("lock");
         let lock = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(lock)?;
         if !try_lock(&lock) {
@@ -285,6 +367,7 @@ impl Recorder {
             seconds: queue(&SECONDS),
             minutes: queue(&MINUTES),
             hours: queue(&HOURS),
+            talks: TalkQueue { written: now, ..TalkQueue::default() },
             minute: Rollup::default(),
             hour: Rollup::default(),
             minute_start: now - now.rem_euclid(60),
@@ -292,6 +375,7 @@ impl Recorder {
             store,
             _lock: lock,
         };
+        r.store.expire_talks(now)?;
         r.resume()?;
         Ok(r)
     }
@@ -355,6 +439,17 @@ impl Recorder {
         result
     }
 
+    /// Adds who talked to whom just before `ts`. Writes to disk every ten minutes.
+    pub fn push_talks(&mut self, ts: i64, talks: Vec<Talk>) -> io::Result<()> {
+        self.talks.push(ts, talks);
+        // A clock that was put back must not hold this up.
+        if (ts - self.talks.written).unsigned_abs() < TALKS_EVERY as u64 {
+            return Ok(());
+        }
+        self.talks.written = ts;
+        self.talks.flush(&self.store).and(self.store.expire_talks(ts))
+    }
+
     fn end_minute(&mut self) {
         if let Some(row) = self.minute.take(self.minute_start) {
             self.hour.add(&row);
@@ -372,6 +467,6 @@ impl Recorder {
     /// Writes the unfinished minute. The unfinished hour is rebuilt at the next start.
     pub fn close(mut self) -> io::Result<()> {
         self.end_minute();
-        self.flush()
+        self.flush().and(self.talks.flush(&self.store))
     }
 }

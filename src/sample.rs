@@ -2,6 +2,7 @@
 
 use crate::app::{self, Group, Info};
 use crate::container;
+use crate::net::counters::{Counters, Origin, Owner, Talk};
 use crate::procfs::{self, Proc, Stat, System};
 use crate::row::*;
 use crate::time;
@@ -59,6 +60,7 @@ pub struct Sampler {
     containers: container::Names,
     ended: HashMap<i32, Known>,
     system: System,
+    net: Counters,
     awake: f64,
     tick: u64,
     hz: u64,
@@ -78,6 +80,11 @@ pub struct Assigned<'a> {
 impl Sampler {
     /// Takes the first look, which later ones are compared with.
     pub fn new() -> io::Result<Self> {
+        Self::with_net(crate::net::DIR)
+    }
+
+    /// Looks for the kernel's network counts in another place.
+    pub fn with_net(dir: impl Into<std::path::PathBuf>) -> io::Result<Self> {
         let mut proc = Proc::open()?;
         let system = proc.system()?;
         let mut s = Sampler {
@@ -87,12 +94,14 @@ impl Sampler {
             containers: container::Names::default(),
             ended: HashMap::new(),
             system,
+            net: Counters::new(dir),
             awake: time::awake(),
             tick: 0,
             hz: procfs::ticks_per_second(),
             max_open: procfs::max_open_files().saturating_sub(SPARE_FILES),
         };
         s.scan(true)?;
+        s.count_net(|_, _| {});
         Ok(s)
     }
 
@@ -119,8 +128,9 @@ impl Sampler {
 
         let whole = secs.round().max(1.0) as u32;
         let ts = now + 1 - whole as i64;
+        let hz = self.hz as f64;
         let per_sec = |v: u64| (v as f64 / secs).round() as u64;
-        let cpu = |ticks: u64| (ticks as f64 * 10_000.0 / (self.hz as f64 * secs)).round() as u64;
+        let cpu = |ticks: u64| (ticks as f64 * 10_000.0 / (hz * secs)).round() as u64;
         let mut apps: HashMap<App, [u64; APP_COLS]> = HashMap::new();
         let mut given = 0;
         for (app, u) in used {
@@ -130,6 +140,14 @@ impl Sampler {
             c[READ] += u.io[0];
             c[WRITE] += u.io[1];
         }
+        let counted = self.count_net(|app, bytes| {
+            let c = match apps.get_mut(app) {
+                Some(c) => c,
+                None => apps.entry(app.clone()).or_default(),
+            };
+            c[NET_RX] += bytes[0];
+            c[NET_TX] += bytes[1];
+        });
         for p in self.procs.values() {
             // An entry would copy the name, and most apps have many processes.
             let mem = p.mem_kib.saturating_sub(p.shared_kib);
@@ -155,6 +173,7 @@ impl Sampler {
         (sys[READ], sys[WRITE]) = (disk[0], disk[1]);
         (sys[NET_RX], sys[NET_TX]) = (net[0], net[1]);
         (sys[NET_RX_PEAK], sys[NET_TX_PEAK]) = (per_sec(net[0]), per_sec(net[1]));
+        sys[NET_SECS] = if counted { whole as u64 } else { 0 };
         sys[SWAP] = system.swap_used_kib;
         sys[CPUS] = system.cpus;
         sys[MEM_TOTAL] = system.mem_total_kib;
@@ -167,6 +186,32 @@ impl Sampler {
             peak_app: top.map(|a| a.0.clone()),
             apps: apps.into_iter().collect(),
         })
+    }
+
+    /// The kernel's network counts, as of the last sample.
+    pub fn net(&self) -> &Counters {
+        &self.net
+    }
+
+    /// Who each app talked to since the last call, or since the start. Call it after a sample.
+    pub fn talks(&mut self) -> Vec<Talk> {
+        self.net.talks()
+    }
+
+    /// Gives network use to apps. Returns whether it was counted since the last call.
+    fn count_net(&mut self, used: impl FnMut(&App, [u64; 2])) -> bool {
+        let Sampler { net, procs, names, containers, tick, hz, .. } = self;
+        let started = |o: Owner| o.start / (1_000_000_000 / *hz);
+        net.apps(
+            |owner, known, origin| match procs.get(&owner.pid) {
+                Some(p) if p.stat.start == started(owner) => p.app.clone(),
+                _ => known.cloned().unwrap_or_else(|| {
+                    let key = containers.rename(ended_app(owner.pid, origin, procs), *tick);
+                    shared_name(names, key)
+                }),
+            },
+            used,
+        )
     }
 
     /// Reads every process, and returns what each app used since the last scan. Listing them is
@@ -349,11 +394,9 @@ impl Sampler {
         // Resolved after all names are known, because a parent can come later in the list.
         for pid in changed {
             let group = app::resolve(pid, |q| self.procs.get(&q).map(|p| &p.info));
-            let Some(Group { mut key, via }) = group else { continue };
-            if let Some(name) = key.strip_prefix("container:").and_then(|c| self.containers.get(c, self.tick)) {
-                key = format!("container:{name}");
-            }
-            let app = self.shared_name(key);
+            let Some(Group { key, via }) = group else { continue };
+            let key = self.containers.rename(key, self.tick);
+            let app = shared_name(&mut self.names, key);
             if let Some(p) = self.procs.get_mut(&pid) {
                 (p.app, p.via) = (app, via);
             }
@@ -367,22 +410,10 @@ impl Sampler {
             procs.values().any(|p| p.app.strip_prefix("container:").is_some_and(|c| c == id))
         };
         for (id, name) in self.containers.retry(self.tick, running) {
-            let app = self.shared_name(format!("container:{name}"));
+            let app = shared_name(&mut self.names, format!("container:{name}"));
             let old = format!("container:{id}");
             self.procs.values_mut().filter(|p| *p.app == *old).for_each(|p| p.app = app.clone());
         }
-    }
-
-    /// One copy of each name, shared by everything that uses it.
-    fn shared_name(&mut self, name: String) -> App {
-        if let Some(app) = self.names.get(name.as_str()) {
-            return app.clone();
-        }
-        // Names nothing uses any more are dropped, so this can't grow forever.
-        self.names.retain(|n| std::rc::Rc::strong_count(n) > 1);
-        let app: App = name.into();
-        self.names.insert(app.clone());
-        app
     }
 
     /// Passes the totals of ended processes to the ancestor that collects them.
@@ -403,6 +434,33 @@ impl Sampler {
     }
 }
 
+/// One copy of each name, shared by everything that uses it.
+fn shared_name(names: &mut HashSet<App>, name: String) -> App {
+    if let Some(app) = names.get(name.as_str()) {
+        return app.clone();
+    }
+    // Names nothing uses any more are dropped, so this can't grow forever.
+    names.retain(|n| std::rc::Rc::strong_count(n) > 1);
+    let app: App = name.into();
+    names.insert(app.clone());
+    app
+}
+
+/// The app of a process that ended before it was ever seen, judged by the closest parent that is
+/// still there.
+fn ended_app(pid: i32, origin: Origin, procs: &HashMap<i32, Process>) -> String {
+    let parent = origin.parents.iter().find_map(|p| Some((*p, procs.get(p)?)));
+    let info = Info {
+        ppid: parent.map_or(1, |p| p.0),
+        tty: parent.map_or(0, |p| p.1.info.tty),
+        name: app::program_name(None, &origin.comm, || None),
+        shell: app::is_shell(None, &origin.comm),
+        cgroup: parent.map_or_else(String::new, |p| p.1.info.cgroup.clone()),
+    };
+    let look_up = |q| if q == pid { Some(&info) } else { procs.get(&q).map(|p| &p.info) };
+    app::resolve(pid, look_up).map_or_else(|| "?".into(), |g| g.key)
+}
+
 impl Process {
     /// The parent, and what this process has been seen to use, with the children it collected.
     /// That is what Linux adds to the parent when this process is collected in turn.
@@ -417,4 +475,42 @@ fn take(amount: u64, known: &mut u64) -> u64 {
     let old = amount.min(*known);
     *known -= old;
     amount - old
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_programs_that_ended() {
+        let service = "/system.slice/backup.service";
+        let process = |ppid, tty, name: &str, cgroup: &str| Process {
+            stat: Stat::default(),
+            stat_file: None,
+            comm: name.into(),
+            info: Info { ppid, tty, name: name.into(), shell: name == "bash", cgroup: cgroup.into() },
+            app: name.into(),
+            via: app::Via::Ancestry,
+            mem_kib: 0,
+            shared_kib: 0,
+            io: None,
+            io_readable: false,
+            io_busy: false,
+            first_seen: 0,
+            last_seen: 0,
+        };
+        let tty = 136 << 8;
+        let procs = HashMap::from([
+            (10, process(1, tty, "bash", "/")),
+            (11, process(10, tty, "cargo", "/")),
+            (20, process(1, 0, "sh", service)),
+        ]);
+        let name = |parents, comm: &str| ended_app(99, Origin { parents, comm: comm.into() }, &procs);
+        assert_eq!(name([11, 10, 1, 0], "git"), "cargo");
+        // Its parent ended as well.
+        assert_eq!(name([98, 11, 10, 1], "git-remote-http"), "cargo");
+        assert_eq!(name([10, 1, 0, 0], "curl"), "curl");
+        assert_eq!(name([20, 1, 0, 0], "curl"), "service:backup");
+        assert_eq!(name([97, 98, 1, 0], "cu\x1b[2Jrl"), "cu?[2jrl");
+    }
 }

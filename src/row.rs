@@ -24,12 +24,14 @@ pub const MEM_PEAK: usize = 3;
 /// Bytes over the whole row.
 pub const READ: usize = 4;
 pub const WRITE: usize = 5;
-pub const APP_COLS: usize = 6;
-const APP_MERGE: [Merge; APP_COLS] = [Mean, Max, Mean, Max, Sum, Sum];
-
-// The first six system columns are the same as an app's.
+/// Bytes over the whole row. An app's leave out packet headers, and traffic that stays on this
+/// computer.
 pub const NET_RX: usize = 6;
 pub const NET_TX: usize = 7;
+pub const APP_COLS: usize = 8;
+const APP_MERGE: [Merge; APP_COLS] = [Mean, Max, Mean, Max, Sum, Sum, Sum, Sum];
+
+// The first eight system columns are the same as an app's.
 /// Bytes per second in the busiest second.
 pub const NET_RX_PEAK: usize = 8;
 pub const NET_TX_PEAK: usize = 9;
@@ -38,9 +40,11 @@ pub const SWAP: usize = 10;
 pub const CPU_UNKNOWN: usize = 11;
 pub const CPUS: usize = 12;
 pub const MEM_TOTAL: usize = 13;
-pub const SYS_COLS: usize = 14;
+/// Seconds in which network use was counted per app. Without it, zero would look like no use.
+pub const NET_SECS: usize = 14;
+pub const SYS_COLS: usize = 15;
 const SYS_MERGE: [Merge; SYS_COLS] =
-    [Mean, Max, Mean, Max, Sum, Sum, Sum, Sum, Max, Max, Mean, Mean, Max, Max];
+    [Mean, Max, Mean, Max, Sum, Sum, Sum, Sum, Max, Max, Mean, Mean, Max, Max, Sum];
 
 pub type App = Rc<str>;
 
@@ -58,8 +62,8 @@ pub struct Row {
 }
 
 impl Row {
-    /// Keeps the `n` most relevant apps. Half the places go to processor use, and a quarter each
-    /// to memory and disk, so a quiet app that holds a lot of memory isn't lost.
+    /// Keeps the `n` most relevant apps. Two fifths of the places go to processor use, and one
+    /// each to memory, disk and network, so a quiet app that holds a lot of memory isn't lost.
     pub fn keep_top(&mut self, n: usize) {
         if self.apps.len() > n {
             let mut keep = vec![false; self.apps.len()];
@@ -67,12 +71,13 @@ impl Row {
                 0 => c[CPU],
                 1 => c[MEM],
                 2 => c[READ] + c[WRITE],
+                3 => c[NET_RX] + c[NET_TX],
                 _ => c[CPU_PEAK],
             };
             let mut order: Vec<usize> = (0..self.apps.len()).collect();
             // Places left over by one measure go to the next, and finally to the highest peaks.
             let mut places = 0;
-            for (by, share) in [(0, n / 2), (1, n / 4), (2, n / 4), (3, n)] {
+            for (by, share) in [(0, n * 2 / 5), (1, n / 5), (2, n / 5), (3, n / 5), (4, n)] {
                 places = (places + share).min(n);
                 order.sort_by_key(|&i| std::cmp::Reverse(score(&self.apps[i].1, by)));
                 for &i in &order {
@@ -167,7 +172,7 @@ mod tests {
         sys[CPU_PEAK] = sys[CPU];
         sys[READ] = 100;
         let top = apps.iter().max_by_key(|a| a.1).map(|a| a.0.into());
-        let apps = apps.iter().map(|&(n, cpu, mem)| (n.into(), [cpu, cpu, mem, mem, 0, 7])).collect();
+        let apps = apps.iter().map(|&(n, cpu, mem)| (n.into(), [cpu, cpu, mem, mem, 0, 7, 0, 3])).collect();
         Row { ts, secs, sys, peak_ts: ts, peak_app: top, apps }
     }
 
@@ -183,7 +188,7 @@ mod tests {
         assert_eq!((out.peak_ts, out.peak_app.as_deref()), (0, Some("a")));
         let b = &out.apps.iter().find(|a| &*a.0 == "b").unwrap().1;
         // Present for three of the four seconds.
-        assert_eq!(b, &[300, 400, 60, 80, 0, 7]);
+        assert_eq!(b, &[300, 400, 60, 80, 0, 7, 0, 3]);
         assert!(r.take(0).is_none());
     }
 

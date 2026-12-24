@@ -1,7 +1,9 @@
 //! Estimates how much space the history takes, on made-up data that is deliberately noisy:
-//! a computer that is never off, with 60 apps always open. Run with `--release`.
+//! a computer that is never off, with 60 apps always open, a third of them using the network. Run with `--release`.
 
 use rasd::codec;
+use rasd::net::counters::{Peer, Talk};
+use rasd::net::log;
 use rasd::row::*;
 
 /// A small generator, so that every run gives the same answer.
@@ -27,6 +29,7 @@ fn file(rows: i64, step: i64, top: usize) -> usize {
     let mut apps: Vec<(App, [f64; 4])> = (0..150)
         .map(|i| (format!("some-app-{i}").into(), [3.0, 11.0, 6.0, 8.0].map(|m| m + 1.5 * r.normal())))
         .collect();
+    let online = |app: &App| app.ends_with(['0', '3', '6']);
     let rows: Vec<Row> = (0..rows)
         .map(|i| {
             let ts = 1_763_154_000 + i * step;
@@ -42,14 +45,21 @@ fn file(rows: i64, step: i64, top: usize) -> usize {
                     level[1] += 0.02 * r.normal();
                     let mut v = |i: usize, spread: f64| (level[i] + spread * r.normal()).exp() as u64;
                     let (cpu, mem) = (v(0, 1.0), v(1, 0.03));
-                    let cols = [cpu, cpu * 3 + v(0, 1.0), mem, mem + mem / 16, v(2, 2.0), v(3, 2.0)];
+                    let mut cols = [
+                        cpu, cpu * 3 + v(0, 1.0), mem, mem + mem / 16,
+                        v(2, 2.0), v(3, 2.0), v(2, 2.0), v(3, 2.0),
+                    ];
+                    if !online(app) {
+                        (cols[NET_RX], cols[NET_TX]) = (0, 0);
+                    }
                     (0..APP_COLS).for_each(|c| sys[c] += cols[c]);
                     (app.clone(), cols)
                 })
                 .collect();
-            for c in [NET_RX, NET_TX, NET_RX_PEAK, NET_TX_PEAK, CPU_UNKNOWN] {
+            for c in [NET_RX_PEAK, NET_TX_PEAK, CPU_UNKNOWN] {
                 sys[c] = (9.0 + 2.0 * r.normal()).exp() as u64;
             }
+            sys[NET_SECS] = step as u64;
             (sys[CPUS], sys[MEM_TOTAL]) = (16, 32 << 20);
             let peak_app = Some(used[(r.next() * 60.0) as usize].0.clone());
             let peak_ts = ts + (r.next() * step as f64) as i64;
@@ -59,6 +69,26 @@ fn file(rows: i64, step: i64, top: usize) -> usize {
         })
         .collect();
     codec::encode(&rows, 19).expect("encoding failed").len()
+}
+
+/// Bytes for one finished file of talks: every hour uses all 200 places, half of them for
+/// addresses that never come back.
+fn talks() -> usize {
+    let mut r = Random(0x2545_f491_4f6c_dd1d);
+    let mut number = |n: f64| (r.next() * n) as u32;
+    let usual: Vec<u32> = (0..100).map(|_| number(4e9)).collect();
+    let hours: Vec<(i64, Vec<Talk>)> = (0..24)
+        .map(|h| {
+            let talks = (0..200).map(|i| {
+                let addr = if i < 100 { usual[i] } else { number(4e9) };
+                let peer = Peer { addr: std::net::Ipv4Addr::from(addr).into(), port: 443, udp: number(2.0) == 0, incoming: false };
+                let app = format!("some-app-{}", number(20.0)).into();
+                Talk { app, peer, bytes: [number(1e8) as u64, number(1e6) as u64] }
+            });
+            (1_763_154_000 + h * 3600, talks.collect())
+        })
+        .collect();
+    log::encode(&hours, 19).expect("encoding failed").len()
 }
 
 fn main() {
@@ -71,6 +101,8 @@ fn main() {
         println!("a day of seconds     {:6.1} MB", mb(seconds));
         println!("a month of minutes   {:6.1} MB", mb(minutes));
         println!("20 years of hours    {:6.1} MB", mb(month * 240));
-        println!("everything           {:6.1} MB", mb(seconds + minutes + month * 240));
+        let talks = talks() * 90;
+        println!("90 days of talks     {:6.1} MB", mb(talks));
+        println!("everything           {:6.1} MB", mb(seconds + minutes + month * 240 + talks));
     });
 }

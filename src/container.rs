@@ -48,6 +48,14 @@ impl Names {
         Names { sockets, lists, known: HashMap::new(), unknown: HashMap::new(), docker_from: 0 }
     }
 
+    /// Puts the container's name in place of its id in an app's name, if it is known.
+    pub fn rename(&mut self, app: String, tick: u64) -> String {
+        match app.strip_prefix("container:").and_then(|id| self.get(id, tick)) {
+            Some(name) => format!("container:{name}"),
+            None => app,
+        }
+    }
+
     /// The name of the container with this id, which may be shortened. `tick` counts samples.
     pub fn get(&mut self, id: &str, tick: u64) -> Option<String> {
         if let Some(name) = self.known.get(id) {
