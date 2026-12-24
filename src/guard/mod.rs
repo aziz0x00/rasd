@@ -1,0 +1,621 @@
+//! Watches for a few things that malware does and ordinary use rarely does.
+//!
+//! Every check is a fixed rule: the same event always gives the same answer. The guard only
+//! tells. It never stops a program, and it can't prove that a system is clean. Malware that has
+//! root can hide from it.
+
+mod connect;
+mod install;
+mod log;
+mod programs;
+mod shell;
+pub(crate) mod starts;
+mod startup;
+mod watch;
+
+pub use log::{findings, status};
+
+use crate::{say, time};
+use log::Log;
+use startup::Outcome;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use watch::{Change, Watcher};
+
+/// One thing that the guard found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    pub ts: i64,
+    /// Which check found it.
+    pub check: String,
+    pub text: String,
+}
+
+/// Settings that only root may write, because malware would love to add itself.
+const SETTINGS: &str = "/etc/rasd/guard.conf";
+/// Seconds between looks for hidden processes.
+const SWEEP_EVERY: f64 = 30.0;
+/// Seconds between looks at who talks to the internet.
+const CONNECT_EVERY: f64 = 10.0;
+/// Programs noted by the kernel that are remembered, to name those that talk and have ended.
+const RECENT: usize = 4096;
+/// Seconds until the AUR is asked again after it didn't answer, doubled each time.
+const ASK_AGAIN: i64 = 60;
+const LONGEST_ASK_AGAIN: i64 = 3600;
+/// Seconds without news in a folder before it is read, so that a file is complete.
+const SETTLE: f64 = 0.3;
+/// The longest a change waits for a package manager to finish.
+const LONGEST_WAIT: f64 = 600.0;
+/// Notifications shown per minute. The rest are only written down.
+const NOTIFY_PER_MINUTE: usize = 5;
+
+pub struct Settings {
+    /// Folders and programs that may run from anywhere.
+    allow: Vec<String>,
+    /// Whether to ask the AUR about maintainers, which tells it names of installed packages.
+    ask_aur: bool,
+}
+
+impl Settings {
+    fn parse(text: &str) -> Self {
+        let mut s = Settings { allow: Vec::new(), ask_aur: true };
+        for line in text.lines().map(str::trim) {
+            if let Some(path) = line.strip_prefix("allow ") {
+                s.allow.push(path.trim().to_string());
+            } else if line == "aur off" {
+                s.ask_aur = false;
+            }
+        }
+        s
+    }
+
+    fn load(path: &Path) -> Self {
+        let text = if programs::only_root_writes(path) { fs::read_to_string(path).ok() } else { None };
+        Settings::parse(&text.unwrap_or_default())
+    }
+}
+
+pub struct Guard {
+    log: Log,
+    settings: Settings,
+    /// Whether this is the first run, when what is already there is remembered, not reported.
+    learning: bool,
+    /// When notifications were shown in the last minute.
+    shown: VecDeque<f64>,
+    notify: bool,
+    verified: startup::Verified,
+    /// Units that were just reported, so that switching them on isn't reported again.
+    reported_units: HashMap<PathBuf, Instant>,
+    stop: &'static AtomicBool,
+}
+
+impl Guard {
+    /// Reports something once for good, however often it is seen again. Returns whether it has
+    /// been written down, now or before.
+    fn report(&mut self, check: &str, key: &str, text: String) -> bool {
+        let key = format!("{check} {key}");
+        if self.log.memory.get("reported", &key).is_some() {
+            return true;
+        }
+        let done = self.report_again(check, text);
+        if done {
+            self.log.memory.set_reported(&key, time::now());
+        }
+        done
+    }
+
+    /// Reports something each time. Returns whether there was room to write it down.
+    fn report_again(&mut self, check: &str, text: String) -> bool {
+        let finding = Finding { ts: time::now(), check: check.into(), text };
+        let room = self.log.add(&finding).unwrap_or_else(|e| {
+            say(&format!("can't write a finding down: {e}"));
+            true
+        });
+        let now = time::awake();
+        self.shown.retain(|t| now - t < 60.0);
+        if room && self.notify && self.shown.len() < NOTIFY_PER_MINUTE {
+            self.shown.push_back(now);
+            notify(&finding);
+        }
+        room
+    }
+
+    fn allowed(&self, path: &str) -> bool {
+        self.settings.allow.iter().any(|a| programs::matches(a, path))
+    }
+}
+
+#[cfg(test)]
+impl Guard {
+    fn for_test(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("rasd-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        Guard {
+            log: Log::open(&dir).unwrap(),
+            settings: Settings::parse(""),
+            learning: false,
+            shown: VecDeque::new(),
+            notify: false,
+            verified: Default::default(),
+            reported_units: HashMap::new(),
+            stop: Box::leak(Box::default()),
+        }
+    }
+
+    fn found(&self) -> Vec<String> {
+        findings(self.log.dir().parent().unwrap()).unwrap().into_iter().map(|f| f.text).collect()
+    }
+}
+
+/// Shows a finding on the desktop, if there is one.
+fn notify(f: &Finding) {
+    let text = log::short(&log::plain(&f.text), 300);
+    // The text may be shown as markup.
+    let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let child = Command::new("notify-send")
+        .args(["-a", "Rasd", "-u", "critical", "--", &format!("Rasd: {}", f.check), &text])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Ok(mut child) = child {
+        // It can wait for a desktop that doesn't answer, and must be collected when it ends.
+        let _ = std::thread::Builder::new().spawn(move || child.wait());
+    }
+}
+
+/// Where the guard looks, and what it may do. Tests use folders of their own.
+pub struct Roots {
+    pub root: PathBuf,
+    pub home: PathBuf,
+    pub cache: PathBuf,
+    /// Where `rasd-setup` puts what the kernel notes.
+    pub kernel: PathBuf,
+    pub notify: bool,
+    /// Whether it may ask servers anything.
+    pub online: bool,
+}
+
+impl Roots {
+    pub fn of_user() -> Option<Self> {
+        let var = |k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let home = var("HOME")?;
+        let cache = var("XDG_CACHE_HOME").unwrap_or_else(|| home.join(".cache"));
+        Some(Roots { root: "/".into(), home, cache, kernel: crate::kernel::DIR.into(), notify: true, online: true })
+    }
+}
+
+/// Starts the guard on a thread of its own, so that it never delays the recorder. `dir` is the
+/// directory of the history.
+pub fn start(dir: &Path, roots: Roots, stop: &'static AtomicBool) -> io::Result<JoinHandle<()>> {
+    let log = Log::open(dir)?;
+    let learning = log.memory.get("state", "learned").is_none();
+    let mut settings = Settings::load(Path::new(SETTINGS));
+    settings.ask_aur &= roots.online;
+    let guard = Guard {
+        log,
+        settings,
+        learning,
+        shown: VecDeque::new(),
+        notify: roots.notify,
+        verified: Default::default(),
+        reported_units: HashMap::new(),
+        stop,
+    };
+    let watcher = Watcher::new()?;
+    std::thread::Builder::new().name("guard".into()).spawn(move || Run::new(guard, watcher, roots).run())
+}
+
+/// A folder or place that changed and is about to be read.
+struct Pending {
+    what: Target,
+    since: f64,
+    due: f64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Target {
+    Place(usize),
+    Package(PathBuf),
+}
+
+struct Run {
+    g: Guard,
+    watcher: Watcher,
+    places: Vec<(startup::Place, startup::Reach)>,
+    helpers: Vec<PathBuf>,
+    pending: Vec<Pending>,
+    /// Places that can't be read without root.
+    closed: HashSet<usize>,
+    unwatched: usize,
+    poll: programs::Poll,
+    kernel: PathBuf,
+    starts: starts::Starts,
+    /// The path is missing if it isn't known.
+    recent: VecDeque<(i32, u64, Option<String>)>,
+    /// The group of processes that the guard itself can see.
+    space: Option<u64>,
+    connections: connect::Connections,
+    sweep: programs::Sweep,
+    modules: String,
+    /// Packages that are being updated, and whose maintainers aren't checked yet.
+    updated: BTreeSet<String>,
+    /// Those of them that the AUR is being asked about, and where its answer will arrive.
+    asking: BTreeSet<String>,
+    asked: Option<Receiver<Result<install::Answer, String>>>,
+    /// When to ask the AUR again after it didn't answer, by the clock, and how long to wait then.
+    ask_at: i64,
+    ask_again: i64,
+    complaint: String,
+}
+
+impl Run {
+    fn new(g: Guard, watcher: Watcher, roots: Roots) -> Self {
+        Run {
+            g,
+            watcher,
+            places: startup::places(&roots.root, &roots.home).into_iter().map(|p| (p, Default::default())).collect(),
+            helpers: install::helper_dirs(&roots.cache),
+            pending: Vec::new(),
+            closed: HashSet::new(),
+            unwatched: 0,
+            poll: Default::default(),
+            starts: starts::Starts::new(&roots.kernel),
+            kernel: roots.kernel,
+            recent: VecDeque::new(),
+            space: programs::space("self"),
+            connections: Default::default(),
+            sweep: Default::default(),
+            modules: String::new(),
+            updated: BTreeSet::new(),
+            asking: BTreeSet::new(),
+            asked: None,
+            ask_at: 0,
+            ask_again: ASK_AGAIN,
+            complaint: String::new(),
+        }
+    }
+
+    fn run(mut self) {
+        self.look_at_everything();
+        self.g.log.memory.set("state", "learned", "yes");
+        self.g.learning = false;
+        let (mut next_look, mut next_sweep, mut next_connect) = (0.0, 0.0, 0.0);
+        while !self.g.stop.load(Ordering::Relaxed) {
+            self.save();
+            let due = self.pending.iter().map(|p| p.due).fold(next_look, f64::min);
+            let wait = ((due - time::awake()) * 1000.0).clamp(0.0, 1000.0) as libc::c_int + 1;
+            let mut fd = libc::pollfd { fd: self.watcher.fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: `fd` is one valid entry.
+            if unsafe { libc::poll(&mut fd, 1, wait) } > 0 {
+                // Let a burst of changes gather, so that it is one wake-up and not hundreds.
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            self.take_changes();
+            self.work_off();
+            let now = time::awake();
+            if now >= next_look {
+                next_look = now + 1.0;
+                self.look_at_programs();
+                self.ask_aur();
+                self.hear_from_aur();
+            }
+            if now >= next_connect {
+                next_connect = now + CONNECT_EVERY;
+                self.look_at_connections();
+            }
+            if now >= next_sweep {
+                self.look_for_hidden();
+                // The first round is a quick one.
+                next_sweep = now + if self.sweep.complete { SWEEP_EVERY } else { 1.0 };
+            }
+        }
+        self.save();
+    }
+
+    fn save(&mut self) {
+        let problem = self.g.log.memory.save().err().map(|e| e.to_string()).unwrap_or_default();
+        if problem != self.complaint {
+            if !problem.is_empty() {
+                say(&format!("can't save what the guard knows, will keep trying: {problem}"));
+            }
+            self.complaint = problem;
+        }
+    }
+
+    /// Watches a directory if it is there. Running out of watches must not go unnoticed.
+    fn watch(&mut self, dir: &Path) {
+        if let Err(e) = self.watcher.add(dir)
+            && e.raw_os_error() == Some(libc::ENOSPC)
+        {
+            self.unwatched += 1;
+        }
+    }
+
+    /// Reads all places and packages, at the start and after losing track.
+    fn look_at_everything(&mut self) {
+        for i in 0..self.places.len() {
+            self.look_at_place(i, true);
+        }
+        for dir in self.helpers.clone() {
+            self.look_at_helper(&dir);
+        }
+        self.startup_status();
+    }
+
+    /// Returns whether it is settled.
+    fn look_at_place(&mut self, i: usize, wait: bool) -> bool {
+        // Watch first, so that nothing slips in between.
+        let reach = startup::Reach::of(&self.places[i].0.path);
+        reach.dirs.iter().for_each(|d| self.watch(d));
+        self.places[i].1 = reach;
+        let outcome = startup::check(&mut self.g, &self.places[i].0, wait);
+        let changed = match outcome {
+            Outcome::Closed => self.closed.insert(i),
+            _ => self.closed.remove(&i),
+        };
+        if changed {
+            self.startup_status();
+        }
+        if matches!(outcome, Outcome::Later) && !self.pending.iter().any(|p| p.what == Target::Place(i)) {
+            let now = time::awake();
+            self.pending.push(Pending { what: Target::Place(i), since: now, due: now + 1.0 });
+        }
+        !matches!(outcome, Outcome::Later)
+    }
+
+    fn look_at_helper(&mut self, dir: &Path) {
+        // The folder may not be there yet.
+        if let Some(near) = dir.ancestors().find(|p| p.is_dir()) {
+            self.watch(near);
+        }
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                self.watch(&e.path());
+                install::check(&mut self.g, &e.path());
+            }
+        }
+    }
+
+    fn startup_status(&mut self) {
+        let mut text = "services, scheduled jobs, shell files, logins".to_string();
+        if !self.closed.is_empty() {
+            let mut names: Vec<String> =
+                self.closed.iter().map(|i| self.places[*i].0.path.display().to_string()).collect();
+            names.sort();
+            text += &format!("; not readable: {}", names.join(", "));
+        }
+        if self.unwatched > 0 {
+            text += "; some folders missed: fs.inotify.max_user_watches reached";
+        }
+        self.g.log.status(startup::CHECK, text);
+    }
+
+    fn take_changes(&mut self) {
+        let now = time::awake();
+        let mut everything = false;
+        for change in self.watcher.changes() {
+            let Change::In(dir, name) = change else {
+                everything = true;
+                continue;
+            };
+            for i in 0..self.places.len() {
+                let (place, reach) = &self.places[i];
+                if reach.concerns(&place.path, &dir, &name) {
+                    self.soon(Target::Place(i), now);
+                }
+            }
+            for helper in self.helpers.clone() {
+                let changed = dir.join(&name);
+                if helper.starts_with(&changed) {
+                    // The helper's folder, or one above it, has just been made.
+                    self.look_at_helper(&helper);
+                } else if dir == helper {
+                    self.watch(&changed);
+                    self.soon(Target::Package(changed), now);
+                } else if dir.parent() == Some(&helper) && install::may_be_script(&name) {
+                    self.soon(Target::Package(dir.clone()), now);
+                }
+            }
+        }
+        if everything {
+            self.look_at_everything();
+        }
+    }
+
+    fn soon(&mut self, what: Target, now: f64) {
+        match self.pending.iter_mut().find(|p| p.what == what) {
+            // Steady changes must not put it off forever.
+            Some(p) if now - p.since < 2.0 => p.due = now + SETTLE,
+            Some(_) => {}
+            None => self.pending.push(Pending { what, since: now, due: now + SETTLE }),
+        }
+    }
+
+    fn work_off(&mut self) {
+        let now = time::awake();
+        for mut p in std::mem::take(&mut self.pending) {
+            if p.due > now {
+                self.pending.push(p);
+                continue;
+            }
+            match &p.what {
+                Target::Package(dir) => {
+                    // An update is about to be built, so this is when a new maintainer matters.
+                    if install::check(&mut self.g, dir) {
+                        self.updated.extend(install::package_names(dir));
+                        self.ask_at = 0;
+                        self.ask_again = ASK_AGAIN;
+                    }
+                }
+                Target::Place(i) => {
+                    let i = *i;
+                    if !self.look_at_place(i, now - p.since < LONGEST_WAIT) {
+                        self.pending.retain(|q| q.what != Target::Place(i));
+                        p.due = now + 1.0;
+                        self.pending.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    fn look_at_programs(&mut self) {
+        let noted = self.look_at_noted();
+        if let Ok(pids) = programs::pids() {
+            for (pid, exe) in self.poll.started(&pids) {
+                if programs::oddity(&exe).is_none() {
+                    continue;
+                }
+                let parent = programs::parent(pid);
+                // After an update, a running program's file is gone, and so is that of the
+                // copies it makes of itself.
+                if exe.ends_with(" (deleted)") && parent.and_then(programs::exe).as_ref() == Some(&exe) {
+                    continue;
+                }
+                programs::check_start(&mut self.g, &exe, parent, &parent.map(programs::name).unwrap_or_default());
+            }
+        }
+        let mut last = std::mem::take(&mut self.modules);
+        let reach = programs::check_modules(&mut self.g, &mut last);
+        self.modules = last;
+        if !reach.is_empty() {
+            self.g.log.status(programs::MODULES, reach);
+        }
+        let mut text = match noted {
+            true => "all users",
+            false => "yours, running 1 s or longer; the rest needs rasd-setup",
+        }
+        .to_string();
+        if self.starts.missed > 0 {
+            text += &format!("; {} missed", self.starts.missed);
+        }
+        self.g.log.status(programs::STARTS, text);
+    }
+
+    /// Looks at the programs that the kernel noted. Returns whether it does.
+    fn look_at_noted(&mut self) -> bool {
+        let Some(new) = self.starts.read() else { return false };
+        for s in &new {
+            // A container's paths are its own, and running odd things is what many are for.
+            if self.space.is_some_and(|own| own != s.space) {
+                continue;
+            }
+            programs::check_noted(&mut self.g, s);
+            if s.path.ends_with("/makepkg") {
+                // A package that is built by hand, outside the helpers' folders.
+                if let Ok(dir) = fs::read_link(format!("/proc/{}/cwd", s.pid))
+                    && !self.helpers.iter().any(|h| dir.starts_with(h))
+                {
+                    install::check(&mut self.g, &dir);
+                }
+            }
+            self.recent.push_back((s.pid, s.start, programs::noted_path(&s.path)));
+        }
+        self.recent.drain(..self.recent.len().saturating_sub(RECENT));
+        // One that hides right away is found here, long before its id gets its turn.
+        if !new.is_empty()
+            && let Ok(listed) = programs::pids()
+            && programs::sees_all(&listed)
+        {
+            let missing = new.iter().map(|s| s.pid).filter(|p| !listed.contains(p)).collect();
+            for pid in programs::confirm_hidden(missing, programs::pids).unwrap_or_default() {
+                self.report_hidden(pid);
+            }
+        }
+        true
+    }
+
+    fn look_at_connections(&mut self) {
+        let recent = &self.recent;
+        let path_of = |(pid, start): (i32, u64)| {
+            let noted = recent.iter().rev().find(|r| (r.0, r.1) == (pid, start)).and_then(|r| r.2.clone());
+            // For a script this is the script, and not the shell that runs it.
+            let noted = noted.filter(|p| p.starts_with('/'));
+            noted.or_else(|| programs::exe(pid).filter(|_| programs::is_same(pid, start)))
+        };
+        let reach = self.connections.look(&mut self.g, &self.kernel, path_of, CONNECT_EVERY as i64);
+        self.g.log.status(connect::CHECK, reach);
+    }
+
+    fn report_hidden(&mut self, pid: i32) {
+        let name = programs::name(pid);
+        let name = if name.is_empty() { "A process".to_string() } else { name };
+        let text = format!("{name} is running as process {pid}, but is missing from the system's process list");
+        self.g.report(programs::HIDDEN, &format!("{pid} {name}"), text);
+    }
+
+    fn look_for_hidden(&mut self) {
+        if !programs::pids().is_ok_and(|p| programs::sees_all(&p)) {
+            let text = "off: other users' processes not visible";
+            return self.g.log.status(programs::HIDDEN, text.into());
+        }
+        for pid in self.sweep.step(programs::pids).unwrap_or_default() {
+            self.report_hidden(pid);
+        }
+        let text = match self.sweep.complete {
+            true => "new ones every 30 s, all in rounds",
+            false => "first round",
+        };
+        self.g.log.status(programs::HIDDEN, text.into());
+    }
+
+    /// Asks the AUR about every package once, to know the maintainers, and from then on only about
+    /// those that are being updated.
+    fn ask_aur(&mut self) {
+        if !self.g.settings.ask_aur {
+            return self.install_status("off");
+        }
+        let now = time::now();
+        // A clock that was set back must not put it off for long.
+        if self.asked.is_some() || now < self.ask_at && self.ask_at - now <= LONGEST_ASK_AGAIN {
+            return;
+        }
+        let last = self.g.log.memory.get("state", "asked").and_then(|t| t.parse().ok());
+        if let (Some(last), true) = (last, self.updated.is_empty()) {
+            return self.install_status(&format!("checked {}", time::format(last)));
+        }
+        self.asking = std::mem::take(&mut self.updated);
+        let only = last.map(|_| self.asking.clone());
+        let (send, receive) = channel();
+        self.asked = Some(receive);
+        // If it can't start, that shows as no answer.
+        let _ = std::thread::Builder::new().spawn(move || send.send(install::maintainers(only.as_ref())));
+    }
+
+    fn hear_from_aur(&mut self) {
+        let Some(asked) = &self.asked else { return };
+        let answer = match asked.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("no answer".into()),
+            Ok(answer) => answer,
+        };
+        self.asked = None;
+        match answer {
+            Ok(answer) => {
+                install::compare_maintainers(&mut self.g, &answer);
+                self.g.log.memory.set("state", "asked", &time::now().to_string());
+                self.ask_again = ASK_AGAIN;
+            }
+            Err(e) => {
+                self.updated.append(&mut self.asking);
+                self.ask_at = time::now() + self.ask_again;
+                self.ask_again = (self.ask_again * 2).min(LONGEST_ASK_AGAIN);
+                self.install_status(&format!("not checked: {e}"));
+            }
+        }
+    }
+
+    fn install_status(&mut self, maintainers: &str) {
+        let here = self.helpers.iter().any(|h| h.is_dir());
+        let scripts = if here { "yay and paru build scripts" } else { "no yay or paru folder" };
+        self.g.log.status(install::CHECK, format!("{scripts}; maintainers {maintainers}"));
+    }
+}

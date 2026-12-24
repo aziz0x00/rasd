@@ -1,0 +1,19 @@
+[package]
+name = "rasd"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A lightweight system monitor for Linux that remembers"
+license = "MIT"
+repository = "https://github.com/aziz0x00/rasd"
+
+[dependencies]
+libc = "0.2"
+sha2 = { version = "0.10", default-features = false }
+zstd = { version = "0.14", default-features = false }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

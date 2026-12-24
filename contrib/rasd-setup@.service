@@ -1,0 +1,16 @@
+# Counts network use per app and notes program starts, for the user after the @. Install as the README describes.
+[Unit]
+Description=Rasd's part inside the kernel, for %i
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/rasd-setup start %i
+ExecStop=/usr/local/bin/rasd-setup stop
+# Options that give the service its own view of the file system would hide what it sets up, so
+# there are none here. It may only load kernel programs, mount, and hand the counts to the user.
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_CHOWN
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

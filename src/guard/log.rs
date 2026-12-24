@@ -1,0 +1,206 @@
+//! What the guard found, what it already knows, and what it is able to check.
+//!
+//! Three small files in `guard/`, next to the history. They belong to the user, so malware with
+//! the user's rights could edit them. Every finding is therefore also written to standard error,
+//! which systemd keeps in a journal that only root can change.
+
+use super::Finding;
+use crate::say;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+/// Findings written per hour and check. Something that sets off thousands must neither fill the
+/// disk nor drown out the other checks.
+const MAX_PER_HOUR: usize = 50;
+/// Findings remembered as reported. The oldest go first.
+const MAX_REPORTED: usize = 5000;
+/// The findings file is started anew above this size. One older file is kept.
+const MAX_SIZE: u64 = 1 << 20;
+
+fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    let new = path.with_extension("new");
+    let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_data()?;
+    fs::rename(new, path)
+}
+
+/// Makes text safe to show in a terminal and to keep on one line.
+pub fn plain(text: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    };
+    text.chars().map(|c| if hidden(c) { '?' } else { c }).collect()
+}
+
+/// Shortens text to at most `max` characters.
+pub fn short(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &text[..i]),
+        None => text.to_string(),
+    }
+}
+
+/// What the guard has seen before, by kind and name.
+pub struct Memory {
+    path: PathBuf,
+    map: BTreeMap<(String, String), String>,
+    changed: bool,
+}
+
+impl Memory {
+    fn open(path: PathBuf) -> io::Result<Self> {
+        let text = match fs::read(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            text => text?,
+        };
+        let mut map = BTreeMap::new();
+        for line in String::from_utf8_lossy(&text).lines() {
+            let mut f = line.splitn(3, '\t');
+            if let (Some(kind), Some(name), Some(value)) = (f.next(), f.next(), f.next()) {
+                map.insert((kind.to_string(), name.to_string()), value.to_string());
+            }
+        }
+        Ok(Memory { path, map, changed: false })
+    }
+
+    pub fn get(&self, kind: &str, name: &str) -> Option<&str> {
+        self.map.get(&(kind.to_string(), plain(name))).map(String::as_str)
+    }
+
+    pub fn set(&mut self, kind: &str, name: &str, value: &str) {
+        let (key, value) = ((kind.to_string(), plain(name)), plain(value));
+        if self.map.get(&key) != Some(&value) {
+            self.map.insert(key, value);
+            self.changed = true;
+        }
+    }
+
+    pub fn remove(&mut self, kind: &str, name: &str) {
+        self.changed |= self.map.remove(&(kind.to_string(), plain(name))).is_some();
+    }
+
+    pub fn names(&self, kind: &str) -> Vec<String> {
+        self.map.keys().filter(|k| k.0 == kind).map(|k| k.1.clone()).collect()
+    }
+
+    /// Remembers that something was reported.
+    pub fn set_reported(&mut self, key: &str, ts: i64) {
+        self.set("reported", key, &ts.to_string());
+        let mut all: Vec<(i64, String)> = Vec::new();
+        for (k, v) in self.map.iter().filter(|(k, _)| k.0 == "reported") {
+            all.push((v.parse().unwrap_or(0), k.1.clone()));
+        }
+        if all.len() > MAX_REPORTED {
+            all.sort();
+            all[..MAX_REPORTED / 10].iter().for_each(|(_, k)| self.remove("reported", k));
+        }
+    }
+
+    pub fn save(&mut self) -> io::Result<()> {
+        if self.changed {
+            let text: String = self.map.iter().map(|((k, n), v)| format!("{k}\t{n}\t{v}\n")).collect();
+            write_private(&self.path, &text)?;
+            self.changed = false;
+        }
+        Ok(())
+    }
+}
+
+/// The guard's files.
+pub struct Log {
+    dir: PathBuf,
+    pub memory: Memory,
+    status: BTreeMap<String, String>,
+    hour: i64,
+    this_hour: HashMap<String, usize>,
+}
+
+impl Log {
+    /// `dir` is the directory that also holds the history.
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        let dir = dir.join("guard");
+        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        let memory = Memory::open(dir.join("known"))?;
+        // What an earlier run was able to check says nothing about this one.
+        let _ = fs::remove_file(dir.join("status"));
+        Ok(Log { dir, memory, status: BTreeMap::new(), hour: 0, this_hour: HashMap::new() })
+    }
+
+    #[cfg(test)]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Writes a finding down, and returns whether there was still room for it this hour. Without
+    /// room, it is found again later.
+    pub fn add(&mut self, f: &Finding) -> io::Result<bool> {
+        if f.ts / 3600 != self.hour {
+            self.hour = f.ts / 3600;
+            self.this_hour.clear();
+        }
+        let n = self.this_hour.entry(f.check.clone()).or_default();
+        *n += 1;
+        let text = match *n {
+            n if n < MAX_PER_HOUR => plain(&f.text),
+            MAX_PER_HOUR => "Too many findings of this kind. More of them are held back this hour.".to_string(),
+            _ => return Ok(false),
+        };
+        let room = *n < MAX_PER_HOUR;
+        say(&format!("<4>{}: {text}", f.check));
+        let path = self.dir.join("findings");
+        if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_SIZE) {
+            fs::rename(&path, self.dir.join("findings.old"))?;
+        }
+        let mut file = OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
+        file.write_all(format!("{}\t{}\t{text}\n", f.ts, f.check).as_bytes())?;
+        Ok(room)
+    }
+
+    /// Says how far a check reaches right now. People see this next to the findings, so that
+    /// silence is never taken for more than it is.
+    pub fn status(&mut self, check: &str, text: String) {
+        if self.status.get(check) != Some(&text) {
+            self.status.insert(check.to_string(), text);
+            let all: String =
+                self.status.iter().map(|(k, v)| format!("{k}\t{}\n", plain(v))).collect();
+            if let Err(e) = write_private(&self.dir.join("status"), &all) {
+                say(&format!("can't write the guard's status: {e}"));
+            }
+        }
+    }
+}
+
+/// Reads the findings back, oldest first.
+pub fn findings(dir: &Path) -> io::Result<Vec<Finding>> {
+    let mut all = Vec::new();
+    for name in ["findings.old", "findings"] {
+        let text = match fs::read(dir.join("guard").join(name)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            text => text?,
+        };
+        for line in String::from_utf8_lossy(&text).lines() {
+            let mut f = line.splitn(3, '\t');
+            if let (Some(ts), Some(check), Some(text)) = (f.next(), f.next(), f.next())
+                && let Ok(ts) = ts.parse()
+            {
+                all.push(Finding { ts, check: plain(check), text: plain(text) });
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// Each check, and how far it reached when the recorder last ran.
+pub fn status(dir: &Path) -> io::Result<Vec<(String, String)>> {
+    let text = match fs::read(dir.join("guard/status")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        text => text?,
+    };
+    let text = String::from_utf8_lossy(&text);
+    Ok(text.lines().filter_map(|l| l.split_once('\t')).map(|(k, v)| (plain(k), plain(v))).collect())
+}

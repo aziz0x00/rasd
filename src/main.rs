@@ -1,0 +1,323 @@
+//! The command people type: the full-screen interface, or plain text for one question.
+
+use rasd::app::Via;
+use rasd::net::counters::{Peer, Talk};
+use rasd::net::log;
+use rasd::{codec, guard};
+use rasd::row::*;
+use rasd::sample::Sampler;
+use rasd::store::{HOURS, MINUTES, Store, TALKS, TIERS, default_dir};
+use rasd::units::{bytes, kib, peer, percent};
+use rasd::{time, ui};
+use std::collections::{BTreeMap, HashMap};
+use std::error::Error;
+use std::io::{self, IsTerminal, Write};
+use std::thread::sleep;
+use std::time::Duration;
+
+const HELP: &str = "\
+Usage: rasd [command]
+
+  rasd alone opens the full-screen interface. Press ? there for its keys.
+
+  now                    What each app is using
+  at <date> [hour[:min]] What each app used then, such as: rasd at 2025-11-14 21
+  net [date [hour]]      Who each app talks to, now or in that hour
+  apps                   Which app each process was given to, and why
+  alerts                 What the guard found, and what it is able to check
+  status                 What is recorded, and how much space it takes
+  --version              Which version this is
+
+History comes from rasd-recorder. It is kept in ~/.local/state/rasd, or in RASD_DIR.
+";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut out = String::new();
+    let result = match args.as_slice() {
+        ["now"] => now(&mut out),
+        ["at", when @ ..] if !when.is_empty() => at(&mut out, &when.join(" ")),
+        ["net"] => net_now(&mut out),
+        ["net", when @ ..] => net_at(&mut out, &when.join(" ")),
+        ["apps"] => apps(&mut out),
+        ["alerts"] => alerts(&mut out),
+        ["status"] => status(&mut out),
+        [] if io::stdin().is_terminal() && io::stdout().is_terminal() => {
+            store().and_then(|s| Ok(ui::run(s)?))
+        }
+        ["version" | "-V" | "--version"] => {
+            out.push_str(concat!("rasd ", env!("CARGO_PKG_VERSION"), "\n"));
+            Ok(())
+        }
+        [] | ["help" | "-h" | "--help"] => {
+            out.push_str(HELP);
+            Ok(())
+        }
+        _ => Err("unknown command; see rasd help".into()),
+    };
+    // A closed pipe, as with `rasd apps | head`, is not an error.
+    let _ = io::stdout().write_all(out.as_bytes());
+    if let Err(e) = result {
+        // Not `eprintln`, which would abort if the terminal is gone.
+        let _ = writeln!(io::stderr(), "rasd: {e}");
+        std::process::exit(1);
+    }
+}
+
+type Done = Result<(), Box<dyn Error>>;
+
+fn store() -> Result<Store, Box<dyn Error>> {
+    Ok(Store::open(default_dir().ok_or("no home directory; set RASD_DIR")?))
+}
+
+fn now(out: &mut String) -> Done {
+    let mut sampler = Sampler::new()?;
+    // The first look works hard, and would show Rasd itself as what keeps the computer busy.
+    sampler.sample(time::now())?;
+    sleep(Duration::from_millis(500));
+    let mut row = sampler.sample(time::now())?;
+    row.keep_top(15);
+    show(out, &row, false);
+    Ok(())
+}
+
+fn at(out: &mut String, when: &str) -> Done {
+    let ts = time::parse(when).ok_or("write the time as 2025-11-14 21 or 2025-11-14 21:30")?;
+    let store = store()?;
+    let minute = if when.contains(':') { store.at(&MINUTES, ts)? } else { None };
+    let (mut row, step) = match minute {
+        Some(row) => (row, MINUTES.step),
+        None => match store.at(&HOURS, ts)? {
+            Some(row) => (row, HOURS.step),
+            None => return Err(format!("nothing was recorded in the hour of {when}").into()),
+        },
+    };
+    let unit = if step == 3600 { "Hour" } else { "Minute" };
+    *out += &format!("{unit} from {}", time::format(row.ts));
+    if (row.secs as i64) < step * 98 / 100 {
+        *out += &format!(", with only {} of {} minutes recorded", row.secs.div_ceil(60), step / 60);
+    }
+    out.push('\n');
+    row.keep_top(20);
+    show(out, &row, true);
+    Ok(())
+}
+
+fn show(out: &mut String, row: &Row, past: bool) {
+    let s = &row.sys;
+    let threads = s[CPUS].max(1);
+    *out += &format!(
+        "Processor {} of {} threads   Memory {} of {}   Swap {}\n",
+        percent((s[CPU] / threads).min(10_000)), threads, kib(s[MEM]), kib(s[MEM_TOTAL]), kib(s[SWAP]),
+    );
+    *out += &format!(
+        "Disk {} read, {} written   Network {} in, {} out\n",
+        bytes(s[READ]), bytes(s[WRITE]), bytes(s[NET_RX]), bytes(s[NET_TX]),
+    );
+    if past {
+        let app = row.peak_app.as_deref().unwrap_or("nothing in particular");
+        let peak = percent((s[CPU_PEAK] / threads).min(10_000));
+        *out += &format!("Busiest at {}: {peak}, mostly {app}\n", time::format(row.peak_ts));
+    }
+    let net = s[NET_SECS] > 0;
+    if !net {
+        *out += "Network use per app wasn't counted; see rasd net\n";
+    } else if s[NET_SECS] < row.secs as u64 * 98 / 100 {
+        *out += &format!("Network use per app was counted for {} of {} seconds\n", s[NET_SECS], row.secs);
+    }
+    let wide = row.apps.iter().map(|a| a.0.chars().count() + 1).fold(32, usize::max);
+    *out += &format!("\n{:<wide$}{:>9}{:>9}{:>11}{:>11}{:>11}", "APP", "CPU", "PEAK", "MEMORY", "READ", "WRITTEN");
+    *out += &if net { format!("{:>11}{:>11}\n", "NET IN", "NET OUT") } else { "\n".into() };
+    for (app, c) in &row.apps {
+        *out += &format!(
+            "{:<wide$}{:>9}{:>9}{:>11}{:>11}{:>11}",
+            app, percent(c[CPU]), percent(c[CPU_PEAK]), kib(c[MEM]), bytes(c[READ]), bytes(c[WRITE]),
+        );
+        *out += &if net {
+            format!("{:>11}{:>11}\n", bytes(c[NET_RX]), bytes(c[NET_TX]))
+        } else {
+            "\n".into()
+        };
+    }
+    if s[CPU_UNKNOWN] >= 100 {
+        *out += &format!("{:<wide$}{:>9}\n", "(not tied to an app)", percent(s[CPU_UNKNOWN]));
+    }
+}
+
+const NOT_COUNTED: &str = "\
+network use per app isn't being counted. The kernel has to be told to, once per start of the
+computer, with: sudo rasd-setup start $USER
+The README shows how to do that automatically";
+
+fn net_now(out: &mut String) -> Done {
+    let mut sampler = Sampler::new()?;
+    if sampler.net().is_for_another() {
+        return Err("network use per app is being counted, but for another user to read".into());
+    }
+    let Some(since) = sampler.net().since() else { return Err(NOT_COUNTED.into()) };
+    let since = since.duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+    sleep(Duration::from_secs(1));
+    let row = sampler.sample(time::now())?;
+    sampler.talks();
+    let now = row.apps.iter().map(|(app, c)| (app.clone(), [c[NET_RX], c[NET_TX]])).collect();
+    *out += &format!("In the last second, and in total since {}\n", time::format(since));
+    show_net(out, Some(&now), &sampler.net().total_apps(), sampler.net().total_talks());
+    Ok(())
+}
+
+fn net_at(out: &mut String, when: &str) -> Done {
+    let ts = time::parse(when).ok_or("write the time as 2025-11-14 21")?;
+    let start = ts - ts.rem_euclid(HOURS.step);
+    let store = store()?;
+    let row = store.at(&HOURS, ts)?.filter(|r| r.sys[NET_SECS] > 0);
+    let row = row.ok_or_else(|| format!("no network use per app was recorded in the hour of {when}"))?;
+    let talks = store.talks(start, start + HOURS.step)?.pop().map(|h| h.1).unwrap_or_default();
+    *out += &format!("Hour from {}", time::format(row.ts));
+    if row.sys[NET_SECS] < HOURS.step as u64 * 98 / 100 {
+        *out += &format!(", with only {} of 60 minutes counted", row.sys[NET_SECS].div_ceil(60));
+    }
+    out.push('\n');
+    if talks.is_empty() {
+        *out += "Who the apps talked to is not known for this hour. It is deleted after 90 days.\n";
+    }
+    let apps = row.apps.iter().map(|(app, c)| (app.clone(), [c[NET_RX], c[NET_TX]])).collect();
+    show_net(out, None, &apps, talks);
+    Ok(())
+}
+
+/// Lists apps by how much they used the network, each with the peers it used it with most.
+fn show_net(
+    out: &mut String,
+    now: Option<&HashMap<App, [u64; 2]>>,
+    total: &HashMap<App, [u64; 2]>,
+    talks: Vec<Talk>,
+) {
+    const PEERS: usize = 6;
+    let size = |b: &[u64; 2]| b[0].saturating_add(b[1]);
+    let mut by_app: HashMap<App, Vec<(Peer, [u64; 2])>> = HashMap::new();
+    for t in talks {
+        by_app.entry(t.app).or_default().push((t.peer, t.bytes));
+    }
+    let mut apps: Vec<(&App, [u64; 2])> =
+        total.iter().filter(|a| size(a.1) > 0 || by_app.contains_key(a.0)).map(|a| (a.0, *a.1)).collect();
+    // The hourly history holds only the biggest apps, so some may appear among the talks alone.
+    let missing = by_app.keys().filter(|a| !total.contains_key(*a));
+    apps.extend(missing.map(|a| {
+        let sum = |i: usize| by_app[a].iter().map(|p| p.1[i]).fold(0, u64::saturating_add);
+        (a, [sum(0), sum(1)])
+    }));
+    apps.sort_by_key(|(app, b)| (std::cmp::Reverse(size(b)), *app));
+    let line = |name: &str, now: Option<[u64; 2]>, b: [u64; 2]| {
+        let now = now.map_or(String::new(), |n| format!("{:>11}{:>11}", bytes(n[0]), bytes(n[1])));
+        format!("{name:<52}{now}{:>11}{:>11}\n", bytes(b[0]), bytes(b[1]))
+    };
+    let head = if now.is_some() { format!("{:>11}{:>11}", "IN/S", "OUT/S") } else { String::new() };
+    *out += &format!("\n{:<52}{head}{:>11}{:>11}\n", "APP", "IN", "OUT");
+    for (app, b) in apps {
+        *out += &line(app, now.map(|n| n.get(app).copied().unwrap_or_default()), b);
+        let mut peers = by_app.get(app).cloned().unwrap_or_default();
+        // The ones that were added up go last, and so do those that don't fit.
+        peers.sort_by_key(|(p, b)| (*p == log::OTHERS, std::cmp::Reverse(size(b)), *p));
+        let shown = if peers.len() > PEERS + 1 { PEERS } else { peers.len() };
+        let blank = if now.is_some() { " ".repeat(22) } else { String::new() };
+        for (p, b) in &peers[..shown] {
+            *out += &format!("  {:<50}{blank}{:>11}{:>11}\n", peer(p), bytes(b[0]), bytes(b[1]));
+        }
+        if peers.len() > shown {
+            let sum = |i: usize| peers[shown..].iter().map(|p| p.1[i]).fold(0, u64::saturating_add);
+            let rest = format!("and {} more", peers.len() - shown);
+            *out += &format!("  {rest:<50}{blank}{:>11}{:>11}\n", bytes(sum(0)), bytes(sum(1)));
+        }
+    }
+}
+
+fn apps(out: &mut String) -> Done {
+    let sampler = Sampler::new()?;
+    let mut groups: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+    let all: Vec<_> = sampler.processes().collect();
+    for p in all.iter().filter(|p| p.via != Via::Kernel) {
+        groups.entry(p.app).or_default().push(p);
+    }
+    for (app, mut procs) in groups {
+        procs.sort_by_key(|p| p.pid);
+        *out += &format!("{app}  ({} processes)\n", procs.len());
+        for p in procs {
+            let via = match p.via {
+                Via::Kernel => "kernel",
+                Via::Container => "container",
+                Via::Terminal => "terminal command",
+                Via::AppUnit => "app unit",
+                Via::Service => "service",
+                Via::Ancestry => "parent process",
+            };
+            *out += &format!("  {:>8}  {:<24}{:<18}{}\n", p.pid, p.name, via, p.cgroup.escape_debug());
+        }
+    }
+    Ok(())
+}
+
+fn alerts(out: &mut String) -> Done {
+    let dir = default_dir().ok_or("no home directory; set RASD_DIR")?;
+    let found = guard::findings(&dir)?;
+    for f in found.iter().skip(found.len().saturating_sub(50)) {
+        *out += &format!("{}  {:<18}{}\n", time::format(f.ts), f.check, f.text);
+    }
+    if found.len() > 50 {
+        *out += &format!("({} older ones are in {}/guard/findings)\n", found.len() - 50, dir.display());
+    }
+    if found.is_empty() {
+        *out += "Nothing found by the checks below. That doesn't prove the system is clean.\n";
+    }
+    if !store()?.is_recording() {
+        *out += "\nNot watching now: start rasd-recorder\n";
+        return Ok(());
+    }
+    *out += "\nWatching now:\n";
+    let checks = guard::status(&dir)?;
+    if checks.is_empty() {
+        *out += "  nothing: the guard isn't running, or has just started\n";
+    }
+    for (check, reach) in checks {
+        *out += &format!("  {check:<18}{reach}\n");
+    }
+    Ok(())
+}
+
+fn status(out: &mut String) -> Done {
+    let store = store()?;
+    *out += if store.is_recording() { "Recording\n" } else { "Not recording: start rasd-recorder\n" };
+    let counting = Sampler::new()?.net().since().is_some();
+    *out += if counting { "Counting network use per app\n" } else { "Not counting network use per app: see rasd net\n" };
+    for tier in TIERS.into_iter().chain([&TALKS]) {
+        let (mut size, mut rows, mut damaged) = (0, 0, 0);
+        let mut span: Option<(i64, i64)> = None;
+        for file in store.files(tier)? {
+            let data = std::fs::read(file)?;
+            size += data.len() as u64;
+            let times: Vec<i64> = if tier.name == TALKS.name {
+                let read = log::read(&data);
+                damaged += read.damaged as u64;
+                read.rows.iter().map(|r| r.0).collect()
+            } else {
+                let read = codec::read(&data);
+                damaged += read.damaged as u64;
+                read.rows.iter().map(|r| r.ts).collect()
+            };
+            rows += times.len();
+            for ts in times {
+                let (from, to) = span.unwrap_or((ts, ts));
+                span = Some((from.min(ts), to.max(ts)));
+            }
+        }
+        *out += &format!("{:<8}{:>9}{:>9} rows", tier.name, bytes(size), rows);
+        if let Some((from, to)) = span {
+            *out += &format!("  {} to {}", time::format(from), time::format(to));
+        }
+        if damaged > 0 {
+            *out += &format!("  {} unreadable", bytes(damaged));
+        }
+        out.push('\n');
+    }
+    Ok(())
+}
