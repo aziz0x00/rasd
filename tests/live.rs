@@ -50,15 +50,6 @@ fn counts_programs_too_short_to_see() {
 }
 
 #[test]
-fn counts_a_childs_writes_once() {
-    // `dd` hands its writes to `bash`, which is seen alive and hands them to the script.
-    let script = "bash -c 'dd if=/dev/zero of=out bs=1M count=20 conv=fsync 2>/dev/null; sleep 1; :'; sleep 1; rm out";
-    let used = measure("writer.sh", &["bash", "dd"], script, 3500);
-    let mb = used[WRITE] >> 20;
-    assert!((20..=21).contains(&mb), "{mb} MB");
-}
-
-#[test]
 fn counts_forked_memory_once() {
     // Four processes that share the same 50 MB.
     let script = "x=$(head -c 50000000 /dev/zero | tr '\\0' x); for i in 1 2 3; do (sleep 2; :) & done; wait";
@@ -89,4 +80,16 @@ fn helpers_follow_a_program_that_becomes_another() {
     assert_eq!(after.0, after.1);
     // Under a test runner, the runner itself may name the app both times.
     assert!(after.0 == "tail" || after.0 == before);
+}
+
+#[test]
+fn counts_a_childs_writes_once() {
+    // `dd` hands its writes to `bash`, which is seen alive and hands them to the script, which
+    // then uses no processor time that would draw attention to it.
+    let child = "bash -c 'dd if=/dev/zero of=out bs=1M count=10 conv=fsync 2>/dev/null; sleep 0.4; :'";
+    // Several times, to end at different points of the cycle in which idle processes are read.
+    let script = format!("for i in 1 2 3 4; do {child}; read -t 0.6 < <(sleep 1); done; sleep 1; rm out");
+    let used = measure("writer.sh", &["bash", "dd"], &script, 7000);
+    let mb = used[WRITE] >> 20;
+    assert!((40..=41).contains(&mb), "{mb} MB");
 }

@@ -33,7 +33,8 @@ pub enum Via {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
-    /// `firefox`, `service:sshd`, `container:1f2e3d4c5b6a` or `kernel`.
+    /// `firefox`, `service:sshd`, `container:1f2e3d4c5b6a` or `kernel`. Containers get their name
+    /// later, from [`crate::container`].
     pub key: String,
     pub via: Via,
 }

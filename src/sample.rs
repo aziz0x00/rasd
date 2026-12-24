@@ -1,21 +1,32 @@
 //! Turns two looks at the system into one row, with usage given to apps.
 
 use crate::app::{self, Group, Info};
+use crate::container;
 use crate::procfs::{self, Proc, Stat, System};
 use crate::row::*;
 use crate::time;
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::os::fd::OwnedFd;
 
 /// How often, in samples, a known process's unit is checked again. Desktops move a new app into
 /// its own unit shortly after starting it, so young processes are checked every time.
 const RECHECK: u64 = 60;
+/// How often memory and disk use are read for a process that seems idle. Not much
+/// less often, because large writes can take almost no processor time, and what wasn't read when
+/// a process ends counts for its parent.
+const IDLE: u64 = 5;
+/// How often to measure again what large processes share, which is slow.
+const REMEASURE: u64 = 300;
+/// Files left for everything but the ones kept open for each process.
+const SPARE_FILES: usize = 64;
 const YOUNG: u64 = 3;
 /// Forked copies of smaller processes aren't worth the cost of measuring what they share.
 const LARGE_KIB: u64 = 8 << 10;
 
 struct Process {
     stat: Stat,
+    stat_file: Option<OwnedFd>,
     comm: Vec<u8>,
     info: Info,
     app: App,
@@ -26,6 +37,8 @@ struct Process {
     /// The last totals that could be read, and whether they still can be.
     io: Option<[u64; 2]>,
     io_readable: bool,
+    /// Whether the totals grew when they were last read.
+    io_busy: bool,
     first_seen: u64,
     last_seen: u64,
 }
@@ -43,11 +56,13 @@ pub struct Sampler {
     proc: Proc,
     procs: HashMap<i32, Process>,
     names: HashSet<App>,
+    containers: container::Names,
     ended: HashMap<i32, Known>,
     system: System,
     awake: f64,
     tick: u64,
     hz: u64,
+    max_open: usize,
 }
 
 /// One process and the app it was given to.
@@ -63,17 +78,21 @@ pub struct Assigned<'a> {
 impl Sampler {
     /// Takes the first look, which later ones are compared with.
     pub fn new() -> io::Result<Self> {
+        let mut proc = Proc::open()?;
+        let system = proc.system()?;
         let mut s = Sampler {
-            proc: Proc::open()?,
+            proc,
             procs: HashMap::new(),
             names: HashSet::new(),
+            containers: container::Names::default(),
             ended: HashMap::new(),
-            system: procfs::system()?,
+            system,
             awake: time::awake(),
             tick: 0,
             hz: procfs::ticks_per_second(),
+            max_open: procfs::max_open_files().saturating_sub(SPARE_FILES),
         };
-        s.scan()?;
+        s.scan(true)?;
         Ok(s)
     }
 
@@ -91,10 +110,10 @@ impl Sampler {
     /// Returns what happened since the last call, which is `now` or a little before it.
     pub fn sample(&mut self, now: i64) -> io::Result<Row> {
         self.tick += 1;
-        let system = procfs::system()?;
+        let system = self.proc.system()?;
         let awake = time::awake();
         let secs = (awake - self.awake).max(0.001);
-        let used = self.scan()?;
+        let used = self.scan(system.started != self.system.started)?;
         let before = std::mem::replace(&mut self.system, system);
         self.awake = awake;
 
@@ -150,8 +169,9 @@ impl Sampler {
         })
     }
 
-    /// Reads every process, and returns what each app used since the last scan.
-    fn scan(&mut self) -> io::Result<HashMap<App, Known>> {
+    /// Reads every process, and returns what each app used since the last scan. Listing them is
+    /// slow, so it is left out if no process was `started` since.
+    fn scan(&mut self, started: bool) -> io::Result<HashMap<App, Known>> {
         let first = self.procs.is_empty();
         let tick = self.tick;
         // What each process used, including children it collected.
@@ -159,31 +179,54 @@ impl Sampler {
         let mut fresh = Vec::new();
         let mut measure = HashSet::new();
         let mut gone: HashMap<i32, (i32, Known)> = HashMap::new();
-        for pid in self.proc.pids()? {
-            let mut comm = match self.procs.get_mut(&pid) {
-                Some(p) => std::mem::take(&mut p.comm),
-                None => Vec::new(),
+        let pids = if started { self.proc.pids()? } else { self.procs.keys().copied().collect() };
+        for pid in pids {
+            let (mut file, mut comm) = match self.procs.get_mut(&pid) {
+                Some(p) => (p.stat_file.take(), std::mem::take(&mut p.comm)),
+                None => Default::default(),
             };
-            let had = comm.clone();
             // A process that ended since the listing is handled below.
-            let Some(stat) = self.proc.stat(pid, &mut comm) else {
+            let Some((stat, renamed)) = self.proc.stat(pid, &mut file, &mut comm) else {
                 self.procs.entry(pid).and_modify(|p| p.comm = comm);
                 continue;
             };
-            let mem_kib = self.proc.anon_kib(pid).unwrap_or(0);
+            if self.procs.len() >= self.max_open {
+                file = None;
+            }
             let known = self.procs.get(&pid);
             let same = known.is_some_and(|p| p.stat.start == stat.start);
+            let due = |every: u64| (tick + pid as u64).is_multiple_of(every);
+            let idle = same && !renamed && known.is_some_and(|p| p.stat.time == stat.time);
+            // The kernel's own threads have no memory, and nobody collects their disk use.
+            let kernel = known.is_some_and(|p| p.via == app::Via::Kernel);
+            let read_anyway = due(if kernel { RECHECK } else { IDLE });
+            let same_mem = idle && !read_anyway && known.is_some_and(|p| p.stat.rss == stat.rss);
+            // A child that just ended was added to the totals, which must be noticed while it is
+            // still known how much of that isn't new.
+            let same_io = idle
+                && !read_anyway
+                && !self.ended.contains_key(&pid)
+                && known.is_some_and(|p| !p.io_busy);
+            let mem_kib = match known {
+                Some(p) if same_mem => p.mem_kib,
+                _ => self.proc.anon_kib(pid).unwrap_or(0),
+            };
             // Once refused, a process's disk use stays unreadable until it runs a new program.
-            let readable = !same || comm != had || known.is_some_and(|p| p.io_readable);
-            let io = if readable { self.proc.io(pid).ok() } else { None };
+            let readable = !same || renamed || known.is_some_and(|p| p.io_readable);
+            let io = match known {
+                Some(p) if same_io => p.io,
+                _ if readable => self.proc.io(pid).ok(),
+                _ => None,
+            };
             if !same {
                 if let Some(old) = self.procs.remove(&pid) {
                     gone.insert(pid, old.total());
                 }
                 let info = Info { ppid: stat.ppid, tty: stat.tty, ..Info::default() };
                 self.procs.insert(pid, Process {
-                    stat, comm, info, app: "?".into(), via: app::Via::Ancestry, mem_kib,
-                    shared_kib: 0, io, io_readable: io.is_some(), first_seen: tick, last_seen: tick,
+                    stat, stat_file: file, comm, info, app: "?".into(), via: app::Via::Ancestry, mem_kib,
+                    shared_kib: 0, io, io_readable: io.is_some(),
+                    io_busy: true, first_seen: tick, last_seen: tick,
                 });
                 fresh.push(pid);
                 if mem_kib > LARGE_KIB {
@@ -205,21 +248,28 @@ impl Sampler {
                 io_used,
             ));
             let age = tick - p.first_seen;
-            let due = (tick + pid as u64).is_multiple_of(RECHECK);
-            if comm != had || age <= YOUNG || due {
+            if renamed || age <= YOUNG || due(RECHECK) {
                 fresh.push(pid);
             }
-            if mem_kib > LARGE_KIB && (comm != had || due) {
+            if mem_kib > LARGE_KIB && (renamed || due(REMEASURE)) {
                 measure.insert(pid);
             }
             (p.info.ppid, p.info.tty) = (stat.ppid, stat.tty);
-            (p.stat, p.comm, p.mem_kib, p.last_seen) = (stat, comm, mem_kib, tick);
+            (p.stat, p.stat_file, p.comm) = (stat, file, comm);
+            (p.mem_kib, p.last_seen) = (mem_kib, tick);
             // The old totals stay, because they are part of what the parent will collect.
-            (p.io, p.io_readable) = (io.or(p.io), io.is_some());
+            if !same_io {
+                (p.io, p.io_readable) = (io.or(p.io), io.is_some());
+                p.io_busy = io_used != [0; 2];
+            }
         }
 
         for (&pid, p) in self.procs.iter().filter(|(_, p)| p.last_seen != tick) {
             gone.insert(pid, p.total());
+            if p.shared_kib > 0 {
+                // What it shared may now belong to its parent alone.
+                measure.insert(p.stat.ppid);
+            }
         }
         self.procs.retain(|_, p| p.last_seen == tick);
         for pid in measure {
@@ -229,6 +279,7 @@ impl Sampler {
             }
         }
         self.identify(&fresh);
+        self.name_containers();
         self.settle(gone);
 
         let mut by_app: HashMap<App, Known> = HashMap::new();
@@ -298,21 +349,40 @@ impl Sampler {
         // Resolved after all names are known, because a parent can come later in the list.
         for pid in changed {
             let group = app::resolve(pid, |q| self.procs.get(&q).map(|p| &p.info));
-            let Some(Group { key, via }) = group else { continue };
-            let app = match self.names.get(key.as_str()) {
-                Some(app) => app.clone(),
-                None => {
-                    // Names nothing uses any more are dropped, so this can't grow forever.
-                    self.names.retain(|n| std::rc::Rc::strong_count(n) > 1);
-                    let app: App = key.into();
-                    self.names.insert(app.clone());
-                    app
-                }
-            };
+            let Some(Group { mut key, via }) = group else { continue };
+            if let Some(name) = key.strip_prefix("container:").and_then(|c| self.containers.get(c, self.tick)) {
+                key = format!("container:{name}");
+            }
+            let app = self.shared_name(key);
             if let Some(p) = self.procs.get_mut(&pid) {
                 (p.app, p.via) = (app, via);
             }
         }
+    }
+
+    /// Asks again for container names that couldn't be found, and renames whole containers at once.
+    fn name_containers(&mut self) {
+        let procs = &self.procs;
+        let running = |id: &str| {
+            procs.values().any(|p| p.app.strip_prefix("container:").is_some_and(|c| c == id))
+        };
+        for (id, name) in self.containers.retry(self.tick, running) {
+            let app = self.shared_name(format!("container:{name}"));
+            let old = format!("container:{id}");
+            self.procs.values_mut().filter(|p| *p.app == *old).for_each(|p| p.app = app.clone());
+        }
+    }
+
+    /// One copy of each name, shared by everything that uses it.
+    fn shared_name(&mut self, name: String) -> App {
+        if let Some(app) = self.names.get(name.as_str()) {
+            return app.clone();
+        }
+        // Names nothing uses any more are dropped, so this can't grow forever.
+        self.names.retain(|n| std::rc::Rc::strong_count(n) > 1);
+        let app: App = name.into();
+        self.names.insert(app.clone());
+        app
     }
 
     /// Passes the totals of ended processes to the ancestor that collects them.

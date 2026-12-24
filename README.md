@@ -28,8 +28,8 @@ It needs no root. Without root, disk use per app is only known for your own proc
 
 | | |
 |---|---|
-| Memory | 3 MB, and up to 20 MB for a moment when it rewrites a finished file |
-| Processor | about 0.8% of one thread with 490 processes, idle or during a Rust build |
+| Memory | 3 MB, plus 4 KB per process inside the kernel, and up to 20 MB for a moment when it rewrites a finished file |
+| Processor | about 0.4% of one thread with 490 processes, and 0.5% during a Rust build |
 | Disk | about 55 MB for 20 years |
 
 Memory and processor use were measured on a 4-thread cloud machine. The disk figure comes from
@@ -40,6 +40,8 @@ never off.
 
 **Apps.** Linux has no notion of an app, so Rasd combines several signals: containers, systemd
 units, the terminal a command was typed in, and parent processes. `src/app.rs` holds the rules.
+Containers get their name from Docker, if you may use it without root, or from Podman's files.
+Otherwise they are shown by id.
 
 **Short-lived programs.** A build starts thousands of programs that end before anyone can look at
 them. Linux adds their usage to the parent that started them, and Rasd picks it up there. What
