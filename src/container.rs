@@ -28,16 +28,21 @@ pub struct Names {
     docker_from: u64,
 }
 
+/// Where Docker may listen.
+pub fn sockets() -> Vec<PathBuf> {
+    let host = std::env::var("DOCKER_HOST").ok();
+    let host = host.and_then(|h| h.strip_prefix("unix://").map(PathBuf::from));
+    let own = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()).map(|d| Path::new(&d).join("docker.sock"));
+    host.into_iter().chain(own).chain([PathBuf::from("/run/docker.sock")]).collect()
+}
+
 impl Default for Names {
     fn default() -> Self {
         let dir = |k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let host = std::env::var("DOCKER_HOST").ok();
-        let host = host.and_then(|h| h.strip_prefix("unix://").map(PathBuf::from));
-        let own = dir("XDG_RUNTIME_DIR").map(|d| d.join("docker.sock"));
         let data = dir("XDG_DATA_HOME").or_else(|| dir("HOME").map(|h| h.join(".local/share")));
         let list = "containers/storage/overlay-containers/containers.json";
         Names::new(
-            host.into_iter().chain(own).chain([PathBuf::from("/run/docker.sock")]).collect(),
+            sockets(),
             data.into_iter().chain([PathBuf::from("/var/lib")]).map(|d| d.join(list)).collect(),
         )
     }
@@ -114,11 +119,19 @@ impl Names {
 }
 
 fn ask_docker(socket: &Path, id: &str) -> io::Result<Option<String>> {
-    let deadline = Instant::now() + PATIENCE;
+    // Only the container's own name starts with a slash. Quotes inside other values are escaped,
+    // so they can't imitate this.
+    let answer = ask(socket, &format!("/containers/{id}/json"), PATIENCE)?;
+    Ok(answer.and_then(|a| text_after(&a, "\"Name\":\"/")))
+}
+
+/// Asks Docker one question. There is no answer if it doesn't know what was asked about.
+pub fn ask(socket: &Path, path: &str, patience: Duration) -> io::Result<Option<String>> {
+    let deadline = Instant::now() + patience;
     let mut s = connect(socket)?;
-    s.set_write_timeout(Some(PATIENCE))?;
+    s.set_write_timeout(Some(patience))?;
     // Version 1.0 makes Docker close the connection after its answer.
-    write!(s, "GET /containers/{id}/json HTTP/1.0\r\n\r\n")?;
+    write!(s, "GET {path} HTTP/1.0\r\n\r\n")?;
     let mut answer = Vec::new();
     let mut part = [0; 4096];
     while answer.len() < MAX_ANSWER {
@@ -134,14 +147,13 @@ fn ask_docker(socket: &Path, id: &str) -> io::Result<Option<String>> {
     }
     let answer = String::from_utf8_lossy(&answer);
     let found = answer.lines().next().is_some_and(|status| status.contains(" 200 "));
-    // Only the container's own name starts with a slash. Quotes inside other values are escaped,
-    // so they can't imitate this.
-    Ok(if found { text_after(&answer, "\"Name\":\"/") } else { None })
+    let body = answer.split_once("\r\n\r\n").map(|a| a.1.to_string());
+    Ok(body.filter(|_| found))
 }
 
 /// Connects at once or not at all. The standard library would wait without a limit for a server
 /// that has stopped accepting.
-fn connect(path: &Path) -> io::Result<UnixStream> {
+pub fn connect(path: &Path) -> io::Result<UnixStream> {
     let path = path.as_os_str().as_bytes();
     // SAFETY: an all-zero address is valid, the path is checked to fit with its final zero, and
     // the new descriptor is owned right away.

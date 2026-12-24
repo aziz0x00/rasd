@@ -75,9 +75,9 @@ pub struct Assigned<'a> {
     pub cgroup: &'a str,
     pub app: &'a str,
     pub via: app::Via,
-    /// When it started, and the time it has used, both in clock ticks.
-    pub start: u64,
-    pub ticks: u64,
+    pub stat: &'a Stat,
+    /// Bytes read from and written to disk so far, where that may be known.
+    pub io: Option<[u64; 2]>,
     /// KiB, without what is counted for the processes that it shares it with.
     pub mem_kib: u64,
 }
@@ -118,10 +118,15 @@ impl Sampler {
             cgroup: &p.info.cgroup,
             app: &p.app,
             via: p.via,
-            start: p.stat.start,
-            ticks: p.stat.time,
+            stat: &p.stat,
+            io: p.io,
             mem_kib: p.mem_kib.saturating_sub(p.shared_kib),
         })
+    }
+
+    /// Reads more about single processes than the history needs.
+    pub fn proc(&mut self) -> &mut Proc {
+        &mut self.proc
     }
 
     /// Returns what happened since the last call, which is `now` or a little before it.

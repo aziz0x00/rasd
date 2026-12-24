@@ -8,26 +8,18 @@ use std::{fs, io};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub theme: &'static str,
-    /// The switches, in the order of [`SWITCHES`].
-    pub on: [bool; SWITCHES.len()],
+    /// Whether pages fade into one another.
+    pub motion: bool,
 }
 
-pub const SWITCHES: [(&str, &str); 5] = [
-    ("meters", "charts at the top"),
-    ("heat", "24-hour heat maps"),
-    ("panels", "week, peaks, change"),
-    ("timeline", "history at the bottom"),
-    ("motion", "short fades"),
-];
-pub const METERS: usize = 0;
-pub const HEAT: usize = 1;
-pub const PANELS: usize = 2;
-pub const TIMELINE: usize = 3;
-pub const MOTION: usize = 4;
+/// What the settings are called.
+pub const NAMES: [(&str, &str); 2] = [("theme", "colors"), ("motion", "short fades")];
+/// Settings of an older version, which don't do anything any more.
+const RETIRED: [&str; 4] = ["meters", "heat", "panels", "timeline"];
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: theme::NAMES[0], on: [true; SWITCHES.len()] }
+        Config { theme: theme::NAMES[0], motion: true }
     }
 }
 
@@ -66,18 +58,15 @@ impl Config {
             self.theme = known.copied().unwrap_or(self.theme);
             return known.is_some();
         }
-        match (SWITCHES.iter().position(|s| s.0 == name), value.parse()) {
-            (Some(i), Ok(on)) => {
-                self.on[i] = on;
-                true
-            }
-            _ => false,
+        if name == "motion" {
+            self.motion = value.parse().unwrap_or(self.motion);
+            return value.parse::<bool>().is_ok();
         }
+        RETIRED.contains(&name)
     }
 
-    fn values(&self) -> Vec<(&'static str, String)> {
-        let switches = SWITCHES.iter().zip(self.on).map(|(s, on)| (s.0, on.to_string()));
-        std::iter::once(("theme", format!("\"{}\"", self.theme))).chain(switches).collect()
+    pub fn values(&self) -> [(&'static str, String); 2] {
+        [("theme", format!("\"{}\"", self.theme)), ("motion", self.motion.to_string())]
     }
 
     /// Puts one setting into `text`, and leaves all else as it is: what this version doesn't
@@ -140,19 +129,19 @@ mod tests {
 
     #[test]
     fn keeps_what_it_does_not_know() {
-        let text = "# mine\ntheme = \"solar\" # cold\n\nfuture = 3\nheat = false\n";
+        let text = "# mine\ntheme = \"solar\" # cold\n\nfuture = 3\nheat = false\nmotion = false\n";
         let (mut config, wrong) = Config::parse(text);
-        assert_eq!((config.theme, config.on[HEAT], config.on[METERS]), ("terminal", false, true));
+        assert_eq!((config.theme, config.motion), ("terminal", false));
         assert!(wrong.unwrap().starts_with("config.toml line 2: "));
-        assert_eq!(config.update(text, "heat"), text);
-        config.on = [true, true, false, true, true];
-        let text = config.update(text, "panels");
-        assert_eq!(text, "# mine\ntheme = \"solar\" # cold\n\nfuture = 3\nheat = false\npanels = false\n");
-        config.theme = "paper";
-        let text = config.update(&config.update(&text, "theme"), "heat");
-        assert_eq!(text, "# mine\ntheme = \"paper\"  # cold\n\nfuture = 3\nheat = true\npanels = false\n");
+        assert!(Config::parse("heat = false\n").1.is_none());
+        assert_eq!(config.update(text, "motion"), text);
+        (config.theme, config.motion) = ("paper", true);
+        let text = config.update(&config.update(text, "theme"), "motion");
+        assert_eq!(text, "# mine\ntheme = \"paper\"  # cold\n\nfuture = 3\nheat = false\nmotion = true\n");
         assert_eq!(Config::parse(&text).0, config);
         assert_eq!(Config::default().update("", "theme"), "");
+        config.motion = false;
+        assert_eq!(config.update("", "motion"), "motion = false\n");
     }
 
     #[test]

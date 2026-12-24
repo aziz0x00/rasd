@@ -13,16 +13,13 @@ pub struct Cell {
     pub bold: bool,
 }
 
-/// What a click does on a part of the screen, or Enter in the section that it belongs to.
-#[derive(Clone)]
-pub struct Hit {
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-    pub act: Act,
-    /// The section, where 0 is the main list of a page.
-    pub pane: usize,
+/// What a click does on a part of the screen.
+struct Hit {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    act: Act,
 }
 
 pub struct Canvas {
@@ -30,11 +27,9 @@ pub struct Canvas {
     pub h: i32,
     pub cells: Vec<Cell>,
     pub t: Theme,
-    /// The section that is being drawn.
-    pub pane: usize,
+    /// Whether the section being drawn has the keys, which its heading shows.
+    pub lit: bool,
     hits: Vec<Hit>,
-    /// The headings of sections: which one, where, and how long.
-    titles: Vec<(usize, i32, i32, i32)>,
 }
 
 /// The right half of a wide character.
@@ -45,7 +40,7 @@ const EIGHTHS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇'
 impl Canvas {
     pub fn new(w: i32, h: i32, t: Theme) -> Self {
         let blank = Cell { c: ' ', f: t.text, b: t.back, bold: false };
-        Canvas { w, h, cells: vec![blank; (w * h) as usize], t, pane: 0, hits: Vec::new(), titles: Vec::new() }
+        Canvas { w, h, cells: vec![blank; (w * h) as usize], t, lit: false, hits: Vec::new() }
     }
 
     fn cell(&mut self, x: i32, y: i32) -> Option<&mut Cell> {
@@ -150,42 +145,7 @@ impl Canvas {
     }
 
     pub fn hit(&mut self, x: i32, y: i32, w: i32, h: i32, act: Act) {
-        self.hits.push(Hit { x, y, w, h, act, pane: self.pane });
-    }
-
-    pub fn hits(&self, pane: usize) -> impl Iterator<Item = &Hit> {
-        self.hits.iter().filter(move |k| k.pane == pane)
-    }
-
-    /// The sections that have something to choose, in order. The main one always counts.
-    pub fn panes(&self) -> Vec<usize> {
-        let mut all: Vec<usize> = self.hits.iter().map(|k| k.pane).chain([0]).collect();
-        all.sort();
-        all.dedup();
-        all
-    }
-
-    /// Shows which section has the keys, and where in it.
-    pub fn point(&mut self, at: &Hit) {
-        let t = self.t;
-        for (_, x, y, w) in self.titles.clone().into_iter().filter(|k| k.0 == at.pane) {
-            for x in x..x + w {
-                if let Some(cell) = self.cell(x, y) {
-                    cell.f = t.res[0];
-                }
-            }
-        }
-        let places = || (at.y..at.y + at.h).flat_map(|y| (at.x..at.x + at.w).map(move |x| (x, y)));
-        if places().any(|(x, y)| self.cell(x, y).is_some_and(|c| c.c.is_alphanumeric())) && at.w > 1 {
-            self.fill(at.x, at.y, at.w, at.h, t.pick);
-        } else {
-            // A square of a heat map, or a column of the timeline over its name.
-            for y in at.y..at.y + (at.h - 1).max(1) {
-                self.fill(at.x, y, at.w, 1, t.text);
-                self.bold(at.x, y, &" ".repeat(at.w as usize), t.back);
-            }
-            self.bold(at.x + (at.w - 1) / 2, at.y, "○", t.back);
-        }
+        self.hits.push(Hit { x, y, w, h, act });
     }
 
     pub fn into_hit(self, x: i32, y: i32) -> Option<Act> {
@@ -217,35 +177,13 @@ impl Canvas {
         }
     }
 
-    /// A row of squares, one for each value.
-    pub fn heat(&mut self, x: i32, y: i32, values: impl Iterator<Item = Option<f64>>, color: Rgb) {
-        for (i, v) in values.enumerate() {
-            self.put(x + i as i32, y, "█", self.t.heat(v, color));
-        }
-    }
-
-    /// A filled curve in dots, two for each column and four for each row. `get` takes the dot.
-    pub fn area(&mut self, x: i32, y: i32, w: i32, h: i32, get: impl Fn(i32) -> Option<f64>, color: Rgb) {
-        const DOTS: [[u32; 4]; 2] = [[64, 4, 2, 1], [128, 32, 16, 8]];
+    /// A filled curve on a faint background, with one value from 0 to 1 for each column.
+    pub fn graph(&mut self, x: i32, y: i32, w: i32, h: i32, get: impl Fn(i32) -> Option<f64>, color: Rgb) {
+        self.wipe(x, y, w, h, self.t.panel);
         for i in 0..w {
-            let tall = [0, 1].map(|k| match get(i * 2 + k) {
-                Some(v) => ((v * h as f64 * 4.0).round() as i32).clamp(1, h * 4),
-                None => 0,
-            });
-            for row in 0..h {
-                let mut bits = 0;
-                for (dots, tall) in DOTS.iter().zip(tall) {
-                    for (q, dot) in dots.iter().enumerate() {
-                        if tall > row * 4 + q as i32 {
-                            bits |= dot;
-                        }
-                    }
-                }
-                if let Some(c) = char::from_u32(0x2800 + bits).filter(|_| bits > 0) {
-                    let up = row as f64 / (h - 1).max(1) as f64;
-                    let color = mix(self.t.back, color, 0.5 + 0.5 * up);
-                    self.put(x + i, y + h - 1 - row, c.encode_utf8(&mut [0; 4]), color);
-                }
+            // Even next to nothing leaves a line, which tells it from a time without a record.
+            if let Some(v) = get(i) {
+                self.column(x + i, y, 1, h, v.clamp(1e-3, 1.0), color);
             }
         }
     }
@@ -264,20 +202,14 @@ impl Canvas {
 
     /// A heading, a line, and a note at the end if there is room.
     pub fn section(&mut self, x: i32, y: i32, w: i32, name: &str, note: &str) {
-        let start = self.bold(x, y, &cut(name, w), self.t.strong) + 1;
-        self.titles.push((self.pane, x, y, start - 1 - x));
+        let color = if self.lit { self.t.res[0] } else { self.t.strong };
+        let start = self.bold(x, y, &cut(name, w), color) + 1;
         let note = if len(note) < w - len(name) - 4 { note } else { "" };
         let end = x + w - if note.is_empty() { 0 } else { len(note) + 1 };
         if end > start {
             self.put(start, y, &"─".repeat((end - start) as usize), self.t.rule);
         }
         self.right(x + w, y, note, self.t.faint);
-    }
-
-    /// A bold start and a quieter rest, on one line.
-    pub fn lead(&mut self, x: i32, y: i32, w: i32, first: &str, rest: &str, color: Rgb) {
-        let end = self.bold(x, y, &cut(first, w), color);
-        self.put(end + 1, y, &cut(rest, x + w - end - 1), self.t.dim);
     }
 
     pub fn scrollbar(&mut self, x: i32, y: i32, tall: i32, all: i32, from: i32) {

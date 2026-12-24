@@ -11,10 +11,19 @@ pub fn now() -> i64 {
 
 /// Seconds since boot, not counting sleep.
 pub fn awake() -> f64 {
+    clock(libc::CLOCK_MONOTONIC)
+}
+
+/// Seconds since boot, with sleep.
+pub fn since_start() -> f64 {
+    clock(libc::CLOCK_BOOTTIME)
+}
+
+fn clock(which: libc::clockid_t) -> f64 {
     // SAFETY: `t` is valid for writing.
     let t = unsafe {
         let mut t: libc::timespec = std::mem::zeroed();
-        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t);
+        libc::clock_gettime(which, &mut t);
         t
     };
     t.tv_sec as f64 + t.tv_nsec as f64 / 1e9

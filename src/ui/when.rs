@@ -1,6 +1,6 @@
 //! The words people use for a moment, and how moments are written.
 
-use super::data::{DAY, HOUR, hour_of, midnight};
+use super::data::{HOUR, hour_of};
 use crate::time;
 
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -192,23 +192,10 @@ pub fn days_from(ts: i64, days: i64) -> i64 {
     hour_of(time::at(t.year, t.month, t.day + days, t.hour) + t.minute * 60)
 }
 
-/// The hours of the local day of `ts`. There are 23 or 25 on a day when the clocks change.
-pub fn hours_of_day(ts: i64) -> Vec<i64> {
-    // Rounded up as in `week`.
-    let [from, to] = [0, 1].map(|days| hour_of(midnight(ts, days) + HOUR - 1));
-    (from..to).step_by(HOUR as usize).collect()
-}
-
-/// Seven local days ending with the one of `ts`, as the start of each hour.
-pub fn week(ts: i64) -> Vec<i64> {
-    (0..7 * 24)
-        .map(|i| {
-            let t = time::local(midnight(ts, i / 24 - 6) + DAY / 2);
-            // Rounded up, because some time zones are off by half an hour, and the record that
-            // starts within the local hour is the one that belongs to it.
-            hour_of(time::at(t.year, t.month, t.day, i % 24) + HOUR - 1)
-        })
-        .collect()
+/// The first hour of a month in local time.
+pub fn month_start(ts: i64, months: i64) -> i64 {
+    let t = time::local(ts);
+    time::at(t.year, t.month + months, 1, 0)
 }
 
 #[cfg(test)]
@@ -248,12 +235,10 @@ mod tests {
     }
 
     #[test]
-    fn lays_out_a_week() {
+    fn counts_by_the_calendar() {
         let ts = hour_of(time::at(2026, 12, 24, 21) + HOUR - 1);
-        let week = week(ts);
-        assert_eq!(week[6 * 24 + 21], ts);
-        assert_eq!(days_from(ts, -1), week[5 * 24 + 21]);
-        assert_eq!(hours_of_day(ts), week[6 * 24..]);
+        assert_eq!(days_from(ts, -1), hour_of(time::at(2026, 12, 23, 21) + HOUR - 1));
+        assert_eq!(month_start(ts, 1), time::at(2027, 1, 1, 0));
         let end = hour_of(time::at(2026, 3, 31, 9) + HOUR - 1);
         assert_eq!(months_from(end, -1), hour_of(time::at(2026, 2, 28, 9) + HOUR - 1));
     }

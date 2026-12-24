@@ -1,10 +1,11 @@
 //! What the pages show: the last minutes from this program's own look at the system, and
 //! everything older from the recorder's files.
 
-use crate::guard::{self, Finding};
+use crate::disks::{self, Hang, Hangs, Space};
+use crate::machine::{Machine, Machinist};
 use crate::net::counters::Peer;
 use crate::net::log::OTHERS;
-use crate::procfs;
+use crate::procfs::{self, Stat};
 use crate::row::*;
 use crate::sample::Sampler;
 use crate::store::{HOURS, MINUTES, SECONDS, Store, TALKS_DAYS};
@@ -13,9 +14,10 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 pub const HOUR: i64 = 3600;
 pub const DAY: i64 = 24 * HOUR;
@@ -44,16 +46,46 @@ pub fn app_uses(row: &Row, cols: &[u64; APP_COLS]) -> Uses {
     u
 }
 
-/// Processes of one app that have the same name.
-pub struct Program {
+/// One process, as a list shows it.
+#[derive(Clone)]
+pub struct Task {
+    pub pid: i32,
+    pub parent: i32,
+    pub app: App,
     pub name: String,
-    pub count: usize,
+    pub user: Rc<str>,
+    /// With its arguments. Empty for the kernel's own threads.
+    pub command: Rc<str>,
+    pub stat: Stat,
+    /// Percent of the whole computer.
     pub cpu: f64,
+    /// In memory, and the part of it that others may share, in KiB.
     pub mem: f64,
+    pub shared: f64,
+    /// In KiB, if it was asked for.
+    pub swap: f64,
+    /// Bytes read from and written to disk per second. Not a number if that may not be known.
+    pub disk: [f64; 2],
 }
 
-/// When it was taken, and for each process when it started and the ticks it had used.
-type Look = (f64, HashMap<i32, (u64, u64)>);
+/// What is read about processes only while a page shows it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Wanted {
+    pub tasks: bool,
+    pub swap: bool,
+    /// The process whose threads are shown.
+    pub threads: Option<i32>,
+}
+
+/// What changes rarely about a process: when it started, its name, user and command, and until
+/// when that is good enough.
+type About = (u64, String, Rc<str>, Rc<str>, f64);
+
+/// What a process had used at one moment: when it started, its clock ticks and its disk use.
+type Used = (u64, u64, Option<[u64; 2]>);
+
+/// When it was taken, and what each process had used.
+type Look = (f64, HashMap<i32, Used>);
 
 /// The present.
 pub struct Live {
@@ -63,21 +95,45 @@ pub struct Live {
     starting: Receiver<io::Result<Sampler>>,
     /// The last few seconds. Showing their average keeps the list from jumping around.
     recent: VecDeque<Row>,
-    /// Time, seconds covered and totals, for the last two minutes.
+    /// Time, seconds covered and totals, for the last five minutes.
     pub trail: VecDeque<(i64, u32, [u64; SYS_COLS])>,
     pub now: Option<Row>,
+    machinist: Machinist,
+    pub machine: Machine,
+    /// For how many seconds a lot has been moved to or from swap.
+    pub swapping: u32,
+    /// The threads that are stuck, and which app keeps each of them busy.
+    pub stuck: Vec<(u32, Option<App>)>,
+    hangs: Hangs,
+    /// Disks that don't answer right now.
+    pub hanging: Vec<Hang>,
+    /// File systems, looked at in the background, because a disk may not answer.
+    pub spaces: Vec<Space>,
+    looking: Receiver<Vec<Space>>,
     /// What each process had used at the start of the last few seconds, and at each of them.
     looks: VecDeque<Look>,
     /// When the present one was taken.
     taken: f64,
-    /// The app whose processes are shown.
-    watched: Option<App>,
-    pub programs: Vec<Program>,
-    pub processes: usize,
+    wanted: Wanted,
+    pub tasks: Vec<Task>,
+    about: HashMap<i32, About>,
+    users: HashMap<u32, Rc<str>>,
+    /// Processor use of each process in the last seconds, in percent of the whole computer.
+    pub trails: HashMap<i32, (u64, VecDeque<f32>)>,
+    /// Swap used by each app in KiB, while that is wanted.
+    pub swaps: HashMap<App, f64>,
+    /// Id, name and processor use of the threads of one process.
+    pub threads: Vec<(i32, String, f64)>,
+    thread_ticks: (f64, HashMap<i32, u64>),
 }
 
-const TRAIL: usize = 120;
+pub const TRAIL: usize = 300;
+pub const TASK_TRAIL: usize = 120;
 const RECENT: usize = 4;
+/// How often to look how full the disks are.
+const SPACES_EVERY: Duration = Duration::from_secs(10);
+/// Bytes per second to and from swap that slow a computer down.
+const SWAPPING: f64 = 1048576.0;
 
 impl Live {
     /// Starts with what the recorder wrote last, which is at most about a minute old.
@@ -87,6 +143,13 @@ impl Live {
         let last = past.last().filter(|r| r.ts > now - 90).map_or(i64::MAX, |r| r.ts);
         let (send, starting) = mpsc::channel();
         thread::spawn(move || drop(send.send(Sampler::new())));
+        let (send, looking) = mpsc::channel();
+        thread::spawn(move || {
+            while send.send(disks::spaces()).is_ok() {
+                thread::sleep(SPACES_EVERY);
+            }
+        });
+        let mut machinist = Machinist::new();
         Live {
             looks: VecDeque::new(),
             taken: time::awake(),
@@ -95,17 +158,33 @@ impl Live {
             recent: VecDeque::new(),
             trail: past.iter().map(|r| (r.ts, r.secs, r.sys)).collect(),
             now: average(past.iter().filter(|r| r.ts > last.saturating_sub(RECENT as i64)), now),
-            watched: None,
-            programs: Vec::new(),
-            processes: 0,
+            machine: machinist.look(),
+            machinist,
+            swapping: 0,
+            stuck: Vec::new(),
+            hangs: Hangs::default(),
+            hanging: Vec::new(),
+            spaces: Vec::new(),
+            looking,
+            wanted: Wanted::default(),
+            tasks: Vec::new(),
+            about: HashMap::new(),
+            users: users(&std::fs::read_to_string("/etc/passwd").unwrap_or_default()),
+            trails: HashMap::new(),
+            swaps: HashMap::new(),
+            threads: Vec::new(),
+            thread_ticks: Default::default(),
         }
     }
 
     /// Whether the present is measured, and not only read from what the recorder wrote.
     pub fn is_ready(&mut self) -> io::Result<bool> {
+        if let Some(spaces) = self.looking.try_iter().last() {
+            self.spaces = spaces;
+        }
         if self.sampler.is_none() {
             match self.starting.try_recv() {
-                Ok(sampler) => self.looks.push_back(times(self.sampler.insert(sampler?))),
+                Ok(sampler) => self.looks.push_back(used(self.sampler.insert(sampler?))),
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => return Err(io::Error::other("the sampler did not start")),
             }
@@ -113,9 +192,14 @@ impl Live {
         Ok(self.sampler.is_some())
     }
 
-    /// Whether the processes of apps are known yet.
-    pub fn knows_processes(&self) -> bool {
-        self.sampler.is_some()
+    /// When a running process started, its name and its app.
+    pub fn find(&self, pid: i32) -> Option<(u64, String, App)> {
+        let mut all = self.sampler.iter().flat_map(|s| s.processes());
+        all.find(|p| p.pid == pid).map(|p| (p.stat.start, p.name.into(), p.app.into()))
+    }
+
+    pub fn processes(&self) -> usize {
+        self.sampler.as_ref().map_or(0, |s| s.processes().count())
     }
 
     pub fn tick(&mut self) -> io::Result<()> {
@@ -123,7 +207,8 @@ impl Live {
         let row = sampler.sample(time::now())?;
         self.taken = time::awake();
         self.trail.push_back((row.ts, row.secs, row.sys));
-        self.trail.drain(..self.trail.len().saturating_sub(TRAIL));
+        // Seconds before a pause are older than their number says.
+        self.trail.retain(|t| (0..TRAIL as i64).contains(&(row.ts - t.0)));
         // After a pause, the average of the pause would hide what happens now.
         if row.secs > 2 {
             self.recent.clear();
@@ -132,41 +217,140 @@ impl Live {
         self.recent.push_back(row);
         self.recent.drain(..self.recent.len().saturating_sub(RECENT));
         self.now = average(self.recent.iter(), time::now());
-        self.look();
-        self.looks.extend(self.sampler.as_ref().map(times));
+        self.machine = self.machinist.look();
+        let moved = self.machine.swapped.iter().sum::<f64>();
+        self.swapping = if moved > SWAPPING { self.swapping + 1 } else { 0 };
+        self.hanging = self.hangs.look();
+        self.hanging.retain(|h| !h.over);
+        self.follow();
+        self.list();
+        self.looks.extend(self.sampler.as_ref().map(used));
         self.looks.drain(..self.looks.len().saturating_sub(RECENT));
         Ok(())
     }
 
-    /// Chooses the app whose processes are shown.
-    pub fn watch(&mut self, app: Option<&App>) {
-        if self.watched.as_ref() != app {
-            self.watched = app.cloned();
-            self.look();
+    /// Chooses what to read about processes.
+    pub fn want(&mut self, wanted: Wanted) {
+        if self.wanted != wanted {
+            if self.wanted.threads != wanted.threads {
+                (self.threads, self.thread_ticks) = Default::default();
+            }
+            self.wanted = wanted;
+            self.list();
         }
     }
 
-    fn look(&mut self) {
-        (self.processes, self.programs) = (0, Vec::new());
-        let (Some(app), Some((then, before))) = (&self.watched, self.looks.front()) else { return };
+    /// Percent of the whole computer for clock ticks since `then`.
+    fn percent(&self, ticks: u64, then: f64) -> f64 {
         let cpus = self.now.as_ref().map_or(1, |r| r.sys[CPUS].max(1)) as f64;
-        let ticks = procfs::ticks_per_second() as f64 * (self.taken - then).max(0.01);
-        let mut programs: HashMap<&str, Program> = HashMap::new();
-        for p in self.sampler.iter().flat_map(|s| s.processes()).filter(|p| p.app == &**app) {
-            self.processes += 1;
-            let had = before.get(&p.pid).filter(|b| b.0 == p.start).map_or(0, |b| b.1);
-            let e = programs.entry(p.name).or_insert_with(|| Program {
-                name: p.name.into(), count: 0, cpu: 0.0, mem: 0.0,
-            });
-            e.count += 1;
-            e.cpu += p.ticks.saturating_sub(had) as f64 * 100.0 / ticks / cpus;
-            e.mem += p.mem_kib as f64;
-        }
-        self.programs = programs.into_values().collect();
-        self.programs.sort_by(|a, b| {
-            b.cpu.total_cmp(&a.cpu).then(b.mem.total_cmp(&a.mem)).then_with(|| a.name.cmp(&b.name))
-        });
+        ticks as f64 * 100.0 / procfs::ticks_per_second() as f64 / (self.taken - then).max(0.01) / cpus
     }
+
+    /// Adds to the trail of each process what it used since the last look.
+    fn follow(&mut self) {
+        let mut trails = std::mem::take(&mut self.trails);
+        let mut stuck: Vec<(u32, f64, Option<App>)> =
+            self.machine.stuck.iter().map(|n| (*n, 0.0, None)).collect();
+        let empty = (self.taken, HashMap::new());
+        let (then, before) = self.looks.back().unwrap_or(&empty);
+        for p in self.sampler.iter().flat_map(|s| s.processes()) {
+            let had = before.get(&p.pid).filter(|b| b.0 == p.stat.start).map_or(p.stat.time, |b| b.1);
+            let cpu = self.percent(p.stat.time.saturating_sub(had), *then);
+            let trail = trails.entry(p.pid).or_default();
+            if trail.0 != p.stat.start {
+                *trail = (p.stat.start, VecDeque::new());
+            }
+            trail.1.push_back(cpu as f32);
+            trail.1.drain(..trail.1.len().saturating_sub(TASK_TRAIL));
+            for s in stuck.iter_mut().filter(|s| s.0 == p.stat.cpu && s.1 < cpu) {
+                (s.1, s.2) = (cpu, Some(p.app.into()));
+            }
+        }
+        if let Some(sampler) = &self.sampler {
+            let alive: std::collections::HashSet<i32> = sampler.processes().map(|p| p.pid).collect();
+            trails.retain(|pid, _| alive.contains(pid));
+            self.about.retain(|pid, _| alive.contains(pid));
+        }
+        (self.trails, self.stuck) = (trails, stuck.into_iter().map(|s| (s.0, s.2)).collect());
+    }
+
+    /// Reads about processes what a page wants to show.
+    fn list(&mut self) {
+        let Some(mut sampler) = self.sampler.take() else { return };
+        self.tasks.clear();
+        self.swaps.clear();
+        if self.wanted.tasks || self.wanted.swap {
+            let empty = (self.taken, HashMap::new());
+            let (then, before) = self.looks.front().unwrap_or(&empty);
+            let secs = (self.taken - then).max(0.01);
+            let mut tasks: Vec<Task> = Vec::new();
+            for p in sampler.processes() {
+                let (_, had, io) = before.get(&p.pid).filter(|b| b.0 == p.stat.start).copied().unwrap_or_default();
+                let disk = match (p.io, io) {
+                    (Some(new), Some(old)) => [0, 1].map(|i| new[i].saturating_sub(old[i]) as f64 / secs),
+                    _ => [f64::NAN; 2],
+                };
+                tasks.push(Task {
+                    pid: p.pid, parent: p.parent, app: p.app.into(), name: p.name.into(), stat: *p.stat,
+                    cpu: self.percent(p.stat.time.saturating_sub(had), *then),
+                    mem: 0.0, shared: 0.0, swap: 0.0, disk, user: "".into(), command: "".into(),
+                });
+            }
+            let proc = sampler.proc();
+            for t in &mut tasks {
+                if self.wanted.swap {
+                    t.swap = proc.user_and_swap(t.pid).map_or(0.0, |s| s.1 as f64);
+                    *self.swaps.entry(t.app.clone()).or_default() += t.swap;
+                }
+                if !self.wanted.tasks {
+                    continue;
+                }
+                let [mem, shared] = proc.resident_kib(t.pid).unwrap_or_default();
+                (t.mem, t.shared) = (mem as f64, shared as f64);
+                let known = self.about.get(&t.pid).filter(|a| a.0 == t.stat.start && a.1 == t.name && a.4 > self.taken);
+                let (user, command) = match known {
+                    Some(a) => (a.2.clone(), a.3.clone()),
+                    None => {
+                        let id = proc.user_and_swap(t.pid).map_or(0, |s| s.0);
+                        let user = self.users.entry(id).or_insert_with(|| id.to_string().into()).clone();
+                        let command: Rc<str> = proc.command(t.pid).unwrap_or_default().into();
+                        // Some write what they do there. Not all are read again at once.
+                        let until = self.taken + 10.0 + (t.pid % 7) as f64;
+                        let about = (t.stat.start, t.name.clone(), user.clone(), command.clone(), until);
+                        self.about.insert(t.pid, about);
+                        (user, command)
+                    }
+                };
+                (t.user, t.command) = (user, command);
+            }
+            if self.wanted.tasks {
+                self.tasks = tasks;
+            }
+        }
+        if let Some(pid) = self.wanted.threads {
+            let threads = sampler.proc().threads(pid);
+            let (then, before) = std::mem::replace(
+                &mut self.thread_ticks,
+                (self.taken, threads.iter().map(|t| (t.0, t.2)).collect()),
+            );
+            let used = |(id, _, ticks): &(i32, String, u64)| {
+                before.get(id).map_or(0.0, |had| self.percent(ticks.saturating_sub(*had), then))
+            };
+            self.threads = threads.iter().map(|t| (t.0, t.1.clone(), used(t))).collect();
+            self.threads.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+        }
+        self.sampler = Some(sampler);
+    }
+}
+
+/// The names in `/etc/passwd`, by number.
+fn users(passwd: &str) -> HashMap<u32, Rc<str>> {
+    let line = |l: &str| {
+        let mut f = l.split(':');
+        let name = f.next()?;
+        Some((f.nth(1)?.parse().ok()?, name.into()))
+    };
+    passwd.lines().filter_map(line).collect()
 }
 
 fn average<'a>(rows: impl Iterator<Item = &'a Row>, now: i64) -> Option<Row> {
@@ -175,8 +359,8 @@ fn average<'a>(rows: impl Iterator<Item = &'a Row>, now: i64) -> Option<Row> {
     sum.take(now)
 }
 
-fn times(sampler: &Sampler) -> Look {
-    (time::awake(), sampler.processes().map(|p| (p.pid, (p.start, p.ticks))).collect())
+fn used(sampler: &Sampler) -> Look {
+    (time::awake(), sampler.processes().map(|p| (p.pid, (p.stat.start, p.stat.time, p.io))).collect())
 }
 
 /// What is kept in memory of one hour. A year of these is under a megabyte.
@@ -184,12 +368,6 @@ fn times(sampler: &Sampler) -> Look {
 pub struct Hour {
     pub secs: u32,
     pub uses: Uses,
-    /// Seconds of one processor thread.
-    pub threads: f64,
-    pub mem_total: f64,
-    pub peak: f64,
-    pub peak_ts: i64,
-    pub peak_app: Option<App>,
 }
 
 /// One app over a stretch of time. Sums are weighted by the seconds they cover.
@@ -225,13 +403,21 @@ impl Use {
     }
 }
 
+/// A day, a week or more.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Stretch {
+    pub from: i64,
+    pub to: i64,
+    /// Rows from here on are left out, for a stretch that ends later, such as today.
+    pub until: i64,
+    /// Where each of the parts starts that are also added up on their own.
+    pub marks: Vec<i64>,
+}
+
 /// Every app over a stretch of time.
 #[derive(Default)]
 pub struct Usage {
-    pub from: i64,
-    pub to: i64,
-    /// Rows after this are left out, for a stretch that ends later, such as today.
-    until: i64,
+    pub time: Stretch,
     pub apps: HashMap<App, Use>,
     pub all: Use,
     /// Seconds recorded in each part of the strip, and in each hour of the week, and the seconds
@@ -253,15 +439,15 @@ impl Usage {
         sum(1) / sum(0).max(1.0)
     }
 
-    fn covers(&self, from: i64, to: i64, until: i64) -> bool {
-        (self.from, self.to, self.until) == (from, to, until) && !self.strip_secs.is_empty()
+    fn covers(&self, time: &Stretch) -> bool {
+        self.time == *time && !self.strip_secs.is_empty()
     }
 
     fn add(&mut self, row: &Row) {
         let n = self.strip_secs.len();
-        let part = ((row.ts - self.from) * n as i64 / (self.to - self.from)).clamp(0, n as i64 - 1);
+        let part = self.time.marks.partition_point(|m| hour_of(*m) <= row.ts).max(1) - 1;
         let t = time::local(row.ts);
-        let at = (part as usize, (t.weekday * 24 + t.hour) as usize);
+        let at = (part, (t.weekday * 24 + t.hour) as usize);
         let (secs, cpus) = (row.secs as f64, row.sys[CPUS]);
         for to in [&mut self.strip_secs[at.0], &mut self.week_secs[at.1]] {
             *to = [to[0] + secs, to[1] + row.sys[NET_SECS] as f64];
@@ -290,8 +476,6 @@ pub struct History {
     pub recording: bool,
     /// Every recorded hour, by its start.
     pub hours: BTreeMap<i64, Hour>,
-    /// Processor time of each local day, in seconds of one thread, by its midnight.
-    pub days: BTreeMap<i64, f64>,
     /// Hours that are only in the finer files so far: the current one, or after a crash more.
     tail: Vec<Row>,
     /// Goes up whenever something new was read.
@@ -315,7 +499,7 @@ pub struct Talks {
     pub by_app: HashMap<App, Vec<(Peer, [u64; 2])>>,
 }
 
-/// Full rows of the eight days before the hour being looked at.
+/// Full rows of the day before the hour being looked at.
 #[derive(Default)]
 pub struct Around {
     key: (i64, u64),
@@ -337,12 +521,6 @@ impl Around {
         found.or_else(|| self.row(ts).map(|r| app_uses(r, &[0; APP_COLS])))
     }
 
-    /// An app's average processor use per recorded hour.
-    pub fn usual(&self, app: &str) -> f64 {
-        let sum: f64 = self.apps.get(app).map_or(0.0, |v| v.iter().map(|r| r.1[0]).sum());
-        sum / self.rows.len().max(1) as f64
-    }
-
     pub fn names(&self) -> impl Iterator<Item = &App> {
         self.apps.keys()
     }
@@ -353,7 +531,6 @@ impl History {
         let mut h = History {
             recording: false,
             hours: BTreeMap::new(),
-            days: BTreeMap::new(),
             tail: Vec::new(),
             version: 0,
             todo: hour_files(&store),
@@ -411,19 +588,19 @@ impl History {
     }
 
     fn keep(&mut self, row: &Row) {
-        let u = uses(&row.sys, row.sys[CPUS]);
-        let hour = Hour {
-            secs: row.secs,
-            uses: u,
-            threads: row.sys[CPU] as f64 / 10_000.0 * row.secs as f64,
-            mem_total: row.sys[MEM_TOTAL] as f64,
-            peak: share(row.sys[CPU_PEAK], row.sys[CPUS]),
-            peak_ts: row.peak_ts,
-            peak_app: row.peak_app.clone(),
-        };
-        let added = hour.threads;
-        let old = self.hours.insert(row.ts, hour).map_or(0.0, |h| h.threads);
-        *self.days.entry(midnight(row.ts, 0)).or_default() += added - old;
+        self.hours.insert(row.ts, Hour { secs: row.secs, uses: uses(&row.sys, row.sys[CPUS]) });
+    }
+
+    /// What the whole computer used within `from..to`: averages of processor and memory, and sums
+    /// of the others. Nothing if there is no record.
+    pub fn over(&self, from: i64, to: i64) -> Option<Uses> {
+        let (mut sum, mut secs) = ([0.0; 4], 0.0);
+        for h in self.hours.range(hour_of(from)..to.max(hour_of(from) + 1)).map(|h| h.1) {
+            let s = h.secs as f64;
+            secs += s;
+            (0..4).for_each(|k| sum[k] += h.uses[k] * if k < 2 { s } else { 1.0 });
+        }
+        (secs > 0.0).then(|| [sum[0] / secs, sum[1] / secs, sum[2], sum[3]])
     }
 
     fn read_newest(&mut self) {
@@ -451,14 +628,14 @@ impl History {
         rows
     }
 
-    /// Loads the days before `hour`.
+    /// Loads the day before `hour`.
     pub fn look_at(&mut self, hour: i64) {
         // Older months being read don't change what is near, but any refresh may.
         let key = (hour, self.refreshed as u64);
         if self.around.key == key {
             return;
         }
-        let rows = self.rows(hour - 8 * DAY, hour + HOUR);
+        let rows = self.rows(hour - DAY, hour + HOUR);
         let mut apps: HashMap<App, Vec<(i64, Uses)>> = HashMap::new();
         for r in &rows {
             for (app, cols) in &r.apps {
@@ -472,28 +649,28 @@ impl History {
         self.around = Around { key, rows, apps };
     }
 
-    /// Starts adding up `from..to`, unless that is already there. `until` is the last moment of
-    /// it to look at.
-    pub fn add_up(&mut self, from: i64, to: i64, until: i64) {
+    /// Starts adding up a stretch, unless that is already there.
+    pub fn add_up(&mut self, time: &Stretch) {
         // A year doesn't look different after a minute.
-        let every = if to - from > 40 * DAY { 60 } else { 1 };
+        let every = if time.to - time.from > 40 * DAY { 60 } else { 1 };
         let version = (self.refreshed / every) as u64;
-        let fresh = |u: &Usage| u.covers(from, to, until) && u.version == version;
+        let fresh = |u: &Usage| u.covers(time) && u.version == version;
         if fresh(&self.usage) || self.job.as_ref().is_some_and(fresh) {
             return;
         }
-        let parts = ((to - from) / HOUR).clamp(1, 168) as usize;
+        let end = time.until.min(time.to);
         let mut todo = Vec::new();
-        let mut start = from;
-        while start < until.min(to) {
-            let end = next_month(start).min(until).min(to);
-            todo.push((start, end));
-            start = end;
+        let mut start = time.from;
+        while start < end {
+            let next = next_month(start).min(end);
+            todo.push((start, next));
+            start = next;
         }
         self.job = Some(Usage {
-            from, to, until, version, todo,
-            strip_secs: vec![[0.0; 2]; parts],
+            version, todo,
+            strip_secs: vec![[0.0; 2]; time.marks.len().max(1)],
             week_secs: vec![[0.0; 2]; 7 * 24],
+            time: time.clone(),
             ..Usage::default()
         });
     }
@@ -562,44 +739,11 @@ impl History {
     }
 
     /// The stretch being shown, which may still be incomplete.
-    pub fn usage_for(&self, from: i64, to: i64, until: i64) -> &Usage {
+    pub fn usage_for(&self, time: &Stretch) -> &Usage {
         match &self.job {
-            Some(job) if !self.usage.covers(from, to, until) => job,
+            Some(job) if !self.usage.covers(time) => job,
             _ => &self.usage,
         }
-    }
-}
-
-/// What the guard found, and what it looks at.
-#[derive(Default)]
-pub struct Alerts {
-    /// The newest first.
-    pub found: Vec<Finding>,
-    /// Each check, and how far it reaches. This is from when the recorder last ran.
-    pub checks: Vec<(String, String)>,
-    /// When the files behind these were last changed.
-    changed: Option<[Option<SystemTime>; 2]>,
-}
-
-impl Alerts {
-    /// Reads the files again if they changed. Returns how many findings are new.
-    pub fn refresh(&mut self, dir: &Path) -> usize {
-        let time = |name| std::fs::metadata(dir.join("guard").join(name)).and_then(|m| m.modified()).ok();
-        let changed = Some(["findings", "status"].map(time));
-        if self.changed == changed {
-            return 0;
-        }
-        let had = self.found.len();
-        self.found = guard::findings(dir).unwrap_or_default();
-        self.found.reverse();
-        self.checks = guard::status(dir).unwrap_or_default();
-        self.changed = changed;
-        self.found.len().saturating_sub(had)
-    }
-
-    /// How many findings there are since `ts`.
-    pub fn since(&self, ts: i64) -> usize {
-        self.found.iter().filter(|f| f.ts >= ts).count()
     }
 }
 
@@ -693,6 +837,12 @@ mod tests {
             assert_eq!(next_month(ts + 5), next_month(ts));
             ts = next_month(ts);
         }
+    }
+
+    #[test]
+    fn reads_user_names() {
+        let users = users("root:x:0:0::/root:/bin/bash\nbad\nme:x:1000:1000:Me:/home/me:/bin/zsh\n");
+        assert_eq!((users.len(), &*users[&1000]), (2, "me"));
     }
 
     #[test]

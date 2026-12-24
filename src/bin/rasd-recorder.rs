@@ -1,6 +1,7 @@
 //! The background half of Rasd: looks at the system once a second, keeps the history, and runs
 //! the guard.
 
+use rasd::disks;
 use rasd::guard::{self, Roots};
 use rasd::sample::Sampler;
 use rasd::say;
@@ -45,6 +46,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             None
         }
     };
+    let disks = disks::start(&dir, &STOP).map_err(|e| say(&format!("the disks aren't watched: {e}"))).ok();
     let mut complaint = String::new();
     let mut talks_due = time::awake() + 60.0;
     let mut next = time::awake() + time::to_next_second();
@@ -75,7 +77,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let closed = recorder.push_talks(time::now(), sampler.talks()).and(recorder.close());
-    if let Some(thread) = guard {
+    for thread in [guard, disks].into_iter().flatten() {
         let _ = thread.join();
     }
     closed?;

@@ -17,8 +17,17 @@ pub struct Stat {
     /// Time of children that ended and were waited for, including their own children.
     pub child_time: u64,
     pub start: u64,
-    /// Resident pages. Only good for noticing a change.
+    /// Resident pages, which the kernel only counts roughly here.
     pub rss: u64,
+    /// The letter for what it is doing, such as `R` for running and `S` for sleeping.
+    pub state: u8,
+    pub priority: i32,
+    pub nice: i32,
+    pub threads: u32,
+    /// Address space, in bytes.
+    pub size: u64,
+    /// The processor thread it ran on last.
+    pub cpu: u32,
 }
 
 pub struct Proc {
@@ -115,6 +124,41 @@ impl Proc {
         Ok([value(text, b"read_bytes:"), value(text, b"write_bytes:")])
     }
 
+    /// What a process has in memory, and the part of it that others may share, in KiB.
+    pub fn resident_kib(&mut self, pid: i32) -> Option<[u64; 2]> {
+        let text = self.read(&format!("{pid}/statm")).ok()?;
+        let mut f = fields(text).skip(1);
+        Some([f.next()? * page_kib(), f.next()? * page_kib()])
+    }
+
+    /// The user a process runs as, and what it has in swap in KiB.
+    pub fn user_and_swap(&mut self, pid: i32) -> Option<(u32, u64)> {
+        let text = self.read(&format!("{pid}/status")).ok()?;
+        Some((value(text, b"Uid:") as u32, value(text, b"VmSwap:")))
+    }
+
+    /// The command as it was typed, or as much of it as fits one read. Nothing for the kernel's
+    /// own threads.
+    pub fn command(&mut self, pid: i32) -> Option<String> {
+        let text = self.read(&format!("{pid}/cmdline")).ok()?;
+        let end = text.iter().rposition(|b| *b != 0)?;
+        let words = text[..=end].split(|b| *b == 0).map(String::from_utf8_lossy);
+        Some(words.collect::<Vec<_>>().join(" "))
+    }
+
+    /// The threads of a process: id, name and the clock ticks each has used.
+    pub fn threads(&mut self, pid: i32) -> Vec<(i32, String, u64)> {
+        let ids = fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten();
+        let ids: Vec<i32> = ids.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect();
+        ids.into_iter()
+            .filter_map(|tid| {
+                let mut name = Vec::new();
+                let stat = parse_stat(self.read(&format!("{pid}/task/{tid}/stat")).ok()?, &mut name)?.0;
+                Some((tid, String::from_utf8_lossy(&name).into_owned(), stat.time))
+            })
+            .collect()
+    }
+
     pub fn cgroup(&mut self, pid: i32) -> Option<String> {
         let text = String::from_utf8_lossy(self.read(&format!("{pid}/cgroup")).ok()?);
         parse_cgroup(&text).map(String::from)
@@ -142,14 +186,17 @@ fn parse_stat(text: &[u8], comm: &mut Vec<u8>) -> Option<(Stat, bool)> {
         comm.extend_from_slice(name);
     }
     let mut it = text[close + 1..].split(|b| b.is_ascii_whitespace()).filter(|f| !f.is_empty());
-    let mut get = |skip: usize| -> Option<u64> { it.nth(skip).map(number) };
-    let ppid = get(1)? as i32; // field 4, after the state
+    let state = *it.next()?.first()?; // field 3
+    let mut get = |skip: usize| -> Option<u64> { it.nth(skip).map(signed).map(|v| v as u64) };
+    let ppid = get(0)? as i32; // field 4
     let tty = get(2)? as i32; // field 7
     let time = get(6)? + get(0)?; // fields 14 and 15
     let child_time = get(0)? + get(0)?; // fields 16 and 17
-    let start = get(4)?; // field 22
-    let rss = get(1)?; // field 24
-    Some((Stat { ppid, tty, time, child_time, start, rss }, renamed))
+    let (priority, nice, threads) = (get(0)? as i32, get(0)? as i32, get(0)? as u32); // up to 20
+    let start = get(1)?; // field 22
+    let (size, rss) = (get(0)?, get(0)?); // fields 23 and 24
+    let cpu = get(14).unwrap_or(0) as u32; // field 39
+    Some((Stat { ppid, tty, time, child_time, start, rss, state, priority, nice, threads, size, cpu }, renamed))
 }
 
 /// The cgroup v2 path, or systemd's own hierarchy on older setups.
@@ -169,19 +216,26 @@ fn number(text: &[u8]) -> u64 {
     })
 }
 
-fn fields(text: &[u8]) -> impl Iterator<Item = u64> + '_ {
+fn signed(text: &[u8]) -> i64 {
+    match text.strip_prefix(b"-") {
+        Some(text) => -(number(text) as i64),
+        None => number(text) as i64,
+    }
+}
+
+pub fn fields(text: &[u8]) -> impl Iterator<Item = u64> + '_ {
     text.split(|b| b.is_ascii_whitespace()).filter(|f| !f.is_empty()).map(number)
 }
 
 /// The number after `key` at the start of a line.
-fn value(text: &[u8], key: &[u8]) -> u64 {
+pub fn value(text: &[u8], key: &[u8]) -> u64 {
     text.split(|b| *b == b'\n')
         .find_map(|l| l.strip_prefix(key))
         .and_then(|rest| fields(rest).next())
         .unwrap_or(0)
 }
 
-fn page_kib() -> u64 {
+pub fn page_kib() -> u64 {
     // SAFETY: sysconf has no preconditions.
     (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }) as u64 / 1024
 }
@@ -260,7 +314,7 @@ impl Proc {
 
 /// The part of ZFS's cache that it gives back when programs need the memory. Linux doesn't count
 /// that as available, unlike its own cache of files.
-fn arc_kib(text: &[u8]) -> u64 {
+pub fn arc_kib(text: &[u8]) -> u64 {
     // Each line is a name, a type and the value.
     let get = |name: &[u8]| {
         text.split(|b| *b == b'\n')
@@ -305,11 +359,14 @@ mod tests {
     #[test]
     fn stat_survives_a_hostile_name() {
         let mut comm = Vec::new();
-        let text = b"42 (a) R 1 (b) S 7 42 42 34817 42 4194304 1 2 3 4 100 20 30 4 20 0 5 0 987654 1 2";
+        let text = b"42 (a) R 1 (b) S 7 42 42 34817 42 4194304 1 2 3 4 100 20 30 4 -6 -11 5 0 987654 4096 2 9 9 9 9 9 9 9 9 9 9 9 9 9 17 3";
         let got = parse_stat(text, &mut comm).unwrap();
         assert!(!parse_stat(text, &mut comm).unwrap().1);
         assert_eq!(comm, b"a) R 1 (b");
-        let want = Stat { ppid: 7, tty: 34817, time: 120, child_time: 34, start: 987654, rss: 2 };
+        let want = Stat {
+            ppid: 7, tty: 34817, time: 120, child_time: 34, start: 987654, rss: 2, state: b'S',
+            priority: -6, nice: -11, threads: 5, size: 4096, cpu: 3,
+        };
         assert_eq!(got, (want, true));
         assert!(parse_stat(b"42 (x) S 1", &mut comm).is_none());
     }

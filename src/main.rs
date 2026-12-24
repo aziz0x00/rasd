@@ -25,6 +25,7 @@ Usage: rasd [command]
   net [date [hour]]      Who each app talks to, now or in that hour
   apps                   Which app each process was given to, and why
   alerts                 What the guard found, and what it is able to check
+  sources                Where other people's code comes from, and what is seen of it
   status                 What is recorded, and how much space it takes
   --version              Which version this is
 
@@ -42,6 +43,7 @@ fn main() {
         ["net", when @ ..] => net_at(&mut out, &when.join(" ")),
         ["apps"] => apps(&mut out),
         ["alerts"] => alerts(&mut out),
+        ["sources"] => sources(&mut out),
         ["status"] => status(&mut out),
         [] if io::stdin().is_terminal() && io::stdout().is_terminal() => {
             store().and_then(|s| Ok(ui::run(s)?))
@@ -108,8 +110,8 @@ fn show(out: &mut String, row: &Row, past: bool) {
     let s = &row.sys;
     let threads = s[CPUS].max(1);
     *out += &format!(
-        "Processor {} of {} threads   Memory {} of {}   Swap {}\n",
-        percent((s[CPU] / threads).min(10_000)), threads, kib(s[MEM]), kib(s[MEM_TOTAL]), kib(s[SWAP]),
+        "CPU {}   Memory {} of {}   Swap {}\n",
+        percent((s[CPU] / threads).min(10_000)), kib(s[MEM]), kib(s[MEM_TOTAL]), kib(s[SWAP]),
     );
     *out += &format!(
         "Disk {} read, {} written   Network {} in, {} out\n",
@@ -132,7 +134,7 @@ fn show(out: &mut String, row: &Row, past: bool) {
     for (app, c) in &row.apps {
         *out += &format!(
             "{:<wide$}{:>9}{:>9}{:>11}{:>11}{:>11}",
-            app, percent(c[CPU]), percent(c[CPU_PEAK]), kib(c[MEM]), bytes(c[READ]), bytes(c[WRITE]),
+            app, percent(c[CPU] / threads), percent(c[CPU_PEAK] / threads), kib(c[MEM]), bytes(c[READ]), bytes(c[WRITE]),
         );
         *out += &if net {
             format!("{:>11}{:>11}\n", bytes(c[NET_RX]), bytes(c[NET_TX]))
@@ -140,8 +142,8 @@ fn show(out: &mut String, row: &Row, past: bool) {
             "\n".into()
         };
     }
-    if s[CPU_UNKNOWN] >= 100 {
-        *out += &format!("{:<wide$}{:>9}\n", "(not tied to an app)", percent(s[CPU_UNKNOWN]));
+    if s[CPU_UNKNOWN] >= 100 * threads {
+        *out += &format!("{:<wide$}{:>9}\n", "(not tied to an app)", percent(s[CPU_UNKNOWN] / threads));
     }
 }
 
@@ -281,6 +283,19 @@ fn alerts(out: &mut String) -> Done {
     for (check, reach) in checks {
         *out += &format!("  {check:<18}{reach}\n");
     }
+    Ok(())
+}
+
+fn sources(out: &mut String) -> Done {
+    let dir = default_dir().ok_or("no home directory; set RASD_DIR")?;
+    let recording = store()?.is_recording();
+    let checks = if recording { guard::status(&dir)? } else { Vec::new() };
+    if !recording {
+        *out += "Not watching now: start rasd-recorder\n\n";
+    }
+    let home = std::env::var_os("HOME").ok_or("no home directory")?;
+    let config = std::env::var_os("XDG_CONFIG_HOME").filter(|c| !c.is_empty()).map(std::path::PathBuf::from);
+    rasd::sources::show(out, &checks, std::path::Path::new(&home), config.as_deref());
     Ok(())
 }
 

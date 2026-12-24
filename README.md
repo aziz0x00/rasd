@@ -22,6 +22,7 @@ rasd at 2025-11-14 21       # what each app used in that hour
 rasd at 2025-11-14 21:30    # or in that minute, for the last month
 rasd status                 # what is recorded, and its size
 rasd alerts                 # what the guard found, and what it can check
+rasd sources                # where other people's code comes from, and what is seen of it
 ```
 
 It needs no root. Without root, disk use per app is only known for your own processes.
@@ -49,16 +50,20 @@ This needs Linux 5.19 or later with BTF, which the usual distributions have. To 
 
 | Page | |
 |---|---|
-| Now | every app, what it uses, and its last 24 hours as a heat map |
-| Usage | what used the most over a day, a week, a month, a year or all time |
-| History | a calendar of the year; pick any hour, and every page shows it |
+| Home | the whole computer right now, the apps behind it, and their last 24 hours |
+| Processes | every process with its details, as a list or a tree |
+| History | a day, a week, a month, a year or everything, and which apps used the most |
 | Alerts | what the guard found, and what it can and can't watch |
 
 `1` to `4` open the pages. `tab` goes from section to section, `h` `j` `k` `l` move in it, `enter`
-opens and `esc` goes back. `[` `]` step through the hours, and `t` goes
-to a time in words, like `last fri 21`. `:` goes to anything by name. The mouse works too.
-Percentages are of the whole computer, while `rasd now` counts one thread as 100%.
-An open app also shows its connections. Where network use wasn't counted, it says "not measured".
+goes in and `esc` goes out. An app opens with its processes and connections, and a process with its
+threads. `[` `]` step through time, and `-` `+` choose a longer or shorter period. `/` filters a
+list, and `:` goes to anything: an app, a PID, or a time like `last fri 21`. `x` ends or pauses a
+process, after asking. `?` shows all keys. The mouse works too.
+
+On Home, a row turns yellow or red when something is about to go wrong: memory, swap or storage
+running out, or a disk that doesn't answer. A busy processor is no reason to worry, so it never does.
+Percentages are of the whole computer. "n/a" means that it can't be known, such as network use that wasn't counted.
 
 It uses the colors and the background of your terminal, unless you choose another theme.
 
@@ -66,10 +71,6 @@ Settings are optional. `,` changes them, and keeps them in `~/.config/rasd/confi
 
 ```toml
 theme = "nord"     # terminal, rasd, paper, gruvbox, catppuccin, nord or tokyo-night
-meters = true      # charts at the top
-heat = true        # 24-hour heat maps
-panels = false     # week, peaks and change
-timeline = true    # history at the bottom
 motion = true      # short fades
 ```
 
@@ -85,9 +86,9 @@ RASD_DIR=/tmp/rasd-demo rasd
 | | |
 |---|---|
 | Memory | 3 MB, plus 4 KB per process inside the kernel, and up to 20 MB for a moment when it rewrites a finished file |
-| Processor | about 0.4% of one thread with 490 processes, and 0.5% during a Rust build |
+| CPU | about 0.4% of one thread with 490 processes, and 0.5% during a Rust build |
 | Disk | about 70 MB for 20 years |
-| The interface, while open | about 1.3% of one thread and 4 to 8 MB with three years of history |
+| The interface, while open | 0.3 to 1.3% of one thread, depending on the page, and 8 to 12 MB |
 
 The recorder was measured on a 4-thread cloud machine, and the interface on a laptop with 12 threads
 and 470 processes. The disk figure comes from
@@ -96,8 +97,8 @@ never off.
 
 ## The guard
 
-The recorder also watches for a few things that malware does and ordinary use rarely does. Every
-check is a fixed rule. It shows a desktop notification and keeps a list for `rasd alerts`.
+The recorder also watches for a few things that malware does and ordinary use rarely does, and for
+disks that hang. Every check is a fixed rule. It shows a desktop notification and keeps a list for `rasd alerts`.
 
 - **Installs.** Reads the build scripts that yay or paru download, before you confirm the build.
   It warns when an install script downloads something, when a build script starts to, and when a
@@ -109,13 +110,25 @@ check is a fixed rule. It shows a desktop notification and keeps a list for `ras
 - **Connections.** The first time that a program which no package installed reaches the internet.
   It learns for eight hours of use before it warns. A script given to an interpreter, as in
   `python3 x.py`, counts as the interpreter.
-- **Kernel modules** that aren't among those installed for your kernel.
+- **Packages.** Scripts that crates, gems, npm and pacman packages run while they are built or
+  installed, if they download, unpack hidden code or name files with keys. Also what Python runs
+  at each start.
+- **Projects** you work in: what VS Code starts when it opens the folder, git hooks and `.envrc`.
+- **AI tools.** New commands and MCP servers in the settings of Claude Code, Codex, Cursor and
+  Gemini. In a project, those that turn up without a commit.
+- **Extensions** of editors and browsers that come from outside the store or get new powers, and
+  hidden code in those of editors.
+- **Containers** that Docker makes with power over the computer, such as its files or its socket.
+- **Kernel modules** that aren't among those installed for your kernel, or that no package brought.
+- **Firmware** whose version changed.
 - **Hidden processes** that run but are missing from the system's process list.
+- **Disks** that stop answering for a while, which can look like a frozen computer.
 
 What it can't do matters as much:
 
 - It tells, and never blocks. If you confirm a build without looking, the warning may come too
-  late.
+  late. Packages of programming languages are read after they arrive, when their scripts may have
+  run already.
 - What is already there when it first runs counts as known.
 - Without `rasd-setup` from above, it looks once a second. So it misses programs that end sooner and
   all connections, and can't tell where other users' programs, including root's, run from.
@@ -137,6 +150,44 @@ aur off
 aur.archlinux.org who maintains your packages. Otherwise it asks about all of your AUR packages once,
 when it first runs, and from then on only about those that yay or paru are updating. A package that
 you install later is known from its first update on.
+
+### Where other people's code comes from
+
+`rasd sources` goes through ten ways in which it gets here, from npm to firmware, and says for each
+what Rasd sees and what it misses. It also shows which of your package managers wait some days
+before they use a new release, and the line that makes them. Most bad releases are gone within
+hours, so this helps more than any check.
+
+### Reading `curl … | bash` before it runs
+
+This part is separate, and off unless you install it. It is the only one that stops anything, and
+the only one that keeps running as root.
+
+```sh
+sudo install -m 755 ~/.cargo/bin/rasd-vet /usr/local/bin/
+sudo cp contrib/rasd-vet.service /etc/systemd/system/
+sudo systemctl enable --now rasd-vet
+```
+
+When a shell, Python, Perl, Node, Ruby or PHP is about to run what `curl` or `wget` sends, the kernel
+holds it until the whole script has arrived. `rasd-vet` reads it and lets it run, or ends it and says
+why. It works in any program and through `sudo`, and also for `bash <(curl …)` and
+`bash -c "$(curl …)"`. curl and the shells stay as they are.
+
+It stops a script that opens a connection from the shell itself, pipes `base64 -d` and the like into a
+shell, names one of a few well-known files with keys or passwords, has an address with a number in
+place of a name (`http://93.184.216.34/`), uses a drop site such as a paste page, is longer than 4 MB,
+or can't be read within 3 seconds. None of 55 well-known install scripts does any of that. A script
+that downloads a harmful program in the ordinary way looks like any installer and isn't stopped, so
+one that ran isn't thereby safe. With `bash -c`, nobody can tell whether the text is what was
+downloaded, so without a `#!` line only code that is unpacked or spelled as numbers is stopped.
+
+It doesn't see code that starts no new shell, such as `eval "$(curl …)"`, `source <(curl …)` and
+zsh's `bash <<< "$(curl …)"`, nor `cat <(curl …) | bash`, `xargs bash -c`, `sudo sh -c "cat |
+bash"`, `busybox sh`, scripts that are saved to a file first, programs outside `/usr/bin`, `/bin`
+and `/usr/local/bin`, or shells inside containers. It is there for a script that somebody else has
+changed. Malware that already runs here can get around it. If it ends or hangs, everything runs as
+without it. It takes about 2.5 MB of memory and adds 0.1 ms to the start of a shell.
 
 ## How it works
 

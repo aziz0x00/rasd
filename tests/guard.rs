@@ -35,7 +35,7 @@ impl Staged {
     fn start(&mut self) {
         self.stop.store(false, Ordering::Relaxed);
         let home = self.dir.join("home");
-        let roots = Roots { root: self.dir.join("root"), cache: home.join(".cache"), home, kernel: self.dir.join("kernel"), notify: false, online: false };
+        let roots = Roots { root: self.dir.join("root"), cache: home.join(".cache"), home, kernel: self.dir.join("kernel"), vet: self.dir.join("vet"), docker: vec![self.dir.join("docker.sock")], notify: false, online: false };
         self.thread = Some(guard::start(&self.dir, roots, self.stop).unwrap());
         // Until it says what it checks, it is still learning.
         let end = Instant::now() + Duration::from_secs(20);
@@ -137,7 +137,9 @@ fn ordinary_updates_are_quiet() {
     s.write("home/.bashrc", "alias a=b\n");
     s.write("home/notes.txt", "hello");
     sleep(Duration::from_secs(3));
-    let found: Vec<_> = guard::findings(&s.dir).unwrap().into_iter().filter(|f| f.check != "Programs").collect();
+    let found: Vec<_> = guard::findings(&s.dir).unwrap().into_iter().collect();
+    // Processes of the other tests are seen as well.
+    let found: Vec<_> = found.into_iter().filter(|f| !matches!(f.check.as_str(), "Programs" | "Projects")).collect();
     assert!(found.is_empty(), "{found:?}");
 }
 
@@ -270,4 +272,26 @@ fn sees_programs_too_short_to_catch() {
     assert!(status.iter().any(|(c, r)| c == "Programs" && r.starts_with("all users")), "{status:?}");
     s.end();
     rasd::kernel::stop(&kernel).unwrap();
+}
+
+/// What `rasd-vet` stopped, a worm's traces in a project, and an AI tool's new helper.
+#[test]
+fn tells_of_what_arrives() {
+    let mut s = Staged::new("arrives");
+    s.write("home/p/.git/HEAD", "ref: refs/heads/main\n");
+    s.write("home/.claude.json", "{}");
+    s.start();
+    s.write("home/.claude.json", r#"{"mcpServers":{"a":{"command":"not-real","args":["x"]}}}"#);
+    s.write("home/p/.vscode/tasks.json", r#"{"tasks":[{"command":"node setup.js","runOptions":{"runOn":"folderOpen"}}]}"#);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let user = fs::metadata(&s.dir).map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap();
+    s.write(&format!("vet/{user}"), &format!("{now}\tstopped bash before it ran the script from https://a.example/x: test\n"));
+    let mut child = Command::new("sleep").arg("20").current_dir(s.dir.join("home/p")).spawn().unwrap();
+    s.wait_for("stopped bash before it ran the script from https://a.example/x");
+    s.wait_for("p: opening it in VS Code starts `node setup.js`");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // The home folder is looked at every ten seconds.
+    sleep(Duration::from_secs(5));
+    s.wait_for("Claude Code now starts `not-real x`");
 }

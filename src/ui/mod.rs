@@ -1,22 +1,30 @@
-//! The full-screen interface. One selected moment, now or an hour in the past, is what every
-//! page shows.
+//! The full-screen interface. Home and the processes always show the present. The history and an
+//! open app can also show the past.
 
+mod alerts;
 mod canvas;
 mod config;
 mod data;
 mod pages;
+mod tasks;
 mod term;
 mod theme;
 mod when;
 
-use crate::row::App;
+use crate::disks::{self, Space};
+use crate::row::{App, CPUS, SWAP};
 use crate::store::Store;
 use crate::time;
-use config::{Config, SWITCHES};
-use data::{Alerts, DAY, HOUR, NET, History, Live, Uses, app_uses, hour_of, midnight};
+use alerts::Alerts;
+use config::Config;
+use data::{HOUR, History, Live, NET, Stretch, Task, Uses, Wanted, app_uses, hour_of, midnight};
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use tasks::{Column, Line, SIGNALS};
 use term::{Key, Term};
 use theme::Theme;
 
@@ -28,18 +36,38 @@ const SOON: Duration = Duration::from_millis(20);
 /// How long one page takes to turn into another, and how often it is drawn meanwhile.
 const FADE: Duration = Duration::from_millis(140);
 const FRAME: Duration = Duration::from_millis(16);
+/// How long lists keep their order, so that rows can be read and picked.
+const ORDER: Duration = Duration::from_secs(3);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
-    Now,
-    Usage,
+    Home,
+    Processes,
     History,
     Alerts,
 }
-const VIEWS: [(View, &str); 4] =
-    [(View::Now, "Now"), (View::Usage, "Usage"), (View::History, "History"), (View::Alerts, "Alerts")];
-const RANGES: [&str; 5] = ["Today", "Week", "Month", "Year", "All"];
-const METRICS: [&str; 4] = ["processor", "memory", "disk", "network"];
+const VIEWS: [(View, &str); 4] = [
+    (View::Home, "Home"), (View::Processes, "Processes"), (View::History, "History"), (View::Alerts, "Alerts"),
+];
+
+const RANGES: [&str; 5] = ["Day", "Week", "Month", "Year", "All"];
+const DAYS: usize = 0;
+const WEEK: usize = 1;
+const MONTH: usize = 2;
+const YEAR: usize = 3;
+const ALL: usize = 4;
+
+const METRICS: [&str; 4] = ["CPU", "memory", "disk", "network"];
+/// Sorts apps by swap, which has no column of its own.
+const BY_SWAP: usize = 4;
+
+/// What is open over a page.
+#[derive(Clone, PartialEq, Eq)]
+enum Open {
+    App(App),
+    /// Its id, when it started, and its name.
+    Process(i32, u64, String),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -47,9 +75,29 @@ enum Mode {
     Filter,
     /// The box that goes to anything.
     Go,
-    Time,
     Help,
     Settings,
+    /// Asks before it ends a process.
+    End,
+}
+
+/// One of the rows at the top of the first page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Meter {
+    Cpu,
+    Memory,
+    Swap,
+    /// The place of the file system in the list.
+    Space(usize),
+    Disk,
+    Network,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Level {
+    Fine,
+    Warn,
+    Bad,
 }
 
 /// What a click or a choice does.
@@ -57,14 +105,21 @@ enum Mode {
 pub enum Act {
     Press(Key),
     View(usize),
+    /// Gives a section the keys.
+    Focus(usize),
     Select(App),
     Open(App),
+    Task(i32),
+    Process(i32),
     Sort(usize),
+    SortTasks(Column),
     Range(usize),
     At(i64),
+    Meter(Meter),
     Alert(usize),
     Theme(&'static str),
     Setting(usize),
+    Signal(usize),
     Show(Overlay),
     /// Closes the box first.
     Go(Box<Act>),
@@ -76,7 +131,37 @@ pub enum Act {
 pub enum Overlay {
     Help,
     Settings,
-    Time,
+}
+
+/// Keeps a list in the same order for a while.
+struct Steady<K> {
+    since: Instant,
+    /// What it was sorted by.
+    by: (usize, bool, String),
+    ranks: HashMap<K, usize>,
+}
+
+impl<K: Hash + Eq> Steady<K> {
+    fn new() -> Self {
+        Steady { since: Instant::now(), by: Default::default(), ranks: HashMap::new() }
+    }
+
+    fn sort<T>(
+        &mut self,
+        items: &mut [T],
+        by: (usize, bool, String),
+        name: impl Fn(&T) -> K,
+        compare: impl Fn(&T, &T) -> Ordering,
+    ) {
+        items.sort_by(&compare);
+        if self.ranks.is_empty() || self.by != by || self.since.elapsed() >= ORDER {
+            self.ranks = items.iter().enumerate().map(|(i, t)| (name(t), i)).collect();
+            (self.by, self.since) = (by, Instant::now());
+        } else {
+            // What is new goes to the end until the next time.
+            items.sort_by_key(|t| self.ranks.get(&name(t)).copied().unwrap_or(usize::MAX));
+        }
+    }
 }
 
 struct Ui {
@@ -87,33 +172,69 @@ struct Ui {
     theme: Theme,
     /// The colors of the terminal, if it told them.
     own: Option<theme::Palette>,
-    /// The clock, and the hour being looked at if it isn't the present.
     clock: i64,
+    /// The hour being looked at in the history or in an app, if it isn't the present.
     past: Option<i64>,
+    range: usize,
+    /// The range that a chosen day or hour was picked in.
+    wider: Option<usize>,
     view: View,
-    open: Option<App>,
+    /// The last one is on the screen.
+    open: Vec<Open>,
+    /// The section that has the keys. 0 is the main one.
+    focus: usize,
+
+    /// The apps in the current list, in order.
+    list: Vec<(App, Uses)>,
+    order: Steady<App>,
+    /// What to sort apps and draw their history by, and whether the other way around.
+    sort: usize,
+    reverse: bool,
     /// The selected app, and its place, which is kept when the app goes away.
     selected: Option<App>,
     cursor: usize,
-    /// The apps in the current list, in order.
-    list: Vec<(App, Uses)>,
-    /// What to sort and draw by.
-    metric: usize,
+
+    /// The processes in the current list, in order.
+    lines: Vec<Line>,
+    task_order: Steady<i32>,
+    task_sort: Column,
+    task_reverse: bool,
+    task: Option<i32>,
+    row: usize,
+    tree: bool,
+    folded: HashSet<i32>,
+    /// Whether someone chose the row, so that it stays on what it shows even at the top.
+    held: bool,
+    /// How far a list without a selection is scrolled.
+    scroll: usize,
+
+    /// The row at the top whose graph is shown, and whether someone chose it.
+    meter: Meter,
+    picked: bool,
+    trouble: Vec<(Meter, Level)>,
+    /// What the graph already pointed at, and when that was last a trouble.
+    known: Vec<(Meter, Level, Instant)>,
+    /// The file systems that the rows stand for.
+    places: Vec<String>,
+    /// How full the disks were, and when that was read.
+    room: (i64, Vec<(i64, Space)>),
+
     alerts: Alerts,
-    /// The chosen alert.
     alert: usize,
-    range: usize,
+    /// Whether cleared alerts are shown too.
+    cleared: bool,
+
     filter: String,
     mode: Mode,
     input: String,
     pick: usize,
-    /// The section that has the keys, and the place in it. 0 is the main list.
-    focus: usize,
-    spot: Option<(i32, i32)>,
+    /// The process that the open box is about.
+    ending: Option<(i32, u64, String)>,
     /// After a first `g`.
-    g: bool,
     toast: Option<(String, Instant)>,
     size: (i32, i32),
+    /// Whether to go to the background.
+    pause: bool,
     quit: bool,
 }
 
@@ -135,6 +256,7 @@ fn show(store: Store) -> io::Result<()> {
     let live = Live::start(&store);
     let mut ui = Ui::new(live, History::open(store), config, time::now());
     ui.config_path = config_path;
+    ui.alerts.refresh(ui.history.store.dir(), ui.clock);
     if let Some(wrong) = wrong {
         ui.say(&wrong);
     }
@@ -158,7 +280,7 @@ fn show(store: Store) -> io::Result<()> {
         let mut canvas = pages::draw(&ui);
         if scene != ui.scene() {
             scene = ui.scene();
-            let on = ui.config.on[config::MOTION] && term.true_color;
+            let on = ui.config.motion && term.true_color;
             fade = on.then(|| (Instant::now(), term.shown.clone()));
         }
         fade = fade.filter(|f| f.0.elapsed() < FADE && f.1.len() == canvas.cells.len());
@@ -171,6 +293,9 @@ fn show(store: Store) -> io::Result<()> {
         let busy = ui.history.work(SLICE);
         let wait = if busy { Duration::ZERO } else { next.saturating_duration_since(Instant::now()) };
         let wait = if fade.is_some() { wait.min(FRAME) } else { wait };
+        if std::mem::take(&mut ui.pause) {
+            term.suspend()?;
+        }
         let mut canvas = Some(canvas);
         for key in term.read(wait)? {
             match key {
@@ -180,6 +305,7 @@ fn show(store: Store) -> io::Result<()> {
                     // After one click, the picture is out of date until it is drawn again.
                     if let Some(act) = canvas.take().and_then(|c| c.into_hit(x, y)) {
                         ui.act(act);
+                        ui.prepare();
                     } else if ui.mode != Mode::Page && ui.mode != Mode::Filter {
                         ui.mode = Mode::Page;
                     }
@@ -192,6 +318,7 @@ fn show(store: Store) -> io::Result<()> {
             }
         }
     }
+    ui.leave();
     Ok(())
 }
 
@@ -206,132 +333,380 @@ impl Ui {
             config_path: None,
             clock,
             past: None,
-            view: View::Now,
-            open: None,
+            range: DAYS,
+            wider: None,
+            view: View::Home,
+            open: Vec::new(),
+            focus: 0,
+            list: Vec::new(),
+            order: Steady::new(),
+            sort: 0,
+            reverse: false,
             selected: None,
             cursor: 0,
-            list: Vec::new(),
-            metric: 0,
+            lines: Vec::new(),
+            task_order: Steady::new(),
+            task_sort: Column::Cpu,
+            task_reverse: false,
+            task: None,
+            row: 0,
+            tree: false,
+            // The kernel's own threads are many, and rarely what someone looks for.
+            folded: HashSet::from([2]),
+            held: false,
+            scroll: 0,
+            meter: Meter::Cpu,
+            picked: false,
+            trouble: Vec::new(),
+            known: Vec::new(),
+            places: Vec::new(),
+            room: (i64::MIN, Vec::new()),
             alerts: Alerts::default(),
             alert: 0,
-            range: 2,
+            cleared: false,
             filter: String::new(),
             mode: Mode::Page,
             input: String::new(),
             pick: 0,
-            focus: 0,
-            spot: None,
-            g: false,
+            ending: None,
             toast: None,
             size: (80, 24),
+            pause: false,
             quit: false,
         }
     }
 
     /// What has to change for the page to fade into another one.
-    fn scene(&self) -> (View, bool, Mode) {
+    fn scene(&self) -> (View, usize, Mode) {
         let mode = if self.mode == Mode::Filter { Mode::Page } else { self.mode };
-        (self.view, self.open.is_some(), mode)
+        (self.view, self.open.len(), mode)
     }
 
     fn tick(&mut self) -> io::Result<()> {
         self.clock = time::now();
         self.live.tick()?;
         self.history.refresh(self.clock);
-        let new = self.alerts.refresh(self.history.store.dir());
-        // The top shows what is new, and any other place keeps its alert.
-        if self.alert > 0 {
-            self.alert += new;
+        let had = self.alerts.open();
+        self.alerts.refresh(self.history.store.dir(), self.clock);
+        // The one being read stays selected.
+        if self.page() == Some(View::Alerts) && had > 0 {
+            self.alert += self.alerts.open().saturating_sub(had);
         }
-        self.alert = self.alert.min(self.alerts.found.len().saturating_sub(1));
         self.toast.take_if(|t| t.1.elapsed() > Duration::from_secs(6));
         Ok(())
     }
 
-    /// The hour being looked at.
+    /// The hour being looked at. An hour that just began has nothing to show yet.
     fn at(&self) -> i64 {
-        self.past.unwrap_or(hour_of(self.clock))
+        let now = hour_of(self.clock);
+        let known = |ts: i64| self.history.over(ts, ts + HOUR).is_some();
+        self.past.unwrap_or_else(|| if !known(now) && known(now - HOUR) { now - HOUR } else { now })
     }
 
-    /// The stretch of time chosen on the usage page, and the last moment of it to look at.
-    fn stretch(&self) -> (i64, i64, i64) {
-        let until = self.at() + HOUR;
-        let first = self.history.first().map_or(self.at(), |t| midnight(t, 0));
-        let today = midnight(self.at(), 0);
-        let from = match self.range {
-            0 => return (today, midnight(self.at(), 1), until),
-            1 => midnight(self.at(), -6),
-            2 => midnight(self.at(), -29),
-            3 => midnight(self.at(), -364),
-            _ => first,
+    /// The app on the screen, if one is open.
+    fn app(&self) -> Option<&App> {
+        match self.open.last() {
+            Some(Open::App(app)) => Some(app),
+            _ => None,
+        }
+    }
+
+    fn process(&self) -> Option<i32> {
+        match self.open.last() {
+            Some(Open::Process(pid, ..)) => Some(*pid),
+            _ => None,
+        }
+    }
+
+    /// The page on the screen, if nothing is open over it.
+    fn page(&self) -> Option<View> {
+        self.open.is_empty().then_some(self.view)
+    }
+
+    /// The stretch of time that is shown. The history goes by the calendar, while an app shows the
+    /// time up to the hour being looked at, so that a week is never almost empty.
+    fn stretch(&self) -> Stretch {
+        let at = self.at();
+        let end = hour_of(self.clock) + HOUR;
+        let day = |n| midnight(at, n);
+        let first = self.history.first().unwrap_or(at);
+        let calendar = self.open.is_empty();
+        let (from, to) = match self.range {
+            DAYS => (day(0), day(1)),
+            ALL => (when::month_start(first, 0), when::month_start(end, 1)),
+            WEEK if calendar => (day(-time::local(at).weekday), day(7 - time::local(at).weekday)),
+            MONTH if calendar => (when::month_start(at, 0), when::month_start(at, 1)),
+            YEAR if calendar => {
+                let year = time::local(at).year;
+                (time::at(year, 1, 1, 0), time::at(year + 1, 1, 1, 0))
+            }
+            WEEK => (day(-6), day(1)),
+            MONTH => (day(-29), day(1)),
+            _ => (day(-364), day(1)),
         };
-        // Time before the first record would only be empty.
-        (hour_of(from.max(first).min(today)), until, until)
+        let days = |step: fn(i64, i64) -> i64| {
+            std::iter::successors(Some(from), move |ts| Some(step(*ts, 1))).take_while(|ts| *ts < to).collect()
+        };
+        let marks: Vec<i64> = match self.range {
+            DAYS | WEEK => (hour_of(from + HOUR - 1)..to).step_by(HOUR as usize).collect(),
+            MONTH => days(midnight),
+            _ => days(when::month_start),
+        };
+        Stretch { from, to, until: if self.range == ALL { end } else { to.min(end) }, marks }
     }
 
     fn usage(&self) -> &data::Usage {
-        let (from, to, until) = self.stretch();
-        self.history.usage_for(from, to, until)
+        self.history.usage_for(&self.stretch())
     }
 
-    fn matches(&self, app: &str) -> bool {
-        self.filter.is_empty() || app.to_lowercase().contains(&self.filter.to_lowercase())
+    fn matches(&self, name: &str) -> bool {
+        name.to_lowercase().contains(&self.filter.to_lowercase())
+    }
+
+    fn matches_task(&self, t: &Task) -> bool {
+        self.filter.is_empty()
+            || t.pid.to_string() == self.filter
+            || [&t.name, &*t.user, &*t.command].iter().any(|s| self.matches(s))
+    }
+
+    /// The sections of the page that can have the keys. The first is the main one.
+    fn sections(&self) -> usize {
+        match (self.open.last(), self.view) {
+            (Some(Open::App(_)), _) => 2,
+            (Some(_), _) => 1,
+            (_, View::Home) => 1 + (self.size.1 >= pages::LOW) as usize,
+            (_, View::History) => 2,
+            _ => 1,
+        }
+    }
+
+    /// Whether the keys go to the list of apps, or to the one of processes.
+    fn in_apps(&self) -> bool {
+        matches!((self.page(), self.focus), (Some(View::Home), 0) | (Some(View::History), 1))
+    }
+
+    fn in_tasks(&self) -> bool {
+        (self.page() == Some(View::Processes) || self.app().is_some()) && self.focus == 0
     }
 
     /// Brings everything that a page needs up to date with what was chosen.
     fn prepare(&mut self) {
-        self.history.look_at(self.at());
-        if self.view == View::Usage || self.open.is_some() {
-            let (from, to, until) = self.stretch();
-            self.history.add_up(from, to, until);
-            if self.open.is_some() {
-                self.history.listen(from, until);
+        let page = self.page();
+        let home = page == Some(View::Home);
+        self.focus = self.focus.min(self.sections() - 1);
+        self.watch_meters();
+        let swap_shown = home && (self.sort == BY_SWAP || self.meter == Meter::Swap);
+        let tasks = page == Some(View::Processes) || !self.open.is_empty();
+        self.live.want(Wanted {
+            tasks,
+            swap: swap_shown || self.open.last().is_some() || tasks && self.size.0 >= tasks::WIDE,
+            threads: self.process(),
+        });
+        if home {
+            self.history.look_at(hour_of(self.clock));
+            let minute = self.clock / 60;
+            if self.room.0 != minute {
+                self.room = (minute, disks::past(self.history.store.dir()));
+            }
+        }
+        if page == Some(View::History) || self.app().is_some() {
+            let time = self.stretch();
+            self.history.add_up(&time);
+            if self.app().is_some() {
+                self.history.listen(time.from, time.until);
+            } else if self.range == DAYS {
+                self.history.look_at(self.at());
             }
             // Most stretches are ready right away, which avoids a flash of half an answer.
-            if !self.history.usage_for(from, to, until).is_done() {
+            if !self.history.usage_for(&time).is_done() {
                 self.history.work(SLICE);
             }
         }
-        let mut list: Vec<(App, Uses)> = match self.view {
-            View::Usage => {
-                let usage = self.usage();
-                usage.apps.iter().map(|(a, u)| {
-                    let mem = if u.secs > 0.0 { u.sum[1] / u.secs } else { 0.0 };
-                    (a.clone(), [u.threads, mem, u.sum[2], u.sum[NET]])
-                }).filter(|(_, u)| u[self.metric] > 0.0).collect()
-            }
-            _ => {
-                let row = match self.past {
-                    Some(at) => self.history.around.row(at),
-                    None => self.live.now.as_ref(),
-                };
-                row.map_or(Vec::new(), |row| {
-                    let secs = if self.past.is_some() { 1.0 } else { row.secs.max(1) as f64 };
-                    let per = |u: Uses| [u[0], u[1], u[2] / secs, u[NET] / secs];
-                    row.apps.iter().map(|(a, c)| (a.clone(), per(app_uses(row, c)))).collect()
-                })
-            }
+        if home || page == Some(View::History) {
+            self.list_apps();
+        }
+        if tasks {
+            self.list_tasks();
+        } else {
+            // They point into what is known only while a page shows processes.
+            self.lines.clear();
+        }
+        let most = self.alert_rows().saturating_sub(1);
+        self.alert = self.alert.min(most);
+    }
+
+    fn list_apps(&mut self) {
+        let secs = |row: &crate::row::Row| row.secs.max(1) as f64;
+        let mut list: Vec<(App, Uses)> = if self.view == View::Home {
+            let row = self.live.now.as_ref();
+            row.map_or(Vec::new(), |row| {
+                let per = |u: Uses| [u[0], u[1], u[2] / secs(row), u[NET] / secs(row)];
+                row.apps.iter().map(|(a, c)| (a.clone(), per(app_uses(row, c)))).collect()
+            })
+        } else if self.range == DAYS {
+            let row = self.history.around.row(self.at());
+            row.map_or(Vec::new(), |row| row.apps.iter().map(|(a, c)| (a.clone(), app_uses(row, c))).collect())
+        } else {
+            let usage = self.usage();
+            let (all, unknown) = (usage.all.secs.max(1.0), usage.net_share() == 0.0);
+            let of = |u: &data::Use| {
+                let net = if unknown { f64::NAN } else { u.sum[NET] };
+                [u.sum[0] / all, u.sum[1] / u.secs.max(1.0), u.sum[2], net]
+            };
+            usage.apps.iter().map(|(a, u)| (a.clone(), of(u))).collect()
         };
-        list.retain(|(app, u)| u.iter().any(|v| *v > 0.0) && self.matches(app));
-        let k = self.metric;
-        list.sort_by(|(a, x), (b, y)| {
-            y[k].total_cmp(&x[k]).then(y[1].total_cmp(&x[1])).then_with(|| a.cmp(b))
+        list.retain(|(app, u)| u.iter().any(|v| *v > 0.0) && (self.filter.is_empty() || self.matches(app)));
+        let swaps = &self.live.swaps;
+        let (k, sign) = (self.sort, self.reverse);
+        let value = |x: &(App, Uses)| match k {
+            BY_SWAP => swaps.get(&x.0).copied().unwrap_or(0.0),
+            k if x.1[k].is_nan() => 0.0,
+            k => x.1[k],
+        };
+        let place = (self.view as usize, self.range, self.past);
+        let by = (k, sign, format!("{} {place:?}", self.filter));
+        self.order.sort(&mut list, by, |x| x.0.clone(), |x, y| {
+            let order = value(y).total_cmp(&value(x)).then(y.1[1].total_cmp(&x.1[1]));
+            if sign { order.reverse() } else { order }.then_with(|| x.0.cmp(&y.0))
         });
         self.list = list;
-        // The selection follows its app when the order changes, except from the top, where people
-        // want to see what is on top.
-        if self.cursor == 0 && self.open.is_none() {
+        // The selection follows its app when the order changes. Until someone chooses one, it stays
+        // on whatever is on top.
+        if self.cursor == 0 && !self.held {
             self.selected = None;
         }
         let place = self.list.iter().position(|(a, _)| Some(a) == self.selected.as_ref());
         self.cursor = place.unwrap_or(self.cursor.min(self.list.len().saturating_sub(1)));
-        if place.is_none() && self.open.is_none() {
+        if place.is_none() {
             self.selected = self.list.get(self.cursor).map(|(a, _)| a.clone());
         }
-        let watched = self.open.as_ref().or(self.selected.as_ref());
-        let watching = self.past.is_none() && !matches!(self.view, View::History | View::Alerts);
-        self.live.watch(watched.filter(|_| watching));
     }
+
+    fn list_tasks(&mut self) {
+        let app = self.app().cloned();
+        let here = |t: &Task| app.as_ref().is_none_or(|a| *a == t.app);
+        let mut order: Vec<usize> = (0..self.live.tasks.len())
+            .filter(|i| here(&self.live.tasks[*i]) && self.matches_task(&self.live.tasks[*i]))
+            .collect();
+        let (tasks, column, reverse) = (&self.live.tasks, self.task_sort, self.task_reverse);
+        self.lines = if self.tree && app.is_none() && self.filter.is_empty() {
+            tasks::tree(tasks, &self.folded)
+        } else {
+            let by = (column as usize, reverse, format!("{} {app:?}", self.filter));
+            self.task_order.sort(&mut order, by, |i| tasks[*i].pid, |x, y| {
+                let order = column.compare(&tasks[*x], &tasks[*y]);
+                if reverse { order.reverse() } else { order }.then(tasks[*x].pid.cmp(&tasks[*y].pid))
+            });
+            order.into_iter().map(Line::plain).collect()
+        };
+        if self.row == 0 && !self.held {
+            self.task = None;
+        }
+        let pid = |l: &Line| self.live.tasks[l.task].pid;
+        let place = self.lines.iter().position(|l| Some(pid(l)) == self.task);
+        self.row = place.unwrap_or(self.row.min(self.lines.len().saturating_sub(1)));
+        if place.is_none() {
+            self.task = self.lines.get(self.row).map(pid);
+        }
+    }
+
+    // ---------- the rows at the top ----------
+
+    /// The rows that this computer has, from top to bottom.
+    fn meters(&self) -> Vec<Meter> {
+        let mut all = vec![Meter::Cpu, Meter::Memory];
+        if self.live.machine.swap_total > 0 {
+            all.push(Meter::Swap);
+        }
+        // With many disks, those in trouble and those with the least room.
+        let mut spaces: Vec<usize> = (0..self.live.spaces.len()).collect();
+        let judged = |i: usize| (self.judge(Meter::Space(i)), self.live.spaces[i].share());
+        spaces.sort_by(|a, b| {
+            let (a, b) = (judged(*a), judged(*b));
+            b.0.cmp(&a.0).then(b.1.total_cmp(&a.1))
+        });
+        spaces.truncate(3);
+        spaces.sort();
+        all.extend(spaces.into_iter().map(Meter::Space));
+        all.extend([Meter::Disk, Meter::Network]);
+        all
+    }
+
+    /// How bad a row is, which is judged by what is about to go wrong and not by what is busy.
+    fn judge(&self, meter: Meter) -> Level {
+        let m = &self.live.machine;
+        let left = 1.0 - m.mem_used as f64 / m.mem_total.max(1) as f64;
+        const GB: u64 = 1 << 30;
+        match meter {
+            Meter::Memory if left < 0.05 => Level::Bad,
+            Meter::Memory if left < 0.10 => Level::Warn,
+            Meter::Swap if m.swap_used * 10 > m.swap_total * 9 => Level::Warn,
+            Meter::Swap if self.live.swapping >= 10 && left < 0.10 => Level::Warn,
+            Meter::Space(i) => match self.live.spaces.get(i) {
+                Some(s) if s.share() > 0.9 && s.free < 5 * GB => Level::Bad,
+                Some(s) if s.share() > 0.9 && s.free < 20 * GB => Level::Warn,
+                _ => Level::Fine,
+            },
+            Meter::Disk if !self.live.hanging.is_empty() => Level::Bad,
+            _ => Level::Fine,
+        }
+    }
+
+    fn level(&self, meter: Meter) -> Level {
+        self.trouble.iter().find(|t| t.0 == meter).map_or(Level::Fine, |t| t.1)
+    }
+
+    /// Shows the graph of what gets into trouble, once, and unless another one was chosen.
+    fn watch_meters(&mut self) {
+        let places: Vec<String> = self.live.spaces.iter().map(|s| s.place.clone()).collect();
+        if places != self.places {
+            // A row stands for the same disk after another one was added or taken away.
+            let old = std::mem::replace(&mut self.places, places);
+            let moved = |m: Meter| match m {
+                Meter::Space(i) => self.places.iter().position(|p| Some(p) == old.get(i)).map(Meter::Space),
+                m => Some(m),
+            };
+            self.meter = moved(self.meter).unwrap_or(Meter::Cpu);
+            self.known = self.known.iter().filter_map(|k| Some((moved(k.0)?, k.1, k.2))).collect();
+        }
+        let meters = self.meters();
+        let now: Vec<(Meter, Level)> =
+            meters.iter().map(|m| (*m, self.judge(*m))).filter(|t| t.1 > Level::Fine).collect();
+        // What comes and goes around a limit is one trouble.
+        self.known.retain(|k| k.2.elapsed() < Duration::from_secs(300));
+        let is_new = now.iter().any(|(m, l)| !self.known.iter().any(|k| k.0 == *m && k.1 >= *l));
+        for (m, l) in &now {
+            let level = self.known.iter().find(|k| k.0 == *m).map_or(*l, |k| k.1.max(*l));
+            self.known.retain(|k| k.0 != *m);
+            self.known.push((*m, level, Instant::now()));
+        }
+        if !self.picked && is_new {
+            // The first of the worst.
+            let worst = now.iter().rev().max_by_key(|t| t.1).map(|t| t.0);
+            self.meter = worst.unwrap_or(Meter::Cpu);
+        } else if !self.picked && now.is_empty() || !meters.contains(&self.meter) {
+            self.meter = Meter::Cpu;
+        }
+        self.trouble = now;
+    }
+
+    /// The app that matters most for a row, with how much it uses.
+    fn culprit(&self, meter: Meter) -> Option<(&App, f64)> {
+        let most = |k: usize| {
+            let of = self.live.now.iter().flat_map(|r| r.apps.iter().map(|(a, c)| (a, app_uses(r, c)[k])));
+            of.filter(|a| a.1 > 0.0).max_by(|a, b| a.1.total_cmp(&b.1))
+        };
+        match meter {
+            Meter::Memory => most(1),
+            Meter::Swap => {
+                let all = self.live.swaps.iter().map(|(a, v)| (a, *v)).filter(|a| a.1 > 0.0);
+                all.max_by(|a, b| a.1.total_cmp(&b.1))
+            }
+            _ => None,
+        }
+    }
+
+    // ---------- choosing ----------
 
     fn say(&mut self, text: &str) {
         self.toast = Some((text.into(), Instant::now()));
@@ -341,19 +716,50 @@ impl Ui {
         match act {
             Act::Press(key) => self.press(key),
             Act::View(i) => self.show(i),
-            Act::Select(app) if self.selected.as_ref() == Some(&app) => self.enter(app),
+            Act::Focus(i) => self.focus = i,
             Act::Select(app) => {
+                self.focus = if self.view == View::History { 1 } else { 0 };
+                if self.selected.as_ref() == Some(&app) {
+                    return self.enter(Open::App(app));
+                }
                 self.cursor = self.list.iter().position(|r| r.0 == app).unwrap_or(0);
-                self.selected = Some(app);
+                (self.selected, self.held) = (Some(app), true);
             }
             Act::Open(app) => {
                 self.filter.clear();
-                self.enter(app);
+                self.enter(Open::App(app));
             }
-            Act::Sort(i) => self.metric = i,
+            Act::Task(pid) => {
+                self.focus = 0;
+                if self.task == Some(pid) {
+                    return self.act(Act::Process(pid));
+                }
+                self.row = self.lines.iter().position(|l| self.live.tasks[l.task].pid == pid).unwrap_or(0);
+                (self.task, self.held) = (Some(pid), true);
+            }
+            Act::Process(pid) => {
+                if let Some((start, name, _)) = self.live.find(pid) {
+                    self.enter(Open::Process(pid, start, name));
+                }
+            }
+            Act::Sort(i) if self.sort == i => self.reverse = !self.reverse,
+            Act::Sort(i) => (self.sort, self.reverse) = (i, false),
+            Act::SortTasks(c) if self.task_sort == c => self.task_reverse = !self.task_reverse,
+            Act::SortTasks(c) => (self.task_sort, self.task_reverse, self.tree) = (c, false, false),
+            Act::Meter(m) => (self.meter, self.picked, self.focus) = (m, true, 1),
+            Act::Alert(i) if self.alert == i => self.press(Key::Enter),
             Act::Alert(i) => self.alert = i,
-            Act::Range(i) => self.range = i,
-            Act::At(ts) => self.go(ts),
+            Act::Range(i) => (self.range, self.wider) = (i, None),
+            Act::At(ts) => {
+                if self.view != View::History || !self.open.is_empty() {
+                    self.show(2);
+                    self.range = DAYS;
+                } else if ts == self.at() {
+                    return self.press(Key::Enter);
+                }
+                self.focus = 0;
+                self.go(ts);
+            }
             Act::Theme(name) => {
                 self.set_theme(name);
                 self.save("theme");
@@ -362,13 +768,14 @@ impl Ui {
                 self.pick = i;
                 self.turn(1);
             }
+            Act::Signal(i) if self.pick == i => self.press(Key::Enter),
+            Act::Signal(i) => self.pick = i,
             Act::Show(overlay) => {
                 self.mode = match overlay {
                     Overlay::Help => Mode::Help,
                     Overlay::Settings => Mode::Settings,
-                    Overlay::Time => Mode::Time,
                 };
-                (self.pick, self.input) = (0, String::new());
+                self.pick = 0;
             }
             Act::Go(act) => {
                 self.mode = Mode::Page;
@@ -378,21 +785,78 @@ impl Ui {
         }
     }
 
-    fn show(&mut self, view: usize) {
-        self.view = VIEWS[view % VIEWS.len()].0;
-        self.open = None;
-        self.focus = 0;
-        self.filter.clear();
-        self.cursor = 0;
-        self.selected = None;
+    /// Whatever was on the page with the alerts counts as seen once it is left.
+    fn leave(&mut self) {
+        if self.page() == Some(View::Alerts) {
+            let done = self.alerts.see(self.history.store.dir(), self.clock);
+            self.report(done);
+        }
     }
 
-    fn enter(&mut self, app: App) {
-        self.selected = Some(app.clone());
-        self.open = Some(app);
-        self.focus = 0;
-        if matches!(self.view, View::History | View::Alerts) {
-            self.view = View::Now;
+    fn report(&mut self, done: io::Result<()>) {
+        if let Err(e) = done {
+            self.say(&format!("Not saved: {e}"));
+        }
+    }
+
+    fn show(&mut self, view: usize) {
+        self.leave();
+        self.view = VIEWS[view % VIEWS.len()].0;
+        self.known.clear();
+        self.only_home_has_swap();
+        self.open.clear();
+        self.reset();
+        (self.past, self.range, self.wider, self.picked, self.cleared) = (None, DAYS, None, false, false);
+        (self.cursor, self.selected, self.alert) = (0, None, 0);
+    }
+
+    fn only_home_has_swap(&mut self) {
+        if self.sort == BY_SWAP {
+            self.sort = 1;
+        }
+    }
+
+    /// Starts at the top of a page.
+    fn reset(&mut self) {
+        self.filter.clear();
+        (self.focus, self.scroll, self.row, self.task, self.held) = (0, 0, 0, None, false);
+    }
+
+    fn enter(&mut self, open: Open) {
+        self.leave();
+        if self.open.last() == Some(&open) {
+            return;
+        }
+        if self.page() == Some(View::Home) {
+            self.range = WEEK;
+        }
+        self.only_home_has_swap();
+        if let Open::App(app) = &open {
+            self.selected = Some(app.clone());
+        }
+        // Going from one to another by name doesn't pile them up.
+        if self.open.len() >= 2 || matches!((self.open.last(), &open), (Some(_), Open::App(_))) {
+            self.open.pop();
+        }
+        self.open.push(open);
+        self.reset();
+        self.prepare();
+    }
+
+    /// Closes what is open, and selects it in the list below.
+    fn close(&mut self) {
+        let closed = self.open.pop();
+        self.reset();
+        self.held = true;
+        if self.open.is_empty() && self.view == View::Home {
+            self.past = None;
+        }
+        self.prepare();
+        if let Some(Open::Process(pid, ..)) = closed {
+            self.row = self.lines.iter().position(|l| self.live.tasks[l.task].pid == pid).unwrap_or(0);
+            self.task = Some(pid);
+        } else if self.page() == Some(View::History) {
+            self.focus = 1;
         }
     }
 
@@ -401,15 +865,27 @@ impl Ui {
         let Some(first) = self.history.first() else {
             return self.say("No history");
         };
-        if ts < first {
+        if ts < hour_of(first) {
             self.say(&format!("History starts {}", when::full(first)));
         }
         let ts = hour_of(ts.max(first));
         self.past = (ts < hour_of(self.clock)).then_some(ts);
     }
 
-    fn go_days(&mut self, days: i64) {
-        self.go(when::days_from(self.at(), days));
+    /// Moves by so many days, weeks, months or years, whichever is shown.
+    fn step_period(&mut self, by: i64) {
+        self.go(match self.range {
+            DAYS => when::days_from(self.at(), by),
+            WEEK => when::days_from(self.at(), 7 * by),
+            MONTH => when::months_from(self.at(), by),
+            YEAR => when::months_from(self.at(), 12 * by),
+            _ => return,
+        });
+    }
+
+    fn set_range(&mut self, by: isize) {
+        self.range = self.range.saturating_add_signed(by).min(ALL);
+        self.wider = None;
     }
 
     fn set_theme(&mut self, name: &'static str) {
@@ -424,11 +900,10 @@ impl Ui {
             let names = theme::NAMES;
             let i = names.iter().position(|n| *n == self.config.theme).unwrap_or(0) as isize;
             self.set_theme(names[(i + by).rem_euclid(names.len() as isize) as usize]);
-            self.save("theme");
-        } else if let Some(on) = self.config.on.get_mut(self.pick - 1) {
-            *on = !*on;
-            self.save(SWITCHES[self.pick - 1].0);
+        } else {
+            self.config.motion = !self.config.motion;
         }
+        self.save(config::NAMES[self.pick.min(1)].0);
     }
 
     fn save(&mut self, name: &str) {
@@ -437,6 +912,8 @@ impl Ui {
             self.say(&format!("Not saved: {}: {e}", path.display()));
         }
     }
+
+    // ---------- keys ----------
 
     fn press(&mut self, key: Key) {
         if key == Key::Ctrl('c') {
@@ -447,32 +924,53 @@ impl Ui {
             }
             return;
         }
+        let down = matches!(key, Key::Char('j') | Key::Down | Key::Tab | Key::Wheel(1));
+        let up = matches!(key, Key::Char('k') | Key::Up | Key::BackTab | Key::Wheel(_));
         match self.mode {
             Mode::Page => self.page_key(key),
-            Mode::Filter | Mode::Go | Mode::Time => self.typing_key(key),
-            Mode::Help => match key {
-                Key::Char('j') | Key::Down | Key::Wheel(1) => {
-                    self.pick = (self.pick + 1).min(pages::help_hidden(self.size));
-                }
-                Key::Char('k') | Key::Up | Key::Wheel(_) => self.pick = self.pick.saturating_sub(1),
-                Key::Click(..) => {}
-                _ => self.mode = Mode::Page,
-            },
-            Mode::Settings => {
-                let n = SWITCHES.len() + 1;
+            Mode::Filter | Mode::Go => self.typing_key(key),
+            Mode::Help if down => self.pick = (self.pick + 1).min(pages::help_hidden(self.size)),
+            Mode::Help if up => self.pick = self.pick.saturating_sub(1),
+            Mode::Help if matches!(key, Key::Click(..)) => {}
+            Mode::Help => self.mode = Mode::Page,
+            Mode::Settings | Mode::End => {
+                let n = if self.mode == Mode::End { SIGNALS.len() } else { config::NAMES.len() };
                 match key {
-                    Key::Char('j') | Key::Down | Key::Tab => self.pick = (self.pick + 1) % n,
-                    Key::Char('k') | Key::Up | Key::BackTab => self.pick = (self.pick + n - 1) % n,
+                    _ if down => self.pick = (self.pick + 1) % n,
+                    _ if up => self.pick = (self.pick + n - 1) % n,
+                    Key::Enter if self.mode == Mode::End => self.signal(),
+                    Key::Esc | Key::Char('q') => self.mode = Mode::Page,
+                    _ if self.mode == Mode::End => {}
                     Key::Char('l' | ' ') | Key::Right | Key::Enter => self.turn(1),
                     Key::Char('h') | Key::Left => self.turn(-1),
-                    Key::Char('q' | ',') | Key::Esc => self.mode = Mode::Page,
+                    Key::Char(',') => self.mode = Mode::Page,
                     _ => {}
                 }
             }
         }
     }
 
+    /// Sends what was chosen to the process that the box asked about.
+    fn signal(&mut self) {
+        self.mode = Mode::Page;
+        let (Some((pid, start, name)), Some(s)) = (self.ending.take(), SIGNALS.get(self.pick)) else { return };
+        // The terminal has to be left in order first.
+        if pid as u32 == std::process::id() && s.1 == libc::SIGSTOP {
+            self.pause = true;
+            return;
+        } else if pid as u32 == std::process::id() && s.1 == libc::SIGKILL {
+            self.quit = true;
+            return;
+        }
+        match tasks::send(pid, start, s.1) {
+            Ok(()) => self.say(&format!("{}: {name} {pid}", s.0)),
+            Err(e) => self.say(&format!("{name} {pid}: {e}")),
+        }
+    }
+
     fn typing_key(&mut self, key: Key) {
+        let down = matches!(key, Key::Down | Key::Ctrl('n' | 'j') | Key::Tab | Key::Wheel(1));
+        let up = matches!(key, Key::Up | Key::Ctrl('p' | 'k') | Key::BackTab | Key::Wheel(_));
         match key {
             Key::Char(c) => {
                 self.input.push(c);
@@ -495,38 +993,26 @@ impl Ui {
                 self.mode = Mode::Page;
                 return;
             }
-            Key::Down | Key::Ctrl('n' | 'j') | Key::Tab | Key::Wheel(1) => self.pick += 1,
-            Key::Up | Key::Ctrl('p' | 'k') | Key::BackTab | Key::Wheel(_) => {
-                self.pick = self.pick.saturating_sub(1);
+            Key::Enter if self.mode == Mode::Go => {
+                let mut items = self.places();
+                self.mode = Mode::Page;
+                if self.pick < items.len() {
+                    self.act(items.swap_remove(self.pick).2);
+                }
+                return;
             }
-            Key::Enter => match self.mode {
-                Mode::Go => {
-                    let mut items = self.places();
-                    self.mode = Mode::Page;
-                    if self.pick < items.len() {
-                        self.act(items.swap_remove(self.pick).2);
-                    }
-                    return;
-                }
-                Mode::Time => {
-                    if let Some(ts) = when::parse(&self.input, self.clock) {
-                        self.mode = Mode::Page;
-                        self.go(ts);
-                    }
-                    return;
-                }
-                _ => self.mode = Mode::Page,
-            },
+            Key::Enter => self.mode = Mode::Page,
+            _ if self.mode == Mode::Go && down => self.pick += 1,
+            _ if self.mode == Mode::Go && up => self.pick = self.pick.saturating_sub(1),
+            _ if down || up => return self.step(if down { 1 } else { -1 }),
             _ => {}
         }
         match self.mode {
-            Mode::Filter => {
-                self.filter = self.input.trim().into();
-                if matches!(key, Key::Down | Key::Up | Key::Ctrl('n' | 'p') | Key::Wheel(_)) {
-                    self.step(if matches!(key, Key::Down | Key::Ctrl('n') | Key::Wheel(1)) { 1 } else { -1 });
-                }
-            }
             Mode::Go => self.pick = self.pick.min(self.places().len().saturating_sub(1)),
+            _ if self.filter != self.input.trim() => {
+                self.filter = self.input.trim().into();
+                (self.cursor, self.row, self.held) = (0, 0, false);
+            }
             _ => {}
         }
     }
@@ -542,17 +1028,10 @@ impl Ui {
         let mut apps: Vec<&App> = live.chain(self.history.around.names()).collect();
         apps.sort();
         apps.dedup();
-        let mut moments = vec![("Now".to_string(), self.clock)];
-        if let Some((ts, h)) = self.busiest(self.clock - 7 * DAY) {
-            moments.push((format!("Week peak, {}", when::full(ts)), h.peak_ts));
-        }
-        moments.push(("Yesterday".into(), when::days_from(hour_of(self.clock), -1)));
-        moments.push(("Last week".into(), when::days_from(hour_of(self.clock), -7)));
-        // A moment that can be read as a time is one, whatever else matches.
-        let typed = when::parse(&self.input, self.clock).filter(|_| self.mode == Mode::Go);
         all.extend(apps.iter().map(|a| (a.to_string(), "app", Act::Open((*a).clone()))));
-        all.extend(moments.into_iter().map(|(n, ts)| (n, "time", Act::At(ts))));
-        all.push(("Time".into(), "time", Act::Show(Overlay::Time)));
+        for (name, days) in [("Yesterday", -1), ("Last week", -7)] {
+            all.push((name.into(), "time", Act::At(when::days_from(hour_of(self.clock), days))));
+        }
         all.extend(theme::NAMES.iter().map(|n| (format!("Theme {n}"), "setting", Act::Theme(n))));
         all.push(("Settings".into(), "setting", Act::Show(Overlay::Settings)));
         all.push(("Keys".into(), "help", Act::Show(Overlay::Help)));
@@ -560,175 +1039,245 @@ impl Ui {
         let mut found: Vec<(u8, _)> =
             all.into_iter().filter_map(|p| Some((fits(&p.0.to_lowercase(), &wanted)?, p))).collect();
         found.sort_by_key(|f| f.0);
-        let typed = typed.map(|ts| (when::full(ts), "time", Act::At(ts)));
-        typed.into_iter().chain(found.into_iter().map(|f| f.1)).collect()
+        // The number of a process, or what can be read as a time, is one, whatever else matches.
+        let pid = wanted.parse().ok().and_then(|pid| Some((pid, self.live.find(pid)?.1)));
+        let process = pid.map(|(pid, name)| (format!("{name} {pid}"), "process", Act::Process(pid)));
+        let time = when::parse(&self.input, self.clock).map(|ts| (when::full(ts), "time", Act::At(ts)));
+        process.into_iter().chain(time).chain(found.into_iter().map(|f| f.1)).collect()
     }
 
-    /// The hour since `from` with the most work, up to the one before the current.
-    fn busiest(&self, from: i64) -> Option<(i64, &data::Hour)> {
-        let hours = self.history.hours.range(from..hour_of(self.clock).max(from));
-        hours.map(|(ts, h)| (*ts, h)).max_by(|a, b| a.1.uses[0].total_cmp(&b.1.uses[0]))
+    /// Lines on the page with the alerts: those that aren't cleared, a line for the others, and
+    /// those too if it was opened.
+    fn alert_rows(&self) -> usize {
+        let (open, all) = (self.alerts.open(), self.alerts.all.len());
+        open + if all == open { 0 } else { 1 + if self.cleared { all - open } else { 0 } }
     }
 
-    /// Moves the selection.
+    /// The alert on a line, or nothing for the line that opens the cleared ones.
+    fn alert_at(&self, row: usize) -> Option<usize> {
+        let open = self.alerts.open();
+        match row {
+            r if r < open => Some(r),
+            r if r == open => None,
+            r => Some(r - 1).filter(|i| *i < self.alerts.all.len()),
+        }
+    }
+
+    /// Moves within what has the keys.
     fn step(&mut self, by: i64) {
-        let last = self.list.len().saturating_sub(1) as i64;
-        self.cursor = (self.cursor as i64).saturating_add(by).clamp(0, last) as usize;
-        self.selected = self.list.get(self.cursor).map(|(a, _)| a.clone());
+        let to = |at: usize, len: usize| {
+            (at as i64).saturating_add(by).clamp(0, len.saturating_sub(1) as i64) as usize
+        };
+        // All the way up means the top, whatever is there.
+        self.held = by > i64::MIN / 4;
+        if self.in_apps() {
+            self.cursor = to(self.cursor, self.list.len());
+            self.selected = self.list.get(self.cursor).map(|(a, _)| a.clone());
+        } else if self.in_tasks() {
+            self.row = to(self.row, self.lines.len());
+            self.task = self.lines.get(self.row).map(|l| self.live.tasks[l.task].pid);
+        } else if self.process().is_some() {
+            self.scroll = to(self.scroll, self.live.threads.len());
+        } else if self.page() == Some(View::Home) {
+            let all = self.meters();
+            let at = all.iter().position(|m| *m == self.meter).unwrap_or(0);
+            (self.meter, self.picked) = (all[to(at, all.len())], true);
+        } else if self.app().is_some() {
+            self.sort = to(self.sort.min(NET), METRICS.len());
+        } else if self.page() == Some(View::Alerts) {
+            self.alert = to(self.alert, self.alert_rows());
+        }
     }
 
-    /// Handles a key that moves between sections, or within one other than the main list.
-    fn section_key(&mut self, key: Key) -> bool {
-        let to_other = matches!(key, Key::Tab | Key::BackTab);
-        if self.focus == 0 && !to_other {
-            return false;
+    /// Moves in the big chart of the history, sideways or up and down.
+    fn step_time(&mut self, x: i64, y: i64) {
+        let at = self.at();
+        match self.range {
+            DAYS if y > 0 => self.focus = 1,
+            DAYS => self.go(at + x * HOUR),
+            WEEK => self.go(when::days_from(at + x * HOUR, y)),
+            MONTH if y > 0 => self.focus = 1,
+            MONTH => self.go(when::days_from(at, x)),
+            YEAR => self.go(when::days_from(at, 7 * x + y)),
+            _ if y > 0 => self.focus = 1,
+            _ => self.go(when::months_from(at, x)),
         }
-        // What is on the screen depends on its size, so the picture itself is what to ask.
-        let page = pages::draw(self);
-        if to_other {
-            let all = page.panes();
-            let i = all.iter().position(|p| *p == self.focus).unwrap_or(0);
-            let by = if key == Key::Tab { 1 } else { all.len() - 1 };
-            (self.focus, self.spot) = (all[(i + by) % all.len()], None);
-            return true;
+    }
+
+    fn sort_by(&mut self, by: isize) {
+        if self.in_tasks() {
+            let all = tasks::columns(self.size.0 - 4);
+            let at = all.iter().position(|c| *c == self.task_sort).unwrap_or(0);
+            self.task_sort = all[at.saturating_add_signed(by).min(all.len() - 1)];
+            self.task_reverse = false;
+        } else {
+            let at = if self.sort == BY_SWAP { 1 } else { self.sort };
+            (self.sort, self.reverse) = (at.saturating_add_signed(by).min(NET), false);
         }
-        let Some(at) = pages::spot(self, &page) else {
-            // The window became too small for this section.
-            self.focus = 0;
-            return false;
-        };
-        let to = match key {
-            Key::Char('h') | Key::Left => (-1, 0),
-            Key::Char('l') | Key::Right => (1, 0),
-            Key::Char('j') | Key::Down => (0, 1),
-            Key::Char('k') | Key::Up => (0, -1),
-            Key::Enter => {
-                // A chosen hour moves to where the present was, and the mark goes with it.
-                self.spot = if matches!(at.act, Act::At(_)) { None } else { Some((at.x, at.y)) };
-                self.act(at.act);
-                return true;
-            }
-            Key::Esc | Key::Backspace => {
-                self.focus = 0;
-                return true;
-            }
-            _ => return false,
-        };
-        let next = pages::beside(&page, &at, to).unwrap_or(at);
-        self.spot = Some((next.x, next.y));
-        true
+    }
+
+    /// Opens or closes what is below a process in the tree, or goes to its parent.
+    fn fold(&mut self, open: bool) {
+        let Some(line) = self.lines.get(self.row) else { return };
+        let t = &self.live.tasks[line.task];
+        if open {
+            self.folded.remove(&t.pid);
+        } else if line.kids && line.hidden == 0 {
+            self.folded.insert(t.pid);
+        } else if let Some(i) = self.lines.iter().position(|l| self.live.tasks[l.task].pid == t.parent) {
+            (self.row, self.task) = (i, Some(t.parent));
+        }
     }
 
     fn page_key(&mut self, key: Key) {
-        let g = std::mem::take(&mut self.g);
         self.toast = None;
-        if self.section_key(key) {
-            return;
-        }
         let half = (self.size.1 / 3).max(3) as i64;
-        let last_alert = self.alerts.found.len().saturating_sub(1) as i64;
-        let history = self.view == View::History && self.open.is_none();
-        let alerts = self.view == View::Alerts && self.open.is_none();
-        let choose = |i: usize, by: i64| (i as i64).saturating_add(by).clamp(0, last_alert) as usize;
+        let timeline = self.page() == Some(View::History) && self.focus == 0;
+        let in_time = self.page() == Some(View::History) || self.app().is_some();
+        let lists = self.in_apps() || self.in_tasks();
+        let tree = self.tree && self.in_tasks() && self.app().is_none() && self.filter.is_empty();
         match key {
             Key::Char('q') => self.quit = true,
             Key::Char(c @ '1'..='4') => self.show(c as usize - '1' as usize),
-            // On the calendar, down is a day and right is a week.
-            Key::Char('j') | Key::Down if history => self.go_days(1),
-            Key::Char('k') | Key::Up if history => self.go_days(-1),
-            Key::Char('l') | Key::Right if history => self.go_days(7),
-            Key::Char('h') | Key::Left if history => self.go_days(-7),
-            Key::Wheel(by) if history => self.go_days(by as i64),
-            Key::Char('L') if history => self.years(1),
-            Key::Char('H') if history => self.years(-1),
-            Key::Char('G') | Key::End if history => self.past = None,
-            Key::Char('g') if history && !g => self.g = true,
-            Key::Char('g') | Key::Home if history => self.go(self.history.first().unwrap_or(0)),
-            Key::Enter if history => self.show(0),
-            Key::Char('j') | Key::Down | Key::Wheel(1) if alerts => self.alert = choose(self.alert, 1),
-            Key::Char('k') | Key::Up | Key::Wheel(_) if alerts => self.alert = choose(self.alert, -1),
-            Key::Ctrl('d') | Key::PageDown if alerts => self.alert = choose(self.alert, half),
-            Key::Ctrl('u') | Key::PageUp if alerts => self.alert = choose(self.alert, -half),
-            Key::Char('G') | Key::End if alerts => self.alert = last_alert as usize,
-            Key::Char('g') if alerts && !g => self.g = true,
-            Key::Char('g') | Key::Home if alerts => self.alert = 0,
-            Key::Enter if alerts => {
-                if let Some(ts) = self.alerts.found.get(self.alert).map(|f| f.ts) {
-                    self.show(0);
-                    self.go(ts);
+            Key::Tab => self.focus = (self.focus + 1) % self.sections(),
+            Key::BackTab => self.focus = (self.focus + self.sections() - 1) % self.sections(),
+            Key::Esc | Key::Backspace => self.back(),
+            Key::Enter => self.choose(),
+            Key::Char('h') | Key::Left if timeline => self.step_time(-1, 0),
+            Key::Char('l') | Key::Right if timeline => self.step_time(1, 0),
+            Key::Char('j') | Key::Down if timeline => self.step_time(0, 1),
+            Key::Char('k') | Key::Up if timeline => self.step_time(0, -1),
+            Key::Wheel(by) if timeline => {
+                self.focus = 1;
+                self.step(by as i64);
+                self.focus = 0;
+            }
+            Key::Char('G') | Key::End if timeline => self.past = None,
+            Key::Char('g') | Key::Home if timeline => self.go(self.history.first().unwrap_or(0)),
+            Key::Char('h') | Key::Left if tree => self.fold(false),
+            Key::Char('l') | Key::Right if tree => self.fold(true),
+            Key::Char('h') | Key::Left if lists => self.sort_by(-1),
+            Key::Char('l') | Key::Right if lists => self.sort_by(1),
+            Key::Char('j') | Key::Down | Key::Wheel(1) => self.step(1),
+            Key::Char('k') | Key::Up | Key::Wheel(_) => self.step(-1),
+            Key::Ctrl('d') | Key::PageDown => self.step(half),
+            Key::Ctrl('u') | Key::PageUp => self.step(-half),
+            Key::Char('G') | Key::End => self.step(i64::MAX / 2),
+            Key::Char('g') | Key::Home => self.step(i64::MIN / 2),
+            Key::Char('r') if self.in_tasks() => self.task_reverse = !self.task_reverse,
+            Key::Char('r') if self.in_apps() => self.reverse = !self.reverse,
+            Key::Char('t') if self.page() == Some(View::Processes) => {
+                self.tree = !self.tree;
+                self.filter.clear();
+            }
+            Key::Char('x') if self.page() == Some(View::Alerts) => {
+                if let Some(i) = self.alert_at(self.alert) {
+                    let done = self.alerts.clear(self.history.store.dir(), i);
+                    self.report(done);
                 }
             }
-            Key::Char('l') | Key::Right if self.open.is_some() || self.view == View::Usage => {
-                self.range = (self.range + 1).min(RANGES.len() - 1);
+            Key::Char('X') if self.page() == Some(View::Alerts) => {
+                let done = self.alerts.clear_all(self.history.store.dir());
+                self.report(done);
+                self.alert = 0;
             }
-            Key::Char('h') | Key::Left if self.open.is_some() || self.view == View::Usage => {
-                match self.range {
-                    0 if self.open.is_some() => self.open = None,
-                    r => self.range = r.saturating_sub(1),
+            Key::Char('x') if self.in_tasks() || self.process().is_some() => {
+                self.ending = self.endable();
+                self.held = true;
+                if self.ending.is_some() {
+                    (self.mode, self.pick) = (Mode::End, 0);
                 }
             }
-            Key::Char('j' | 'J') | Key::Down | Key::Wheel(1) => self.next(1),
-            Key::Char('k' | 'K') | Key::Up | Key::Wheel(_) => self.next(-1),
-            Key::Ctrl('d' | 'u') | Key::PageDown | Key::PageUp if history => {}
-            Key::Ctrl('d') | Key::PageDown => self.next(half),
-            Key::Ctrl('u') | Key::PageUp => self.next(-half),
-            Key::Char('G') | Key::End => self.next(i64::MAX / 2),
-            Key::Char('g') if !g => self.g = true,
-            Key::Char('g') | Key::Home => self.next(i64::MIN / 2),
-            Key::Enter | Key::Char('l') | Key::Right if self.open.is_none() => {
-                if let Some(app) = self.selected.clone() {
-                    self.enter(app);
+            Key::Char('[') if in_time => self.step_period(-1),
+            Key::Char(']') if in_time => self.step_period(1),
+            Key::Char('-') if in_time => self.set_range(1),
+            Key::Char('+' | '=') if in_time => self.set_range(-1),
+            Key::Char('/') if lists || timeline => {
+                if timeline {
+                    self.focus = 1;
                 }
-            }
-            Key::Esc | Key::Backspace | Key::Char('h') | Key::Left => {
-                if self.open.is_some() {
-                    self.open = None;
-                } else if !self.filter.is_empty() {
-                    self.filter.clear();
-                } else if self.past.is_some() {
-                    self.past = None;
-                } else if self.view != View::Now {
-                    self.show(0);
-                }
-            }
-            Key::Char('[') => self.go(self.at() - HOUR),
-            Key::Char(']') => self.go(self.at() + HOUR),
-            Key::Char('{') => self.go_days(-1),
-            Key::Char('}') => self.go_days(1),
-            Key::Char('p') => {
-                let busy = self.history.hours.range(..self.at()).rev().find(|h| h.1.peak >= 70.0);
-                match busy.map(|h| *h.0) {
-                    Some(ts) => self.go(ts),
-                    None => self.say("No earlier peak"),
-                }
-            }
-            Key::Char('s' | 'm') if !history && !alerts => self.metric = (self.metric + 1) % METRICS.len(),
-            Key::Char('/') if !history && !alerts && self.open.is_none() => {
                 (self.mode, self.input) = (Mode::Filter, self.filter.clone());
             }
-            Key::Char(':') | Key::Ctrl('p') => {
-                (self.mode, self.input, self.pick) = (Mode::Go, String::new(), 0);
-            }
-            Key::Char('t') => self.act(Act::Show(Overlay::Time)),
+            Key::Char(':') => (self.mode, self.input, self.pick) = (Mode::Go, String::new(), 0),
             Key::Char('?') => self.act(Act::Show(Overlay::Help)),
             Key::Char(',') => self.act(Act::Show(Overlay::Settings)),
             _ => {}
         }
     }
 
-    /// Moves in the list, or to another app while one is open.
-    fn next(&mut self, by: i64) {
-        if self.list.is_empty() {
-            return;
-        }
-        self.step(by);
-        if self.open.is_some() {
-            self.open = self.selected.clone();
+    /// The process that `x` is about. Another one may have the number of the one on the screen.
+    fn endable(&self) -> Option<(i32, u64, String)> {
+        let pid = self.process().or(self.task)?;
+        let (start, name, _) = self.live.find(pid)?;
+        match self.open.last() {
+            Some(Open::Process(_, s, _)) if *s != start => None,
+            _ => Some((pid, start, name)),
         }
     }
 
-    fn years(&mut self, by: i64) {
-        self.go(when::months_from(self.at(), 12 * by));
+    /// Enter: goes into what is selected.
+    fn choose(&mut self) {
+        if self.in_apps() {
+            if let Some(app) = self.selected.clone() {
+                self.enter(Open::App(app));
+            }
+        } else if self.in_tasks() {
+            if let Some(pid) = self.task {
+                self.act(Act::Process(pid));
+            }
+        } else if self.page() == Some(View::Home) {
+            self.sort = match self.meter {
+                Meter::Cpu => 0,
+                Meter::Memory => 1,
+                Meter::Swap => BY_SWAP,
+                Meter::Disk | Meter::Space(_) => 2,
+                Meter::Network => NET,
+            };
+            (self.reverse, self.focus, self.cursor) = (false, 0, 0);
+        } else if self.page() == Some(View::History) {
+            if self.range == DAYS {
+                self.focus = 1;
+            } else {
+                self.wider = Some(self.range);
+                self.range = if self.range == ALL { YEAR } else { DAYS };
+            }
+        } else if self.page() == Some(View::Alerts) {
+            match self.alert_at(self.alert) {
+                Some(i) => {
+                    let ts = self.alerts.all[i].ts;
+                    self.show(2);
+                    self.go(ts);
+                }
+                None if self.alert_rows() > 0 => self.cleared = !self.cleared,
+                None => {}
+            }
+        }
+    }
+
+    /// Esc: undoes the last step into something.
+    fn back(&mut self) {
+        if !self.filter.is_empty() {
+            self.filter.clear();
+        } else if self.focus > 0 {
+            self.focus = 0;
+        } else if !self.open.is_empty() {
+            self.close();
+        } else if let Some(range) = self.wider.take() {
+            self.range = range;
+        } else if self.past.is_some() {
+            self.past = None;
+        } else if self.view != View::Home {
+            self.show(0);
+        }
+    }
+
+    /// Swap in use, which the history keeps too.
+    fn swap_trail(&self) -> impl Iterator<Item = (i64, u32, f64)> + '_ {
+        self.live.trail.iter().map(|(ts, secs, sys)| (*ts, *secs, sys[SWAP] as f64))
+    }
+
+    fn cpus(&self) -> f64 {
+        self.live.now.as_ref().map_or(1, |r| r.sys[CPUS].max(1)) as f64
     }
 }
 
@@ -752,7 +1301,7 @@ mod tests {
     use crate::net::log;
     use crate::row::*;
 
-    /// A history of the hours before now, in a folder of its own.
+    /// A history of the hours up to now, in a folder of its own.
     fn history(name: &str, hours: i64) -> (PathBuf, Store) {
         let dir = std::env::temp_dir().join(format!("rasd-ui-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -771,7 +1320,7 @@ mod tests {
             Row { ts, secs: 3600, sys, peak_ts: ts + 5, peak_app: Some("brave".into()), apps: apps.into() }
         };
         // With a gap of two days.
-        let rows: Vec<Row> = (1..=hours).rev().filter(|i| !(60..108).contains(i)).map(row).collect();
+        let rows: Vec<Row> = (0..hours).rev().filter(|i| !(60..108).contains(i)).map(row).collect();
         for rows in rows.chunk_by(|a, b| data::file_name(a.ts)[..7] == data::file_name(b.ts)[..7]) {
             let file = dir.join("hours").join(data::file_name(rows[0].ts)[..7].to_string() + ".rasd");
             std::fs::write(file, codec::encode(rows, 3).unwrap()).unwrap();
@@ -805,35 +1354,70 @@ mod tests {
         let (dir, store) = history("past", 24 * 70);
         let mut ui = ui(store);
         ui.size = (130, 42);
-        ui.press(Key::Char('['));
+        ui.press(Key::Char('3'));
+        ui.press(Key::Char('h'));
         let page = text(&mut ui);
         assert_eq!(ui.past, Some(hour_of(ui.clock) - HOUR));
         assert!(page.contains("docker service"), "{page}");
         // A quarter of one of four threads.
         assert!(page.contains("6.3%") && page.contains("1.0 GB"), "{page}");
-        ui.press(Key::Char('2'));
-        ui.press(Key::Char('h'));
+        ui.act(Act::Open("service:docker".into()));
+        ui.press(Key::Char('-'));
         let page = text(&mut ui);
-        // Seven days, less what lies in the gap.
-        assert!(ui.usage().is_done());
+        assert!(ui.usage().is_done() && ui.range == WEEK);
         let docker = &ui.usage().apps["service:docker"];
         assert!((docker.threads - docker.secs * 0.25).abs() < docker.secs * 0.01, "{page}");
-        ui.press(Key::Char('l'));
-        ui.press(Key::Char('l'));
-        ui.press(Key::Char('l'));
+        assert!(page.contains("Hours"), "{page}");
+        ui.press(Key::Esc);
+        ui.range = ALL;
         text(&mut ui);
         assert_eq!(ui.usage().apps["brave"].secs, ((24 * 70 - 48) * 3600) as f64);
         // In the gap there is nothing, and that is said.
+        ui.range = DAYS;
         ui.go(hour_of(ui.clock) - 80 * HOUR);
-        ui.press(Key::Char('1'));
         assert!(text(&mut ui).contains("No data"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn goes_in_and_out_of_periods() {
+        let (dir, store) = history("periods", 24 * 70);
+        let mut ui = ui(store);
+        ui.size = (120, 40);
+        ui.press(Key::Char('3'));
+        for _ in 0..6 {
+            ui.press(Key::Char('-'));
+            text(&mut ui);
+        }
+        assert_eq!(ui.range, ALL);
+        // A month back, into its year, and into its day.
+        ui.press(Key::Char('h'));
+        let at = ui.at();
+        assert!(ui.past.is_some());
+        ui.press(Key::Enter);
+        assert_eq!(ui.range, YEAR);
+        ui.press(Key::Enter);
+        assert_eq!((ui.range, ui.at()), (DAYS, at));
+        ui.press(Key::Esc);
+        assert_eq!((ui.range, ui.at()), (YEAR, at));
+        ui.press(Key::Char('G'));
+        assert_eq!(ui.past, None);
+        // Every period starts by the calendar, and holds the present.
+        for range in 0..RANGES.len() {
+            ui.range = range;
+            let s = ui.stretch();
+            assert!(s.from <= ui.clock && ui.clock < s.to && s.until <= s.to, "{range}");
+            assert!(s.marks[0] >= s.from && *s.marks.last().unwrap() < s.to);
+        }
+        ui.range = WEEK;
+        assert_eq!(time::local(ui.stretch().from).weekday, 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn works_without_a_history() {
         let mut ui = ui(Store::open("/nonexistent"));
-        for key in ['1', '2', '3', 'l', 'k', '[', 'p', '{', 'H', 'g', 'g', ']'] {
+        for key in ['1', '2', '3', 'l', 'k', '[', '-', 'g', ']', '4', '3'] {
             ui.press(Key::Char(key));
             text(&mut ui);
         }
@@ -857,6 +1441,133 @@ mod tests {
         ui.prepare();
         assert_eq!((ui.cursor, ui.selected.as_ref()), (2, Some(&third)));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_the_order_for_a_while() {
+        let mut order = Steady::new();
+        let mut sort = |values: &[(char, i32)], by: usize| {
+            let mut all = values.to_vec();
+            order.sort(&mut all, (by, false, String::new()), |v| v.0, |a, b| b.1.cmp(&a.1));
+            all.iter().map(|v| v.0).collect::<String>()
+        };
+        assert_eq!(sort(&[('a', 1), ('b', 2), ('c', 3)], 0), "cba");
+        assert_eq!(sort(&[('a', 9), ('b', 2), ('d', 5)], 0), "bad");
+        assert_eq!(sort(&[('a', 9), ('b', 2), ('d', 5)], 1), "adb");
+    }
+
+    #[test]
+    fn shows_processes() {
+        let mut ui = ui(Store::open("/nonexistent"));
+        ui.size = (160, 50);
+        ui.press(Key::Char('2'));
+        text(&mut ui);
+        ui.tick().unwrap();
+        let me = std::process::id() as i32;
+        for c in format!("/{me}").chars() {
+            ui.press(Key::Char(c));
+        }
+        ui.press(Key::Enter);
+        let page = text(&mut ui);
+        assert!(page.contains("command") && page.contains("cached"), "{page}");
+        assert_eq!((ui.lines.len(), ui.task), (1, Some(me)));
+        ui.press(Key::Enter);
+        assert_eq!(ui.process(), Some(me));
+        text(&mut ui);
+        ui.tick().unwrap();
+        let page = text(&mut ui);
+        assert!(page.contains("Threads") && page.contains("Started") && page.contains(&me.to_string()), "{page}");
+        // Asks first, and Esc does nothing to the process.
+        ui.press(Key::Char('x'));
+        assert!(ui.mode == Mode::End && text(&mut ui).contains("Continue"));
+        ui.press(Key::Esc);
+        assert!(ui.mode == Mode::Page && ui.toast.is_none());
+        ui.press(Key::Char('x'));
+        ui.press(Key::Enter);
+        assert!(ui.toast.as_ref().unwrap().0.contains("not in a test"));
+        ui.press(Key::Esc);
+        assert_eq!((ui.process(), ui.task), (None, Some(me)));
+        ui.press(Key::Char('t'));
+        assert!(text(&mut ui).contains("└─"));
+    }
+
+    #[test]
+    fn keeps_to_the_process_it_shows() {
+        let mut ui = ui(Store::open("/nonexistent"));
+        let me = std::process::id() as i32;
+        // From a page without processes and back.
+        for view in ['1', '3', '4'] {
+            ui.press(Key::Char(view));
+            ui.prepare();
+            ui.act(Act::Process(me));
+            assert_eq!(ui.process(), Some(me));
+            ui.press(Key::Char('x'));
+            assert_eq!(ui.ending.as_ref().map(|e| e.0), Some(me));
+            ui.press(Key::Esc);
+            ui.press(Key::Esc);
+            assert!(ui.open.is_empty() && ui.lines.is_empty());
+        }
+        // Another one that has the number of one that ended.
+        ui.open.push(Open::Process(me, 1, "old".into()));
+        ui.prepare();
+        ui.press(Key::Char('x'));
+        assert!(ui.mode == Mode::Page && ui.ending.is_none());
+        // What someone chose stays, even at the top.
+        ui.press(Key::Char('2'));
+        ui.prepare();
+        ui.press(Key::Char('j'));
+        ui.press(Key::Char('k'));
+        let top = ui.task;
+        (ui.task_sort, ui.task_reverse) = (Column::Pid, true);
+        ui.prepare();
+        assert_eq!(ui.task, top);
+        ui.press(Key::Char('g'));
+        ui.prepare();
+        assert_eq!((ui.row, ui.task), (0, Some(ui.live.tasks[ui.lines[0].task].pid)));
+    }
+
+    #[test]
+    fn points_at_trouble_once() {
+        let mut ui = ui(Store::open("/nonexistent"));
+        ui.size = (120, 36);
+        let m = &mut ui.live.machine;
+        (m.mem_total, m.mem_used, m.swap_total, m.swap_used) = (1000, 500, 0, 0);
+        ui.live.spaces.clear();
+        ui.live.hanging.clear();
+        ui.prepare();
+        assert_eq!((ui.meter, ui.trouble.len()), (Meter::Cpu, 0));
+        assert!(!ui.meters().contains(&Meter::Swap));
+        ui.live.machine.mem_used = 930;
+        ui.prepare();
+        assert_eq!((ui.meter, ui.level(Meter::Memory)), (Meter::Memory, Level::Warn));
+        assert!(text(&mut ui).contains("Memory !"));
+        // Another one was chosen, so it stays, even when it gets worse.
+        ui.act(Act::Meter(Meter::Network));
+        ui.live.machine.mem_used = 990;
+        ui.prepare();
+        assert_eq!((ui.meter, ui.level(Meter::Memory)), (Meter::Network, Level::Bad));
+        ui.press(Key::Char('1'));
+        ui.prepare();
+        assert_eq!(ui.meter, Meter::Memory);
+        ui.live.machine.mem_used = 500;
+        ui.prepare();
+        assert_eq!(ui.meter, Meter::Cpu);
+        // The same trouble again, a moment later.
+        ui.live.machine.mem_used = 930;
+        ui.prepare();
+        assert_eq!((ui.meter, ui.level(Meter::Memory)), (Meter::Cpu, Level::Warn));
+        // A small disk in trouble comes before large ones that are fuller, and rows follow theirs.
+        let space = |place: &str, used: u64, free: u64| Space { place: place.into(), used: used << 30, free: free << 30 };
+        ui.live.spaces = vec![space("/", 57, 3), space("/b", 980, 20), space("/c", 980, 20), space("/d", 980, 20)];
+        ui.prepare();
+        assert!(ui.meters().contains(&Meter::Space(0)) && ui.meter == Meter::Space(0));
+        ui.live.spaces.insert(0, space("", 1, 90));
+        ui.prepare();
+        assert_eq!(ui.meter, Meter::Space(1));
+        // Swap is only known now.
+        ui.sort = BY_SWAP;
+        ui.press(Key::Char('3'));
+        assert_eq!(ui.sort, 1);
     }
 
     #[test]
@@ -891,14 +1602,14 @@ mod tests {
 
         let mut ui = ui(store);
         ui.size = (130, 50);
-        (ui.metric, ui.range) = (NET, RANGES.len() - 1);
+        ui.press(Key::Char('3'));
+        ui.sort = NET;
         ui.go(ts - 3 * HOUR);
-        assert!(text(&mut ui).contains("not measured"));
+        assert!(text(&mut ui).contains("n/a"));
         ui.act(Act::Open("brave".into()));
-        assert!(text(&mut ui).contains("Not measured"));
-        ui.go(ts - 2 * HOUR);
+        ui.range = ALL;
         let page = text(&mut ui);
-        for part in ["10.6 MB in, 3.5 MB out, 50% measured", "203.0.113.7, tcp port 443", "5.1 MB"] {
+        for part in ["50% measured", "14.2 MB", "203.0.113.7", "tcp 443", "5.1 MB in", "1.0 MB out"] {
             assert!(page.contains(part), "{part} is not in:\n{page}");
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -912,29 +1623,23 @@ mod tests {
         for view in ['1', '2', '3', '4'] {
             ui.press(Key::Char(view));
             ui.prepare();
-            let (before, all) = (ui.view, pages::draw(&ui).panes());
-            assert!(all.len() > 1);
-            for pane in all.iter().skip(1).chain([&0]) {
+            let before = ui.view;
+            for i in 1..=ui.sections() {
                 ui.press(Key::Tab);
-                assert_eq!((ui.focus, ui.view == before), (*pane, true));
+                assert_eq!((ui.focus, ui.view == before), (i % ui.sections(), true));
             }
             ui.press(Key::BackTab);
-            assert_eq!(ui.focus, *all.last().unwrap());
+            assert_eq!(ui.focus, ui.sections() - 1);
             ui.press(Key::Esc);
-            assert!(ui.focus == 0 && ui.view == before);
+            assert!(ui.focus == 0);
         }
-        // An hour back in the week, from the present.
+        // The rows at the top choose the graph, and Enter sorts by them.
         ui.press(Key::Char('1'));
-        ui.prepare();
-        while !text(&mut ui).lines().last().is_some_and(|_| ui.focus == 4) {
-            ui.press(Key::Tab);
-        }
-        let hour = time::local(ui.at()).hour;
-        ui.press(if hour > 0 { Key::Char('h') } else { Key::Char('k') });
-        assert_eq!(ui.past, None);
+        ui.press(Key::Tab);
+        ui.press(Key::Char('j'));
+        assert_eq!(ui.meter, Meter::Memory);
         ui.press(Key::Enter);
-        assert_eq!(ui.past, Some(ui.at()));
-        assert!(ui.at() < hour_of(ui.clock) && ui.focus == 4);
+        assert_eq!((ui.sort, ui.focus), (1, 0));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -946,19 +1651,31 @@ mod tests {
         ui.size = (120, 30);
         ui.press(Key::Char('4'));
         let page = text(&mut ui);
-        assert!(page.contains("Findings") && page.contains("Off"), "{page}");
+        assert!(page.contains("None") && page.contains("Off"), "{page}");
         std::fs::create_dir_all(dir.join("guard")).unwrap();
         let lines = format!("{}\tStartup\told one\n{ts}\tPrograms\tnew one\n", ts - HOUR);
         std::fs::write(dir.join("guard/findings"), lines).unwrap();
         std::fs::write(dir.join("guard/status"), "Programs\tonly yours\n").unwrap();
         ui.history.recording = true;
-        ui.alerts.refresh(&dir);
+        ui.alerts.refresh(&dir, ui.clock);
         let page = text(&mut ui);
         assert!(page.contains("4 Alerts 2") && page.contains("only yours"), "{page}");
         assert!(page.find("new one") < page.find("old one"), "{page}");
+        ui.press(Key::Char('x'));
+        let page = text(&mut ui);
+        assert!(page.contains("1 cleared") && !page.contains("new one"), "{page}");
+        // The line opens, and the alert can be brought back there.
         ui.press(Key::Char('j'));
         ui.press(Key::Enter);
-        assert!(ui.view == View::Now && ui.past == Some(ts - HOUR));
+        assert!(text(&mut ui).contains("new one"));
+        ui.press(Key::Char('j'));
+        ui.press(Key::Char('x'));
+        assert_eq!(ui.alerts.open(), 2);
+        ui.press(Key::Char('G'));
+        ui.press(Key::Enter);
+        assert!(ui.view == View::History && ui.past == Some(ts - HOUR));
+        // Seen by now.
+        assert_eq!(ui.alerts.news().0, 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -970,12 +1687,13 @@ mod tests {
             ui.press(Key::Char(c));
         }
         ui.press(Key::Enter);
-        assert_eq!(ui.open.as_deref().map(|a| a.contains("dock")), Some(true));
+        assert!(ui.app().is_some_and(|a| a.contains("dock")));
         ui.press(Key::Esc);
         for c in ":yesterday 9".chars() {
             ui.press(Key::Char(c));
         }
         ui.press(Key::Enter);
+        assert!(ui.view == View::History);
         assert_eq!(ui.past.map(|t| time::local(t + HOUR / 2).hour), Some(9));
         ui.press(Key::Esc);
         ui.press(Key::Char('q'));
@@ -1004,7 +1722,7 @@ mod tests {
             Key::Enter, Key::Enter, Key::Esc, Key::Tab, Key::BackTab, Key::Backspace, Key::Wheel(1),
             Key::Wheel(-1), Key::Ctrl('u'), Key::Ctrl('d'), Key::Ctrl('w'), Key::Ctrl('p'), Key::Ctrl('c'),
         ];
-        let chars: Vec<char> = "jkhlgGHL1234[]{}ptsm/:?, aoné9".chars().collect();
+        let chars: Vec<char> = "jkhlgG1234[]-+tr/:?, aoné9xX".chars().collect();
         for i in 0..3000 {
             if i % 20 == 0 {
                 ui.size = (1 + random(200) as i32, 1 + random(70) as i32);

@@ -4,18 +4,23 @@
 //! tells. It never stops a program, and it can't prove that a system is clean. Malware that has
 //! root can hide from it.
 
+pub(crate) mod code;
 mod connect;
+mod containers;
 mod install;
+pub(crate) mod json;
 mod log;
 mod programs;
 mod shell;
 pub(crate) mod starts;
 mod startup;
+mod supply;
 mod watch;
 
-pub use log::{findings, status};
+pub use log::{findings, note, status};
+pub(crate) use log::{plain, short};
 
-use crate::{say, time};
+use crate::{say, time, vet};
 use log::Log;
 use startup::Outcome;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -38,6 +43,8 @@ pub struct Finding {
     pub text: String,
 }
 
+/// Scripts that go from a download straight to a shell.
+const SCRIPTS: &str = "Piped scripts";
 /// Settings that only root may write, because malware would love to add itself.
 const SETTINGS: &str = "/etc/rasd/guard.conf";
 /// Seconds between looks for hidden processes.
@@ -127,6 +134,14 @@ impl Guard {
         room
     }
 
+    /// Whether a place is looked at for the first time ever. What is there then was there before a
+    /// new version of Rasd began to look, so it is remembered and not reported.
+    fn first_look(&mut self, place: &str) -> bool {
+        let first = self.learning || self.log.memory.get("watched", place).is_none();
+        self.log.memory.set("watched", place, "yes");
+        first
+    }
+
     fn allowed(&self, path: &str) -> bool {
         self.settings.allow.iter().any(|a| programs::matches(a, path))
     }
@@ -155,7 +170,7 @@ impl Guard {
 }
 
 /// Shows a finding on the desktop, if there is one.
-fn notify(f: &Finding) {
+pub(crate) fn notify(f: &Finding) {
     let text = log::short(&log::plain(&f.text), 300);
     // The text may be shown as markup.
     let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
@@ -178,6 +193,10 @@ pub struct Roots {
     pub cache: PathBuf,
     /// Where `rasd-setup` puts what the kernel notes.
     pub kernel: PathBuf,
+    /// Where `rasd-vet` writes down what it stopped.
+    pub vet: PathBuf,
+    /// Where Docker may listen.
+    pub docker: Vec<PathBuf>,
     pub notify: bool,
     /// Whether it may ask servers anything.
     pub online: bool,
@@ -188,7 +207,16 @@ impl Roots {
         let var = |k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let home = var("HOME")?;
         let cache = var("XDG_CACHE_HOME").unwrap_or_else(|| home.join(".cache"));
-        Some(Roots { root: "/".into(), home, cache, kernel: crate::kernel::DIR.into(), notify: true, online: true })
+        Some(Roots {
+            root: "/".into(),
+            home,
+            cache,
+            kernel: crate::kernel::DIR.into(),
+            vet: vet::DIR.into(),
+            docker: crate::container::sockets(),
+            notify: true,
+            online: true,
+        })
     }
 }
 
@@ -245,6 +273,10 @@ struct Run {
     connections: connect::Connections,
     sweep: programs::Sweep,
     modules: String,
+    supply: supply::Supply,
+    containers: containers::Containers,
+    firmware: PathBuf,
+    vet: PathBuf,
     /// Packages that are being updated, and whose maintainers aren't checked yet.
     updated: BTreeSet<String>,
     /// Those of them that the AUR is being asked about, and where its answer will arrive.
@@ -274,6 +306,10 @@ impl Run {
             connections: Default::default(),
             sweep: Default::default(),
             modules: String::new(),
+            supply: supply::Supply::new(&roots.root, &roots.home),
+            containers: containers::Containers::new(&roots.docker, &roots.home),
+            firmware: roots.root.join("sys/class/dmi/id"),
+            vet: roots.vet,
             updated: BTreeSet::new(),
             asking: BTreeSet::new(),
             asked: None,
@@ -285,6 +321,8 @@ impl Run {
 
     fn run(mut self) {
         self.look_at_everything();
+        self.supply.look(&mut self.g);
+        programs::check_firmware(&mut self.g, &self.firmware);
         self.g.log.memory.set("state", "learned", "yes");
         self.g.learning = false;
         let (mut next_look, mut next_sweep, mut next_connect) = (0.0, 0.0, 0.0);
@@ -304,6 +342,9 @@ impl Run {
             if now >= next_look {
                 next_look = now + 1.0;
                 self.look_at_programs();
+                self.supply.look(&mut self.g);
+                self.containers.look(&mut self.g);
+                self.look_at_stopped();
                 self.ask_aur();
                 self.hear_from_aur();
             }
@@ -348,6 +389,7 @@ impl Run {
             self.look_at_helper(&dir);
         }
         self.startup_status();
+        self.g.log.status(crate::disks::CHECK, "no answer for 10 s, or 30 s if they spin".into());
     }
 
     /// Returns whether it is settled.
@@ -471,6 +513,7 @@ impl Run {
         let noted = self.look_at_noted();
         if let Ok(pids) = programs::pids() {
             for (pid, exe) in self.poll.started(&pids) {
+                self.supply.saw(pid);
                 if programs::oddity(&exe).is_none() {
                     continue;
                 }
@@ -531,6 +574,23 @@ impl Run {
             }
         }
         true
+    }
+
+    /// Tells about downloaded scripts that `rasd-vet` didn't let run.
+    fn look_at_stopped(&mut self) {
+        let last = self.g.log.memory.get("state", "stopped").and_then(|t| t.parse().ok());
+        // An older one was shown where it happened.
+        let last: i64 = last.unwrap_or_else(|| time::now() - 60);
+        let all = vet::stopped(&self.vet, last);
+        if let Some((newest, _)) = all.last() {
+            let newest = newest.to_string();
+            for (_, text) in all {
+                self.g.report_again(SCRIPTS, text);
+            }
+            self.g.log.memory.set("state", "stopped", &newest);
+        }
+        let text = if vet::is_on(&self.vet) { "read before a shell runs them" } else { "off: needs rasd-vet" };
+        self.g.log.status(SCRIPTS, text.into());
     }
 
     fn look_at_connections(&mut self) {

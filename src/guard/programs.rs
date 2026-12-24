@@ -1,17 +1,19 @@
 //! Looks at programs as they start, at processes that are hidden, and at kernel modules.
 
 use super::Guard;
+use super::startup::Owned;
 use super::starts::Start;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const STARTS: &str = "Programs";
 pub const HIDDEN: &str = "Hidden processes";
 pub const MODULES: &str = "Kernel modules";
+pub const FIRMWARE: &str = "Firmware";
 
 /// Hidden folders in which programs are commonly installed.
 const USUAL_HIDDEN: &[&str] = &[
@@ -441,6 +443,51 @@ pub fn foreign_modules(loaded: &str, installed: &str) -> Vec<String> {
     loaded.lines().filter_map(|l| l.split(' ').next()).filter(|m| !known.contains(&same(m))).map(String::from).collect()
 }
 
+/// The file of a module, from the list of those installed.
+fn module_file<'a>(name: &str, installed: &'a str) -> Option<&'a str> {
+    let same = |n: &str| n.replace('-', "_") == name.replace('-', "_");
+    let mut files = installed.lines().filter_map(|l| l.split(':').next());
+    files.find(|f| f.rsplit('/').next().and_then(|n| n.split(".ko").next()).is_some_and(same))
+}
+
+/// Which package brought a module. One that DKMS built belongs to nobody, but its source does.
+fn module_owner(file: &Path, dkms: &Path) -> Owned {
+    match super::startup::owner(&file.to_string_lossy()) {
+        Owned::No => {}
+        known => return known,
+    }
+    let Some(name) = file.file_name() else { return Owned::No };
+    let list = |d: &Path| -> Vec<PathBuf> { fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect() };
+    // <dkms>/<package>/<version>/<kernel>/<processor>/module/<name>, and the source next to it.
+    for version in list(dkms).iter().flat_map(|p| list(p)) {
+        let built = list(&version).iter().flat_map(|k| list(k)).any(|a| a.join("module").join(name).exists());
+        if built {
+            let source = version.join("source");
+            return super::startup::owner(&source.join("dkms.conf").to_string_lossy());
+        }
+    }
+    Owned::No
+}
+
+/// Tells when the computer's firmware is another than last time. It reports its own version, so
+/// one that was tampered with can keep the old one.
+pub fn check_firmware(g: &mut Guard, dir: &Path) {
+    for (file, what) in [("bios_version", "firmware"), ("ec_firmware_release", "controller firmware")] {
+        let Ok(now) = fs::read_to_string(dir.join(file)) else { continue };
+        let now = now.trim();
+        let before = g.log.memory.get("firmware", file).map(String::from);
+        if let Some(old) = before.filter(|o| o != now) {
+            g.report_again(FIRMWARE, format!("This computer's {what} changed from {old} to {now}. That is fine if you updated it"));
+        }
+        g.log.memory.set("firmware", file, now);
+    }
+    let text = match dir.join("bios_version").exists() {
+        true => "version changes only",
+        false => "off: this computer doesn't tell its version",
+    };
+    g.log.status(FIRMWARE, text.into());
+}
+
 /// Checks the loaded modules, and says how far that reached.
 pub fn check_modules(g: &mut Guard, last: &mut String) -> String {
     let Ok(loaded) = fs::read_to_string("/proc/modules") else {
@@ -453,12 +500,33 @@ pub fn check_modules(g: &mut Guard, last: &mut String) -> String {
     }
     *last = names;
     let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-    let list = Path::new("/usr/lib/modules").join(release.trim()).join("modules.dep");
-    let Ok(installed) = fs::read_to_string(list) else {
+    let folder = Path::new("/usr/lib/modules").join(release.trim());
+    let Ok(installed) = fs::read_to_string(folder.join("modules.dep")) else {
         return "off: restart needed after kernel update".into();
     };
     for m in foreign_modules(&loaded, &installed) {
         g.report(MODULES, &m, format!("{m} is loaded, but isn't among the modules installed for this kernel"));
+    }
+    let first = g.first_look("module owners");
+    // Whoever has root can add to that list, as DKMS does. The kernel marks modules that weren't
+    // made along with it.
+    for m in loaded.lines().filter_map(|l| l.split(' ').next()) {
+        let marks = fs::read_to_string(format!("/sys/module/{m}/taint")).unwrap_or_default();
+        if !marks.contains(['O', 'E']) || g.log.memory.get("module", m).is_some() {
+            continue;
+        }
+        let Some(file) = module_file(m, &installed) else { continue };
+        match module_owner(&folder.join(file), Path::new("/var/lib/dkms")) {
+            Owned::Unclear | Owned::Nobody => continue,
+            Owned::No if !first => {
+                let text = format!("{m} is loaded. It wasn't made with this kernel, and no package installed it");
+                if !g.report(MODULES, &format!("{m} foreign"), text) {
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        g.log.memory.set("module", m, "known");
     }
     "all loaded".into()
 }
@@ -565,6 +633,27 @@ mod tests {
         let loaded = "snd_hda_intel 1 0 - Live 0x0\nevil 1 0 - Live 0x0 (OE)\n";
         let installed = "kernel/sound/snd-hda-intel.ko.zst: kernel/a.ko.zst\nkernel/a.ko.zst:\n";
         assert_eq!(foreign_modules(loaded, installed), ["evil"]);
+    }
+
+    #[test]
+    fn finds_where_a_module_comes_from() {
+        let installed = "kernel/sound/snd-hda-intel.ko.zst: kernel/a.ko.zst\nupdates/dkms/evil.ko.zst:\n";
+        assert_eq!(module_file("snd_hda_intel", installed), Some("kernel/sound/snd-hda-intel.ko.zst"));
+        assert_eq!(module_file("evil", installed), Some("updates/dkms/evil.ko.zst"));
+        assert_eq!(module_file("a", installed), None);
+    }
+
+    #[test]
+    fn tells_of_new_firmware() {
+        let mut g = Guard::for_test("firmware");
+        let dir = g.log.dir().to_path_buf();
+        fs::write(dir.join("bios_version"), "N3CET70W\n").unwrap();
+        check_firmware(&mut g, &dir);
+        assert!(g.found().is_empty());
+        fs::write(dir.join("bios_version"), "N3CET75W\n").unwrap();
+        check_firmware(&mut g, &dir);
+        check_firmware(&mut g, &dir);
+        assert_eq!(g.found(), ["This computer's firmware changed from N3CET70W to N3CET75W. That is fine if you updated it"]);
     }
 
     #[test]

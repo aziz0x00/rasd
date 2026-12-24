@@ -1,6 +1,6 @@
 //! What the guard found, what it already knows, and what it is able to check.
 //!
-//! Three small files in `guard/`, next to the history. They belong to the user, so malware with
+//! A few small files in `guard/`, next to the history. They belong to the user, so malware with
 //! the user's rights could edit them. Every finding is therefore also written to standard error,
 //! which systemd keeps in a journal that only root can change.
 
@@ -151,13 +151,7 @@ impl Log {
             _ => return Ok(false),
         };
         let room = *n < MAX_PER_HOUR;
-        say(&format!("<4>{}: {text}", f.check));
-        let path = self.dir.join("findings");
-        if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_SIZE) {
-            fs::rename(&path, self.dir.join("findings.old"))?;
-        }
-        let mut file = OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
-        file.write_all(format!("{}\t{}\t{text}\n", f.ts, f.check).as_bytes())?;
+        write(&self.dir, f.ts, &f.check, &text)?;
         Ok(room)
     }
 
@@ -173,6 +167,23 @@ impl Log {
             }
         }
     }
+}
+
+fn write(dir: &Path, ts: i64, check: &str, text: &str) -> io::Result<()> {
+    say(&format!("<4>{check}: {text}"));
+    let path = dir.join("findings");
+    if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_SIZE) {
+        fs::rename(&path, dir.join("findings.old"))?;
+    }
+    let mut file = OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
+    file.write_all(format!("{ts}\t{check}\t{text}\n").as_bytes())
+}
+
+/// Writes down something that was found outside of the guard. `dir` is the directory of the history.
+pub fn note(dir: &Path, f: &Finding) -> io::Result<()> {
+    let dir = dir.join("guard");
+    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    write(&dir, f.ts, &f.check, &plain(&f.text))
 }
 
 /// Reads the findings back, oldest first.

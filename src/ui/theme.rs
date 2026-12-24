@@ -86,10 +86,10 @@ impl Theme {
     pub fn heat(&self, v: Option<f64>, color: Rgb) -> Rgb {
         let Some(v) = v else { return self.panel };
         match (v * 4.4).ceil() {
-            _ if v <= 0.02 => mix(self.back, self.rule, 0.75),
-            s if s <= 1.0 => mix(self.rule, color, 0.28),
-            s if s <= 2.0 => mix(self.rule, color, 0.46),
-            s if s <= 3.0 => mix(self.rule, color, 0.68),
+            _ if v <= 0.02 => mix(self.back, color, 0.10),
+            s if s <= 1.0 => mix(self.back, color, 0.30),
+            s if s <= 2.0 => mix(self.back, color, 0.48),
+            s if s <= 3.0 => mix(self.back, color, 0.70),
             _ => color,
         }
     }

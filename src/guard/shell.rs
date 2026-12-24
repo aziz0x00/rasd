@@ -20,7 +20,63 @@ const MAX_ENDLESS: usize = 64;
 pub fn commands(script: &str) -> Vec<Command> {
     let mut out = Vec::new();
     lex(script, 0, &mut out);
+    let values = assigned(script);
+    if !values.is_empty() {
+        out.iter_mut().flat_map(|c| &mut c.words).filter(|w| w.contains('$')).for_each(|w| fill_in(w, &values));
+    }
     out
+}
+
+/// Variables that are given a plain word, such as `a=np`. With several values, the last counts.
+fn assigned(script: &str) -> Vec<(&str, &str)> {
+    let mut out: Vec<(&str, &str)> = Vec::new();
+    for part in script.split(['\n', ';']) {
+        let part = part.trim();
+        let part = part.strip_prefix("local ").or(part.strip_prefix("export ")).unwrap_or(part);
+        let Some((name, value)) = part.split_once('=') else { continue };
+        let value = value.trim_matches(['"', '\'']);
+        let plain = |v: &str| !v.is_empty() && v.len() < 200 && !v.contains(['$', '`', '(', ' ', '"', '\'']);
+        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && plain(value) {
+            out.retain(|v| v.0 != name);
+            out.push((name, value));
+        }
+        if out.len() > 64 {
+            out.remove(0);
+        }
+    }
+    out
+}
+
+/// Puts the values of variables into a word. Versions stay as they are, so that an update still
+/// looks like the last one.
+fn fill_in(word: &mut String, values: &[(&str, &str)]) {
+    let mut out = String::new();
+    for (i, part) in word.split('$').enumerate() {
+        if i == 0 {
+            out.push_str(part);
+            continue;
+        }
+        let braces = part.starts_with('{');
+        let rest = &part[braces as usize..];
+        let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len());
+        let value = values.iter().find(|v| v.0 == &rest[..end]).map(|v| v.1);
+        let value = value.filter(|v| !v.contains(|c: char| c.is_ascii_digit()));
+        match value {
+            Some(v) if !braces || rest[end..].starts_with('}') => {
+                out.push_str(v);
+                out.push_str(&rest[end + braces as usize..]);
+            }
+            _ => {
+                out.push('$');
+                out.push_str(part);
+            }
+        }
+        // Values can be long, and used often.
+        if out.len() > word.len() + (1 << 16) {
+            return;
+        }
+    }
+    *word = out;
 }
 
 fn lex(script: &str, depth: usize, out: &mut Vec<Command>) {
@@ -152,8 +208,55 @@ impl Lexer<'_> {
                     c.push(next);
                 }
             }
+            b'$' if self.peek(0) == b'\'' => {
+                self.i += 1;
+                self.escaped(c);
+            }
             b'$' | b'`' => self.expansion(b, c, depth),
             _ => c.push(b),
+        }
+    }
+
+    /// Reads `$'...'`, in which any byte can be written as a number.
+    fn escaped(&mut self, c: &mut Current) {
+        c.open = true;
+        while self.i < self.s.len() {
+            let b = self.s[self.i];
+            self.i += 1;
+            match b {
+                b'\'' => return,
+                b'\\' => {
+                    let b = self.peek(0);
+                    self.i += 1;
+                    let (base, most) = match b {
+                        b'x' => (16, 2),
+                        b'u' => (16, 4),
+                        b'U' => (16, 8),
+                        b'0'..=b'7' => {
+                            self.i -= 1;
+                            (8, 3)
+                        }
+                        b'n' | b't' | b'r' => {
+                            c.push(b' ');
+                            continue;
+                        }
+                        0 => return,
+                        _ => {
+                            c.push(b);
+                            continue;
+                        }
+                    };
+                    let mut value = 0;
+                    for _ in 0..most {
+                        let Some(d) = (self.peek(0) as char).to_digit(base) else { break };
+                        value = value * base + d;
+                        self.i += 1;
+                    }
+                    let value = char::from_u32(value).unwrap_or('?');
+                    value.encode_utf8(&mut [0; 4]).bytes().for_each(|b| c.push(b));
+                }
+                _ => c.push(b),
+            }
         }
     }
 
@@ -382,6 +485,9 @@ mod tests {
             "sudo -u nobody bash -c 'npm i x'",
             "runuser -u nobody -- npm i x",
             "echo x | xargs npm i x",
+            "$'\\x6e\\160\\u006d' i x",
+            "a=np\n${a}m i x",
+            "local a=\"npm\"; $a i x",
         ] {
             let got = found(script);
             assert!(got.iter().any(|c| c.ends_with("npm i x") && !c.starts_with("echo")), "{script:?} gave {got:?}");

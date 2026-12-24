@@ -54,6 +54,9 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
         ("etc/ld.so.preload", "library loaded into every program"),
         ("etc/modules-load.d", "list of kernel modules to load"),
         ("etc/pacman.d/hooks", "pacman hook"),
+        ("etc/pacman.conf", "list of package sources"),
+        ("etc/apt/sources.list", "list of package sources"),
+        ("etc/apt/sources.list.d", "list of package sources"),
         ("etc/udev/rules.d", "device rule"),
         ("etc/rasd", "guard setting"),
     ];
@@ -224,6 +227,7 @@ pub enum Outcome {
 /// Compares a place with what is remembered. With `wait`, changes that a running package manager
 /// may explain are left for later.
 pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
+    let first = g.first_look(&place.path.to_string_lossy());
     let Some(now) = scan(&place.path) else { return Outcome::Closed };
     let mut later = false;
     let start = Instant::now();
@@ -235,7 +239,7 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
         if old.as_deref() == Some(print.as_str()) {
             continue;
         }
-        if !g.learning {
+        if !g.learning && !(first && old.is_none()) {
             // Asking about packages is slow, and the other checks must go on.
             if start.elapsed() > LONGEST || g.stop.load(Ordering::Relaxed) {
                 later = true;
@@ -392,6 +396,32 @@ mod tests {
         assert!(!concerns(&units, &home.join(".config"), "nvim"));
         assert!(concerns(&home.join(".bashrc"), home, ".bashrc"));
         assert!(!concerns(&home.join(".bashrc"), home, ".bashrc.swp"));
+    }
+
+    #[test]
+    fn learns_a_place_that_a_new_version_watches() {
+        let dir = std::env::temp_dir().join(format!("rasd-places-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut g = Guard::for_test("places");
+        let place = |name: &str| Place { path: dir.join(name), what: "list" };
+        let (old, new, empty) = (place("old"), place("new"), place("empty"));
+        for p in [&old, &new] {
+            fs::write(&p.path, "a").unwrap();
+        }
+        // An older version knew this one, and it changed while Rasd was off.
+        g.log.memory.set("file", &old.path.to_string_lossy(), "other");
+        for p in [&old, &new, &empty] {
+            check(&mut g, p, false);
+        }
+        assert_eq!(g.found(), [format!("Changed list: {}", old.path.display())]);
+        // From then on, all of them count.
+        fs::write(&new.path, "b").unwrap();
+        fs::write(&empty.path, "b").unwrap();
+        check(&mut g, &new, false);
+        check(&mut g, &empty, false);
+        let found = g.found();
+        assert_eq!(found[1..], [format!("Changed list: {}", new.path.display()), format!("New list: {}", empty.path.display())]);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -3,16 +3,20 @@
 pub mod app;
 pub mod codec;
 pub mod container;
+pub mod disks;
 pub mod guard;
 pub mod kernel;
+pub mod machine;
 pub mod net;
 pub mod procfs;
 pub mod row;
 pub mod sample;
+pub mod sources;
 pub mod store;
 pub mod time;
 pub mod ui;
 pub mod units;
+pub mod vet;
 
 /// Writes a line to standard error. Unlike `eprintln!`, it doesn't panic when nobody can take
 /// it, such as when the disk behind it is full.
