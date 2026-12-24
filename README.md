@@ -6,8 +6,8 @@ A small recorder runs in the background and keeps years of history. You can ask 
 computer is doing now, or what it was doing at nine in the evening on a day last year, and get an
 answer per app instead of per process.
 
-It has a full-screen interface with Vim-style keys, and plain text output for scripts. The log of
-what is new comes later.
+It has a full-screen interface with Vim-style keys, plain text output for scripts, and a guard that
+warns about a few things that malware does.
 
 ## Try it
 
@@ -21,6 +21,7 @@ rasd-recorder &             # or use contrib/rasd-recorder.service
 rasd at 2025-11-14 21       # what each app used in that hour
 rasd at 2025-11-14 21:30    # or in that minute, for the last month
 rasd status                 # what is recorded, and its size
+rasd alerts                 # what the guard found, and what it can check
 ```
 
 It needs no root. Without root, disk use per app is only known for your own processes.
@@ -86,6 +87,44 @@ The recorder was measured on a 4-thread cloud machine, and the interface on a la
 and 470 processes. The disk figure comes from
 `cargo run --release --example size`, which makes up 20 years of noisy data for a computer that is
 never off.
+
+## The guard
+
+The recorder also watches for a few things that malware does and ordinary use rarely does. Every
+check is a fixed rule. It shows a desktop notification and keeps a list for `rasd alerts`.
+
+- **Installs.** Reads the build scripts that yay or paru download, before you confirm the build.
+  It warns when an install script downloads something, when a build script starts to, and when a
+  new server appears in it. It also asks the AUR whether an installed package changed maintainer,
+  every six hours and when an update to one arrives.
+- **Programs** that run from a temporary folder, a hidden folder, memory or a deleted file.
+- **Startup.** New or changed services, scheduled jobs, shell startup files and login keys,
+  unless an installed package put them there.
+- **Kernel modules** that aren't among those installed for your kernel.
+- **Hidden processes** that run but are missing from the system's process list.
+
+What it can't do matters as much:
+
+- It tells, and never blocks. If you confirm a build without looking, the warning may come too
+  late.
+- What is already there when it first runs counts as known.
+- For now it looks once a second, so it misses programs that end sooner. A program that takes the
+  place of one that already runs shows up within about eight seconds. It can't tell where other
+  users' programs, including root's, run from.
+- Build scripts are read, not run. Someone who tries can disguise a download from it.
+- Malware with root can hide from it, and malware with your rights can stop it or edit its list.
+  Findings also go to the system journal, which only root can change.
+
+To let programs run from an odd place, root can list folders in `/etc/rasd/guard.conf`, where `*`
+stands for any part of a name:
+
+```
+allow /tmp/my-build-*
+aur off
+```
+
+`aur off` stops it from asking aur.archlinux.org who maintains your AUR packages. That question
+contains their names.
 
 ## How it works
 

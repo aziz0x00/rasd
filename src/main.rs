@@ -1,9 +1,9 @@
 //! The command people type: the full-screen interface, or plain text for one question.
 
 use rasd::app::Via;
-use rasd::codec;
 use rasd::net::counters::{Peer, Talk};
 use rasd::net::log;
+use rasd::{codec, guard};
 use rasd::row::*;
 use rasd::sample::Sampler;
 use rasd::store::{HOURS, MINUTES, Store, TALKS, TIERS, default_dir};
@@ -24,6 +24,7 @@ Usage: rasd [command]
   at <date> [hour[:min]] What each app used then, such as: rasd at 2025-11-14 21
   net [date [hour]]      Who each app talks to, now or in that hour
   apps                   Which app each process was given to, and why
+  alerts                 What the guard found, and what it is able to check
   status                 What is recorded, and how much space it takes
 
 History comes from rasd-recorder. It is kept in ~/.local/state/rasd, or in RASD_DIR.
@@ -39,6 +40,7 @@ fn main() {
         ["net"] => net_now(&mut out),
         ["net", when @ ..] => net_at(&mut out, &when.join(" ")),
         ["apps"] => apps(&mut out),
+        ["alerts"] => alerts(&mut out),
         ["status"] => status(&mut out),
         [] if io::stdin().is_terminal() && io::stdout().is_terminal() => {
             store().and_then(|s| Ok(ui::run(s)?))
@@ -255,6 +257,33 @@ fn apps(out: &mut String) -> Done {
             };
             *out += &format!("  {:>8}  {:<24}{:<18}{}\n", p.pid, p.name, via, p.cgroup.escape_debug());
         }
+    }
+    Ok(())
+}
+
+fn alerts(out: &mut String) -> Done {
+    let dir = default_dir().ok_or("no home directory; set RASD_DIR")?;
+    let found = guard::findings(&dir)?;
+    for f in found.iter().skip(found.len().saturating_sub(50)) {
+        *out += &format!("{}  {:<18}{}\n", time::format(f.ts), f.check, f.text);
+    }
+    if found.len() > 50 {
+        *out += &format!("({} older ones are in {}/guard/findings)\n", found.len() - 50, dir.display());
+    }
+    if found.is_empty() {
+        *out += "Nothing found by the checks below. That doesn't prove the system is clean.\n";
+    }
+    if !store()?.is_recording() {
+        *out += "\nNot watching now: start rasd-recorder\n";
+        return Ok(());
+    }
+    *out += "\nWatching now:\n";
+    let checks = guard::status(&dir)?;
+    if checks.is_empty() {
+        *out += "  nothing: the guard isn't running, or has just started\n";
+    }
+    for (check, reach) in checks {
+        *out += &format!("  {check:<18}{reach}\n");
     }
     Ok(())
 }

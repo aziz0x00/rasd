@@ -1,6 +1,9 @@
-//! The background half of Rasd: looks at the system once a second and keeps the history.
+//! The background half of Rasd: looks at the system once a second, keeps the history, and runs
+//! the guard.
 
+use rasd::guard::{self, Roots};
 use rasd::sample::Sampler;
+use rasd::say;
 use rasd::store::{Recorder, Store, default_dir};
 use rasd::time;
 use std::error::Error;
@@ -32,6 +35,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut recorder = Recorder::open(Store::open(&dir), time::now())
         .map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut sampler = Sampler::new()?;
+    // The history matters even where the guard can't run.
+    let guard = match Roots::of_user().ok_or("no home directory".to_string()).and_then(|roots| {
+        guard::start(&dir, roots, &STOP).map_err(|e| e.to_string())
+    }) {
+        Ok(thread) => Some(thread),
+        Err(e) => {
+            say(&format!("the guard isn't running: {e}"));
+            None
+        }
+    };
     let mut complaint = String::new();
     let mut talks_due = time::awake() + 60.0;
     let mut next = time::awake() + time::to_next_second();
@@ -56,11 +69,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         if let Err(e) = result {
             let e = e.to_string();
             if e != complaint {
-                eprintln!("can't record, will keep trying: {e}");
+                say(&format!("can't record, will keep trying: {e}"));
                 complaint = e;
             }
         }
     }
-    recorder.push_talks(time::now(), sampler.talks()).and(recorder.close())?;
+    let closed = recorder.push_talks(time::now(), sampler.talks()).and(recorder.close());
+    if let Some(thread) = guard {
+        let _ = thread.join();
+    }
+    closed?;
     Ok(())
 }

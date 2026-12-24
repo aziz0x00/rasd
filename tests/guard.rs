@@ -1,0 +1,224 @@
+//! The guard against staged versions of what it looks for. Everything here is harmless.
+
+use rasd::guard::{self, Finding, Roots};
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{JoinHandle, sleep};
+use std::time::{Duration, Instant};
+
+struct Staged {
+    dir: PathBuf,
+    stop: &'static AtomicBool,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Staged {
+    fn new(name: &str) -> Self {
+        // Not in /tmp, where every program is odd.
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for d in ["root/etc/systemd/system", "root/etc/cron.d", "home/.cache/yay"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        Staged { dir, stop: Box::leak(Box::default()), thread: None }
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let path = self.dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn start(&mut self) {
+        self.stop.store(false, Ordering::Relaxed);
+        let home = self.dir.join("home");
+        let roots = Roots { root: self.dir.join("root"), cache: home.join(".cache"), home, notify: false };
+        self.thread = Some(guard::start(&self.dir, roots, self.stop).unwrap());
+        // Until it says what it checks, it is still learning.
+        let end = Instant::now() + Duration::from_secs(20);
+        while !guard::status(&self.dir).unwrap().iter().any(|(c, _)| c == "Programs") {
+            assert!(Instant::now() < end, "the guard didn't start");
+            sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn end(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.take().unwrap().join().unwrap();
+    }
+
+    fn found(&self, text: &str) -> Vec<Finding> {
+        guard::findings(&self.dir).unwrap().into_iter().filter(|f| f.text.contains(text)).collect()
+    }
+
+    fn wait_for(&self, text: &str) -> Finding {
+        let end = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(f) = self.found(text).pop() {
+                return f;
+            }
+            assert!(Instant::now() < end, "never found {text:?}, only {:?}", guard::findings(&self.dir));
+            sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+const BUILD: &str = "pkgname=alvr\nsource=('https://github.com/a/b.tar.gz')\nbuild() { make; }\n";
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "-C"])
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+}
+
+/// The June 2026 attack, as published, with a package name that doesn't exist.
+#[test]
+fn catches_a_hijacked_package_before_it_is_built() {
+    let mut s = Staged::new("hijack");
+    s.write("home/.cache/yay/alvr/PKGBUILD", BUILD);
+    s.start();
+    // `yay` fetches the hijacked update, and shows it to the user before building.
+    s.write("home/.cache/yay/alvr/PKGBUILD", &format!("{BUILD}install=alvr-deps.install\ndepends=(npm)\n"));
+    s.write("home/.cache/yay/alvr/alvr-deps.install", "post_install() {\n  npm install not-a-real-package chalk\n}\n");
+    s.wait_for("alvr: its install script, which pacman runs as root, runs `npm install not-a-real-package chalk`");
+
+    // The rarer form, during the build.
+    s.write("home/.cache/yay/alvr/PKGBUILD", &BUILD.replace("make;", "make; bun install not-real;"));
+    s.wait_for("build script now runs `bun install not-real`");
+    s.write("home/.cache/yay/alvr/PKGBUILD", &BUILD.replace("github.com", "evil.example"));
+    s.wait_for("now names evil.example");
+}
+
+/// A package that was hijacked before it was ever installed here is judged by its own history.
+#[test]
+fn catches_a_hijack_in_a_new_package() {
+    let mut s = Staged::new("history");
+    s.start();
+    let away = s.dir.join("away");
+    s.write("away/PKGBUILD", BUILD);
+    git(&away, &["init", "-q"]);
+    git(&away, &["add", "."]);
+    git(&away, &["commit", "-qm", "good"]);
+    s.write("away/PKGBUILD", &BUILD.replace("make;", "make; npm install not-real;"));
+    git(&away, &["commit", "-qam", "bad"]);
+    git(&s.dir, &["clone", "-q", "away", "home/.cache/yay/fresh"]);
+    s.wait_for("fresh: its build script now runs `npm install not-real`");
+}
+
+#[test]
+fn ordinary_updates_are_quiet() {
+    let mut s = Staged::new("quiet");
+    let version = |v: &str| {
+        format!("pkgver={v}\nsource=(\"https://github.com/a/b/v{v}.tar.gz\")\nbuild() {{ npm ci; curl -LO https://github.com/x-{v}.tgz; }}\n")
+    };
+    s.write("home/.cache/yay/tool/PKGBUILD", &version("1.2.3"));
+    s.write("home/.bashrc", "alias a=b\n");
+    s.write("root/etc/systemd/system/old.service", "[Service]\nExecStart=/usr/bin/old\n");
+    s.start();
+    s.write("home/.cache/yay/tool/PKGBUILD", &version("1.10.0"));
+    // Rewritten, but the same.
+    s.write("home/.bashrc", "alias a=b\n");
+    s.write("home/notes.txt", "hello");
+    sleep(Duration::from_secs(3));
+    let found: Vec<_> = guard::findings(&s.dir).unwrap().into_iter().filter(|f| f.check != "Programs").collect();
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn catches_new_startup_entries() {
+    let mut s = Staged::new("startup");
+    s.write("home/.bashrc", "alias a=b\n");
+    s.write("home/dotfiles/zshrc", "# mine\n");
+    symlink(s.dir.join("home/dotfiles/zshrc"), s.dir.join("home/.zshrc")).unwrap();
+    s.start();
+    // The folder for these doesn't exist yet, as on most machines.
+    s.write("home/.config/systemd/user/dbus-helper.service", "[Service]\nExecStart=-/home/a/.x --key secret\nRestart=always\n");
+    let f = s.wait_for("New service of yours");
+    assert!(f.text.ends_with("which starts /home/a/.x"), "{f:?}");
+    s.write("root/etc/systemd/system/sys-helper.service", "[Service]\nExecStart=/var/lib/x\n");
+    s.wait_for("New system service");
+    s.write("root/etc/systemd/system/ssh.service.d/override.conf", "[Service]\nExecStart=/var/lib/y\n");
+    s.wait_for("override.conf, which starts /var/lib/y");
+    s.write("root/etc/cron.d/job", "* * * * * root /x\n");
+    s.wait_for("New scheduled job");
+    s.write("home/.bashrc", "alias a=b\n/home/a/.x &\n");
+    s.wait_for("Changed shell startup file");
+    // Through a link, as people who keep their dotfiles in one folder have it.
+    s.write("home/dotfiles/zshrc", "# mine\n/home/a/.x &\n");
+    s.wait_for(".zshrc");
+    s.write("home/.config/systemd/user/.x.service.swp", "");
+    s.write("home/.ssh/authorized_keys", "ssh-ed25519 AAAA\n");
+    s.wait_for("New list of keys");
+    assert!(s.found(".swp").is_empty());
+}
+
+#[test]
+fn notices_what_changed_while_it_was_off() {
+    let mut s = Staged::new("off");
+    s.write("home/.bashrc", "alias a=b\n");
+    s.start();
+    s.end();
+    assert!(s.found("bashrc").is_empty());
+    s.write("home/.bashrc", "alias a=c\n");
+    s.start();
+    s.wait_for("Changed shell startup file");
+    s.end();
+    s.start();
+    assert_eq!(s.found("bashrc").len(), 1);
+}
+
+fn run_from(path: &Path) -> Child {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // Written by another program, so that this one never holds it open while it starts.
+    assert!(Command::new("cp").arg("/bin/sleep").arg(path).status().unwrap().success());
+    Command::new(path).arg("6").spawn().unwrap()
+}
+
+#[test]
+fn catches_programs_in_odd_places() {
+    let mut s = Staged::new("programs");
+    // Its file went before the guard came, as after an update.
+    let updated = s.dir.join("home/updated");
+    let before = run_from(&updated);
+    fs::remove_file(&updated).unwrap();
+    s.start();
+    // A shell that becomes the program later on.
+    let late = s.dir.join("home/.xcache/late");
+    fs::create_dir_all(late.parent().unwrap()).unwrap();
+    fs::copy("/bin/sleep", &late).unwrap();
+    let late = Command::new("sh").arg("-c").arg(format!("sleep 1.5; exec {} 20", late.display())).spawn().unwrap();
+    let id = std::process::id();
+    let temporary = PathBuf::from(format!("/tmp/rasd-guard-{id}/payload"));
+    let hidden = s.dir.join("home/.xcache/updater");
+    let gone = s.dir.join("home/vanisher");
+    let mut children: Vec<Child> = [&temporary, &hidden, &gone].map(|p| run_from(p)).into();
+    children.extend([before, late]);
+    fs::remove_file(&gone).unwrap();
+    s.wait_for("payload was started from a folder for temporary files");
+    s.wait_for("updater was started from a hidden folder");
+    s.wait_for("vanisher deleted its own file as it started");
+    s.wait_for("late was started from a hidden folder");
+    assert!(s.found("updated").is_empty());
+    for c in &mut children {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    let _ = fs::remove_dir_all(temporary.parent().unwrap());
+}
