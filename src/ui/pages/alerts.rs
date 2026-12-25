@@ -26,7 +26,12 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
     c.put(left.x + 22 + names, left.y, "reason", t.dim);
     left = left.down(1);
     if rows == 0 {
-        c.put(left.x, left.y, if ui.sieve(0).is_some() { "No matches" } else { "None" }, t.dim);
+        let text = match ui.sieve(0) {
+            Some(_) => "No matches",
+            None if !ui.history.recording => "Nothing is watched. Turn it on with rasd setup, or S",
+            None => "None",
+        };
+        c.put(left.x, left.y, &cut(text, left.w), t.dim);
     }
     let tall = left.tall() - !side as i32;
     let from = scrolled(rows, tall, ui.alert);
@@ -97,7 +102,8 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
     // Silence must not be taken for a clean system, so what doesn't work is said, and only that.
     let off = ("Checks".to_string(), if ui.history.recording { "off" } else { "off: not recording" }.to_string());
     let stopped: Vec<_> = if watching { alerts.stopped().collect() } else { vec![&off] };
-    if stopped.is_empty() || right.tall() < 2 {
+    let wanted = ui.history.recording || ui.config.setup == "done" || rows > 0;
+    if stopped.is_empty() || right.tall() < 2 || !wanted {
         return;
     }
     c.bold(right.x, right.y, "Stopped", t.strong);

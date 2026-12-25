@@ -627,6 +627,11 @@ impl History {
         month.or_else(|| self.hours.keys().next().copied())
     }
 
+    /// Looks again at once whether it records.
+    pub fn look_again(&mut self) {
+        self.recording = self.store.is_recording();
+    }
+
     /// Reads what the recorder added since the last time. It writes once a minute.
     pub fn refresh(&mut self, now: i64) {
         // A little after the full minute, so that the recorder is done.

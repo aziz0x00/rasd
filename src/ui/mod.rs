@@ -11,6 +11,7 @@ mod filter;
 mod inside;
 mod outside;
 mod pages;
+mod setup;
 mod shell;
 mod tasks;
 mod term;
@@ -377,9 +378,20 @@ struct Ui {
     spot: (u64, Instant),
     toast: Option<(String, Instant)>,
     size: (i32, i32),
+    /// Whether to open the setup.
+    setting_up: bool,
     /// Whether to go to the background.
     pause: bool,
     quit: bool,
+}
+
+/// Shows what can be set up, and does what is chosen. Returns whether to open Rasd afterwards.
+pub fn set_up() -> io::Result<bool> {
+    match setup::alone() {
+        // The window was closed.
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof || e.raw_os_error() == Some(libc::EIO) => Ok(false),
+        done => done,
+    }
 }
 
 pub fn run(store: Store) -> io::Result<()> {
@@ -439,6 +451,16 @@ fn show(store: Store) -> io::Result<()> {
         let wait = if fade.is_some() { wait.min(FRAME) } else { wait };
         // Text that moves takes its next step.
         let wait = canvas.next.map_or(wait, |next| wait.min(Duration::from_secs_f64(next + 0.002)));
+        if std::mem::take(&mut ui.setting_up) {
+            match crate::setup::Place::find() {
+                Ok(place) => {
+                    setup::show(&mut term, place, ui.theme, &mut ui.config, true)?;
+                    ui.history.look_again();
+                }
+                Err(why) => ui.say(&why),
+            }
+            continue;
+        }
         if std::mem::take(&mut ui.pause) {
             term.suspend()?;
         }
@@ -525,6 +547,7 @@ impl Ui {
             picked: false,
             trouble: Vec::new(),
             known: Vec::new(),
+            setting_up: false,
             places: Vec::new(),
             room: (i64::MIN, Vec::new()),
             outside: Outside::default(),
@@ -1230,6 +1253,11 @@ impl Ui {
     }
 
     // ---------- choosing ----------
+
+    /// Whether nothing was set up, and nobody said that this is fine.
+    fn is_new(&self) -> bool {
+        !self.history.recording && self.config.setup.is_empty()
+    }
 
     fn say(&mut self, text: &str) {
         self.toast = Some((text.into(), Instant::now()));
@@ -2051,6 +2079,7 @@ impl Ui {
             Key::Char(':') => (self.mode, self.input, self.pick) = (Mode::Go, String::new(), 0),
             Key::Char('?') => self.act(Act::Show(Overlay::Help)),
             Key::Char(',') => self.act(Act::Show(Overlay::Settings)),
+            Key::Char('S') => self.setting_up = true,
             _ => {}
         }
     }
@@ -2928,7 +2957,7 @@ mod tests {
         ui.size = (120, 30);
         ui.press(Key::Char('5'));
         let page = text(&mut ui);
-        assert!(page.contains("None") && page.contains("off"), "{page}");
+        assert!(page.contains("Nothing is watched"), "{page}");
         std::fs::create_dir_all(dir.join("guard")).unwrap();
         let lines = format!("{}\tStartup\told one\n{ts}\tPrograms\tnew one\n", ts - HOUR);
         std::fs::write(dir.join("guard/findings"), lines).unwrap();

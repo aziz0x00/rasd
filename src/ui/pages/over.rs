@@ -16,6 +16,7 @@ const KEYS: [(&str, &[(&str, &str)]); 7] = [
         ("^o ^i", "back, forth"),
         (":", "go to anything"),
         (",", "settings"),
+        ("S", "setup"),
         ("q", "quit"),
     ]),
     ("Time", &[("[ ]", "earlier, later"), ("- +", "longer, shorter")]),

@@ -3,8 +3,8 @@
 
 use rasd::kernel::{self, DIR};
 use std::error::Error;
-use std::ffi::CString;
 use std::path::Path;
+use std::process::Command;
 
 const HELP: &str = "\
 Usage: rasd-setup start <user>   Count network use per app and note program starts, for this user
@@ -31,13 +31,22 @@ fn main() {
 }
 
 fn start(user: &str) -> Result<(), Box<dyn Error>> {
-    let name = CString::new(user)?;
-    // SAFETY: the name is NUL-terminated, and the result is read before any other call could
-    // change it.
-    let uid = unsafe { libc::getpwnam(name.as_ptr()).as_ref().map(|p| p.pw_uid) };
-    let uid = uid.ok_or_else(|| format!("there is no user {user}"))?;
+    let uid = uid(user).ok_or_else(|| format!("there is no user {user}"))?;
     for problem in kernel::start(Path::new(DIR), uid)? {
         eprintln!("rasd-setup: {problem}");
     }
     Ok(())
+}
+
+/// Asks the C library's own program for users that aren't in the file. A static build can't ask the
+/// library itself.
+fn uid(user: &str) -> Option<u32> {
+    let find = |text: &str| {
+        let mut lines = text.lines().map(|l| l.split(':').collect::<Vec<_>>());
+        lines.find(|l| l.first() == Some(&user))?.get(2)?.parse().ok()
+    };
+    find(&std::fs::read_to_string("/etc/passwd").unwrap_or_default()).or_else(|| {
+        let out = Command::new("/usr/bin/getent").args(["passwd", "--", user]).output().ok()?;
+        find(&String::from_utf8_lossy(&out.stdout))
+    })
 }

@@ -23,7 +23,7 @@ const LONGEST: Duration = Duration::from_millis(500);
 pub struct Place {
     pub path: PathBuf,
     /// What a file here is, in a sentence.
-    what: &'static str,
+    pub what: &'static str,
 }
 
 /// The places Rasd watches. Most don't exist on any one machine.
@@ -59,6 +59,14 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
         ("etc/apt/sources.list.d", "list of package sources"),
         ("etc/udev/rules.d", "device rule"),
         ("etc/rasd", "guard setting"),
+        ("etc/sudoers", "sudo rule"),
+        ("etc/sudoers.d", "sudo rule"),
+        ("etc/doas.conf", "sudo rule"),
+        ("etc/polkit-1/rules.d", "rule for rights (polkit)"),
+        ("etc/pam.d", "login rule (PAM)"),
+        ("usr/lib/pam.d", "login rule (PAM)"),
+        ("usr/lib/security", "login module (PAM)"),
+        ("usr/lib/x86_64-linux-gnu/security", "login module (PAM)"),
     ];
     let user = [
         (".config/systemd/user", "service of yours"),
@@ -155,7 +163,7 @@ fn is_leftover(path: &Path) -> bool {
 }
 
 /// Every file in a place with a fingerprint of what it holds. `None` if it can't be looked into.
-fn scan(place: &Path) -> Option<BTreeMap<PathBuf, String>> {
+pub fn scan(place: &Path) -> Option<BTreeMap<PathBuf, String>> {
     fn walk(path: &Path, depth: usize, out: &mut BTreeMap<PathBuf, String>) -> bool {
         let Ok(meta) = fs::symlink_metadata(path) else { return true };
         if meta.is_dir() {
@@ -204,7 +212,7 @@ pub fn hash(data: Vec<u8>) -> String {
     Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn read(path: &Path) -> Option<Vec<u8>> {
+pub fn read(path: &Path) -> Option<Vec<u8>> {
     let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
     let f = File::options().read(true).custom_flags(flags).open(path).ok()?;
     if !f.metadata().ok()?.is_file() {
@@ -228,7 +236,7 @@ pub enum Outcome {
 /// may explain are left for later.
 pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
     let first = g.first_look(&place.path.to_string_lossy());
-    let Some(now) = scan(&place.path) else { return Outcome::Closed };
+    let Some(now) = scan(&place.path) else { return check_closed(g, place, first, wait) };
     let mut later = false;
     let start = Instant::now();
     // Links last, so that a new unit is known before the link that switches it on.
@@ -274,6 +282,27 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
         }
     }
     if later { Outcome::Later } else { Outcome::Done }
+}
+
+/// A folder that only root can look into still tells when a file in it was added, renamed or removed.
+fn check_closed(g: &mut Guard, place: &Place, first: bool, wait: bool) -> Outcome {
+    let Ok(m) = fs::metadata(&place.path) else { return Outcome::Closed };
+    let (name, print) = (place.path.to_string_lossy(), format!("closed folder {} {}", m.mtime(), m.ino()));
+    let old = g.log.memory.get("file", &name).map(String::from);
+    if old.as_deref() == Some(&print) {
+        return Outcome::Closed;
+    }
+    if !first && old.is_some() {
+        if wait && Path::new("/var/lib/pacman/db.lck").exists() {
+            return Outcome::Later;
+        }
+        let text = format!("Changed {}: {name}", place.what);
+        if !g.report_again(CHECK, text) {
+            return Outcome::Closed;
+        }
+    }
+    g.log.memory.set("file", &name, &print);
+    Outcome::Closed
 }
 
 /// Places where packages don't put anything, so there is no reason to wait for one to finish.
@@ -368,7 +397,7 @@ fn verified(g: &mut Guard, path: &Path) -> bool {
 
 /// The program that a unit, scheduled job or desktop entry starts. Only the program is named,
 /// because arguments can hold passwords.
-fn started_by(path: &Path) -> Option<String> {
+pub fn started_by(path: &Path) -> Option<String> {
     let extension = path.extension()?.to_str()?;
     if !matches!(extension, "service" | "desktop" | "conf") {
         return None;

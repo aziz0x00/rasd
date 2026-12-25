@@ -164,6 +164,19 @@ impl Term {
         self.resume()
     }
 
+    /// Gives the terminal to something else for a while, such as a question for a password. Ctrl-C ends
+    /// that, and not Rasd.
+    pub fn aside<T>(&mut self, what: impl FnOnce() -> T) -> io::Result<T> {
+        extern "C" fn ignore(_: libc::c_int) {}
+        leave();
+        handle(libc::SIGINT, ignore as extern "C" fn(libc::c_int) as usize);
+        let done = what();
+        handle(libc::SIGINT, on_signal as extern "C" fn(libc::c_int) as usize);
+        self.forget();
+        enter()?;
+        Ok(done)
+    }
+
     /// Does what other programs asked for with signals: to pause, or to go on after a pause, which
     /// leaves the terminal in an unknown state.
     pub fn resume(&mut self) -> io::Result<()> {

@@ -11,18 +11,19 @@ mod containers;
 mod install;
 pub(crate) mod json;
 mod log;
-mod programs;
-mod shell;
+pub(crate) mod programs;
+pub(crate) mod shell;
 pub(crate) mod starts;
-mod startup;
+pub(crate) mod startup;
 mod supply;
 mod watch;
 mod ways;
+mod weak;
 
 pub use cause::{Cause, FILE as CAUSES, Parent, boot, causes};
 pub use log::{findings, note, status};
 pub use log::plain;
-pub(crate) use log::short;
+pub(crate) use log::{short, write_private};
 
 use crate::{say, time, vet};
 use cause::Suspect;
@@ -92,6 +93,18 @@ impl Settings {
         let text = if programs::only_root_writes(path) { fs::read_to_string(path).ok() } else { None };
         Settings::parse(&text.unwrap_or_default())
     }
+}
+
+/// Whether nobody has looked yet at what was here before the guard. `dir` is the directory of the
+/// history.
+pub fn unscanned(dir: &Path) -> bool {
+    crate::audit::Baseline::read(dir).is_ok_and(|b| b.ts.is_none())
+}
+
+/// Tells which paths root said may run from anywhere.
+pub(crate) fn allowed() -> impl Fn(&str) -> bool {
+    let settings = Settings::load(Path::new(SETTINGS));
+    move |path| settings.allow.iter().any(|a| programs::matches(a, path))
 }
 
 pub struct Guard {
@@ -289,7 +302,8 @@ pub fn start(dir: &Path, roots: Roots, stop: &'static AtomicBool) -> io::Result<
         stop,
     };
     let watcher = Watcher::new()?;
-    std::thread::Builder::new().name("guard".into()).spawn(move || Run::new(guard, watcher, roots).run())
+    let dir = dir.to_path_buf();
+    std::thread::Builder::new().name("guard".into()).spawn(move || Run::new(guard, watcher, roots, &dir).run())
 }
 
 /// A folder or place that changed and is about to be read.
@@ -327,6 +341,7 @@ struct Run {
     supply: supply::Supply,
     containers: containers::Containers,
     ways: ways::Ways,
+    spots: weak::Spots,
     sys: PathBuf,
     firmware: PathBuf,
     vet: PathBuf,
@@ -342,7 +357,7 @@ struct Run {
 }
 
 impl Run {
-    fn new(g: Guard, watcher: Watcher, roots: Roots) -> Self {
+    fn new(g: Guard, watcher: Watcher, roots: Roots, dir: &Path) -> Self {
         Run {
             g,
             watcher,
@@ -362,6 +377,7 @@ impl Run {
             supply: supply::Supply::new(&roots.root, &roots.home),
             containers: containers::Containers::new(&roots.docker, &roots.home),
             ways: Default::default(),
+            spots: weak::Spots::new(&roots.root, &roots.home, dir),
             sys: roots.root.join("sys"),
             firmware: roots.root.join("sys/class/dmi/id"),
             vet: roots.vet,
@@ -402,6 +418,12 @@ impl Run {
                 self.containers.look(&mut self.g);
                 self.ways.look_at_usb(&mut self.g, &self.sys);
                 self.look_at_stopped();
+                if self.spots.look(&mut self.g) {
+                    // Nothing tells of a change in a folder that only root can look into.
+                    for i in self.closed.clone() {
+                        self.look_at_place(i, true);
+                    }
+                }
                 self.ask_aur();
                 self.hear_from_aur();
             }
@@ -515,6 +537,7 @@ impl Run {
                     self.soon(Target::Place(i), now);
                 }
             }
+            self.spots.heard(&dir, &name);
             for helper in self.helpers.clone() {
                 let changed = dir.join(&name);
                 if helper.starts_with(&changed) {
@@ -615,6 +638,9 @@ impl Run {
             }
             let suspect = Suspect::noted(s, programs::noted_path(&s.path).filter(|p| p.starts_with('/')));
             self.g.blaming(suspect.clone(), |g| programs::check_noted(g, s));
+            if let Some(path) = suspect.path.clone() {
+                self.g.blaming(suspect.clone(), |g| self.spots.check(g, Path::new(&path)));
+            }
             if s.path.ends_with("/makepkg") {
                 // A package that is built by hand, outside the helpers' folders.
                 if let Ok(dir) = fs::read_link(format!("/proc/{}/cwd", s.pid))

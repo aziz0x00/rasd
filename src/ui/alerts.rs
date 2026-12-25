@@ -495,6 +495,29 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
             a.facts.push(("ID", id.into()));
             a.facts.extend((!powers.is_empty()).then(|| ("Acts as", powers.to_string())));
         }
+        "Weak spots" | "Root programs" => {
+            // Most name a file, which is what to open.
+            let path = text.split([' ', ',']).find(|w| w.starts_with('/') && w.len() > 1);
+            let reason = [
+                (" can change /", "others can change it"),
+                (" is in the group ", "in a risky group"),
+                ("has user ID 0", "is root by another name"),
+                ("has no password", "no password"),
+                ("SSH ", "SSH server opened up"),
+                ("other users can read ", "others can read it"),
+                (" can run in place of ", "stands in for a system program"),
+                ("control Docker", "gets root's rights"),
+                ("runs as root for", "runs as root for anyone"),
+                ("runs with the rights of", "gives a group's rights"),
+                (" may ", "gives extra rights"),
+            ]
+            .into_iter()
+            .find(|r| text.contains(r.0))?;
+            let name = path.map(last).or_else(|| text.strip_prefix("account ").unwrap_or(text).split(' ').next().map(String::from))?;
+            set(name, reason.1, true);
+            a.facts.extend(path.map(|p| ("File", p.to_string())));
+            a.facts.push(("Detail", text.into()));
+        }
         disks::CHECK => {
             let (name, rest) = text.split_once(" gave no answer for ")?;
             let (secs, trim) = match rest.split_once("; ") {
@@ -556,6 +579,10 @@ mod tests {
             ("Network", "a: b: gateway 10.0.0.1 moved from aa:1 to bb:2 while connected", "a: b", "gateway replaced", true),
             ("Network", "cafe: Wi-Fi with no encryption", "cafe", "no encryption", false),
             ("USB devices", "New device as keyboard, storage: Stick (1:2)", "Stick", "new keyboard", false),
+            ("Weak spots", "you can change /opt/a, and so /opt/a/b, which x.service runs as root", "a", "others can change it", true),
+            ("Weak spots", "account toor has user ID 0, so it is root under another name", "toor", "is root by another name", true),
+            ("Weak spots", "me is in the group docker, which is as good as being root", "me", "in a risky group", true),
+            ("Root programs", "/opt/a/x runs as root for whoever starts it, and no package installed it", "x", "runs as root for anyone", true),
             ("Programs", "Too many findings of this kind.", "Programs", "Too many findings of this kind.", false),
         ] {
             assert_eq!(of(check, text), (name.into(), reason.into(), serious), "{text}");

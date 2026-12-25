@@ -95,7 +95,7 @@ fn traffic(ui: &Ui, c: &mut Canvas, a: Area) {
     c.hit(a.x, a.y, 7, 1, Act::Focus(LINKS));
     if ui.links.is_empty() {
         let live = ui.live.now.as_ref().is_some_and(|r| r.sys[NET_SECS] > 0);
-        let text = if !ui.all_links.is_empty() { "No matches" } else if ui.history.is_listening() { LOADING } else if live { "None" } else { "Not measured" };
+        let text = if !ui.all_links.is_empty() { "No matches" } else if ui.history.is_listening() { LOADING } else if live { "None" } else { "Not measured. Turn it on with rasd setup, or S" };
         c.put(a.x, a.y + 1, text, t.dim);
         return;
     }

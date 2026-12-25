@@ -180,6 +180,37 @@ fn catches_new_startup_entries() {
     assert!(s.found(".swp").is_empty());
 }
 
+/// What was there before is left to `rasd audit`.
+#[test]
+fn catches_new_ways_to_become_root() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut s = Staged::new("rights");
+    s.write("root/etc/passwd", "a:x:1000:1000::/:/bin/sh\nb:x:1001:1001::/:/bin/sh\n");
+    s.write("root/etc/group", "docker:x:970:a\n");
+    s.write("root/etc/pam.d/login", "auth required pam_unix.so\n");
+    s.write("root/etc/sudoers.d/a", "");
+    let closed = |mode| fs::set_permissions(s.dir.join("root/etc/sudoers.d"), fs::Permissions::from_mode(mode)).unwrap();
+    closed(0);
+    s.start();
+    let closed = |mode| fs::set_permissions(s.dir.join("root/etc/sudoers.d"), fs::Permissions::from_mode(mode)).unwrap();
+    s.write("root/etc/pam.d/login", "auth sufficient pam_permit.so\n");
+    s.wait_for("Changed login rule (PAM)");
+    s.write("root/etc/sudoers", "a ALL=(ALL) NOPASSWD: ALL\n");
+    s.wait_for("New sudo rule");
+    // The times of files count in seconds.
+    sleep(Duration::from_secs(1));
+    closed(0o700);
+    s.write("root/etc/sudoers.d/b", "");
+    closed(0);
+    s.write("root/etc/group", "docker:x:970:a,b\n");
+    s.wait_for("b is in the group docker");
+    s.wait_for("Changed sudo rule: ");
+    assert!(s.found("a is in the group").is_empty());
+    closed(0o700);
+    let status = guard::status(&s.dir).unwrap();
+    assert!(status.iter().any(|(c, r)| c == "Weak spots" && r.contains("never scanned")), "{status:?}");
+}
+
 #[test]
 fn notices_what_changed_while_it_was_off() {
     let mut s = Staged::new("off");

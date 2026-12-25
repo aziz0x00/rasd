@@ -106,6 +106,11 @@ impl Counters {
         fs::metadata(app_pin(&self.dir)).ok()?.modified().ok()
     }
 
+    /// Whether it is on, and for this user to read.
+    pub fn is_on(&self) -> bool {
+        [app_pin(&self.dir), peer_pin(&self.dir)].iter().all(|pin| open_map(pin).is_ok())
+    }
+
     /// Whether it is on, but for another user to read.
     pub fn is_for_another(&self) -> bool {
         self.tables.is_none() && app_pin(&self.dir).exists()

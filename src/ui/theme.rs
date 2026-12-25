@@ -117,6 +117,11 @@ impl Theme {
         }
     }
 
+    /// Behind what should be noticed first, with words in the color of the background.
+    pub fn mark(&self) -> Rgb {
+        mix(self.res[0], self.strong, 0.25)
+    }
+
     /// Moves a text color towards the strong one until it is easy to read on `back`.
     pub fn readable(&self, color: Rgb, back: Rgb) -> Rgb {
         away(color, self.strong, back, 4.5)

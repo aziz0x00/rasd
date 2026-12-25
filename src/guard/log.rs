@@ -21,7 +21,7 @@ const MAX_REPORTED: usize = 5000;
 /// The findings file is started anew above this size. One older file is kept.
 const MAX_SIZE: u64 = 1 << 20;
 
-fn write_private(path: &Path, text: &str) -> io::Result<()> {
+pub fn write_private(path: &Path, text: &str) -> io::Result<()> {
     let new = path.with_extension("new");
     let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
     f.write_all(text.as_bytes())?;

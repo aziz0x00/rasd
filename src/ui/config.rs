@@ -10,6 +10,8 @@ pub struct Config {
     pub theme: &'static str,
     /// Whether pages fade into one another.
     pub motion: bool,
+    /// Whether `rasd setup` was gone through: `done`, `skipped`, or empty.
+    pub setup: &'static str,
 }
 
 /// What the settings are called.
@@ -19,7 +21,7 @@ const RETIRED: [&str; 4] = ["meters", "heat", "panels", "timeline"];
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: theme::NAMES[0], motion: true }
+        Config { theme: theme::NAMES[0], motion: true, setup: "" }
     }
 }
 
@@ -62,11 +64,17 @@ impl Config {
             self.motion = value.parse().unwrap_or(self.motion);
             return value.parse::<bool>().is_ok();
         }
+        if name == "setup" {
+            let known = ["done", "skipped"].into_iter().find(|n| *n == value);
+            self.setup = known.unwrap_or_default();
+            return known.is_some();
+        }
         RETIRED.contains(&name)
     }
 
-    pub fn values(&self) -> [(&'static str, String); 2] {
-        [("theme", format!("\"{}\"", self.theme)), ("motion", self.motion.to_string())]
+    pub fn values(&self) -> [(&'static str, String); 3] {
+        let text = |t: &str| format!("\"{t}\"");
+        [("theme", text(self.theme)), ("motion", self.motion.to_string()), ("setup", text(self.setup))]
     }
 
     /// Puts one setting into `text`, and leaves all else as it is: what this version doesn't

@@ -10,7 +10,7 @@ mod process;
 mod ways;
 
 pub use home::{LOW, has_map};
-pub use over::help_hidden;
+pub use over::{help_hidden, wrap};
 
 pub use process::{has_room, parts};
 
@@ -195,8 +195,16 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
     }
     if let Some((text, _)) = &ui.toast {
         from = c.put(from, y, &cut(text, c.w - 2 - from), t.past) + 3;
+    } else if ui.is_new() {
+        c.fill(from, y, 12, 1, t.mark());
+        c.hit(from, y - 1, 12, 3, Act::Press(Key::Char('S')));
+        from = c.bold(from + 1, y, "rasd setup", t.back) + 2;
+        if c.w >= 110 {
+            from = c.put(from, y, "or S for history and alerts", t.dim) + 3;
+        }
     } else if !ui.history.recording {
-        from = c.put(from, y, "Not recording", t.warn) + 3;
+        // Who didn't want it doesn't have to be warned.
+        from = c.put(from, y, "Not recording", if ui.config.setup == "skipped" { t.faint } else { t.warn }) + 3;
     }
     let mut keys: Vec<(&str, &str, Key)> = Vec::new();
     let mut key = |name, what, press| keys.push((name, what, press));
@@ -470,7 +478,7 @@ fn nothing(ui: &Ui, c: &mut Canvas, x: i32, y: i32, w: i32) {
     } else if ui.view != View::History {
         LOADING
     } else if ui.history.first().is_none() {
-        "No history"
+        if ui.history.recording { "No history yet" } else { "No history. Turn it on with rasd setup, or S" }
     } else if ui.range != DAYS && !ui.usage().is_done() {
         LOADING
     } else {

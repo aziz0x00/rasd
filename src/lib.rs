@@ -1,6 +1,7 @@
 //! Rasd's foundation: reading usage, grouping it by app, and keeping its history.
 
 pub mod app;
+pub mod audit;
 pub mod codec;
 pub mod container;
 pub mod disks;
@@ -12,6 +13,7 @@ pub mod procfs;
 pub mod row;
 pub mod sample;
 pub mod sensors;
+pub mod setup;
 pub mod sources;
 pub mod store;
 pub mod time;

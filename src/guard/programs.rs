@@ -86,7 +86,7 @@ fn is_appimage(path: &str) -> bool {
 
 /// Programs that build others into `/tmp` and run them there, as `go run`, `cargo install` and
 /// Rust's documentation tests do, and as Cargo does for a project that lies there.
-fn is_build(path: &str, parent: Option<&str>, parent_name: &str) -> bool {
+pub fn is_build(path: &str, parent: Option<&str>, parent_name: &str) -> bool {
     let top = path.strip_prefix("/tmp/").and_then(|p| p.split('/').next()).unwrap_or("");
     let by = |builder: &str| match parent {
         Some(exe) => exe.rsplit('/').next() == Some(builder) && oddity(exe).is_none(),
@@ -444,14 +444,14 @@ pub fn foreign_modules(loaded: &str, installed: &str) -> Vec<String> {
 }
 
 /// The file of a module, from the list of those installed.
-fn module_file<'a>(name: &str, installed: &'a str) -> Option<&'a str> {
+pub fn module_file<'a>(name: &str, installed: &'a str) -> Option<&'a str> {
     let same = |n: &str| n.replace('-', "_") == name.replace('-', "_");
     let mut files = installed.lines().filter_map(|l| l.split(':').next());
     files.find(|f| f.rsplit('/').next().and_then(|n| n.split(".ko").next()).is_some_and(same))
 }
 
 /// Which package brought a module. One that DKMS built belongs to nobody, but its source does.
-fn module_owner(file: &Path, dkms: &Path) -> Owned {
+pub fn module_owner(file: &Path, dkms: &Path) -> Owned {
     match super::startup::owner(&file.to_string_lossy()) {
         Owned::No => {}
         known => return known,

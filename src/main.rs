@@ -9,7 +9,7 @@ use rasd::row::*;
 use rasd::sample::Sampler;
 use rasd::store::{HOURS, MINUTES, Store, TALKS, TIERS, default_dir};
 use rasd::units::{bytes, kib, part, peer, percent};
-use rasd::{time, ui};
+use rasd::{setup, time, ui};
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::io::{self, IsTerminal, Write};
@@ -21,11 +21,13 @@ Usage: rasd [command]
 
   rasd alone opens the full-screen interface. Press ? there for its keys.
 
+  setup                  Turn on history, alerts and network use per app, or off again
   now                    What each app is using
   at <date> [hour[:min]] What each app used then, such as: rasd at 2025-11-14 21
   net [date [hour]]      Who each app talks to, now or in that hour
   apps                   Which app each process was given to, and why
   exposed                What can be reached from outside: ports, tunnels, Bluetooth, USB
+  audit                  Weak spots and odd things that are here already. Only reads
   alerts                 What the guard found, and what it is able to check
   sources                Where other people's code comes from, and what is seen of it
   status                 What is recorded, and how much space it takes
@@ -39,12 +41,17 @@ fn main() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut out = String::new();
     let result = match args.as_slice() {
+        ["setup"] if io::stdin().is_terminal() && io::stdout().is_terminal() => ui::set_up().map_err(Into::into).and_then(|open| {
+            if open { Ok(ui::run(store()?)?) } else { Ok(()) }
+        }),
+        ["setup"] | ["setup", "--plain"] => setup::plain(),
         ["now"] => now(&mut out),
         ["at", when @ ..] if !when.is_empty() => at(&mut out, &when.join(" ")),
         ["net"] => net_now(&mut out),
         ["net", when @ ..] => net_at(&mut out, &when.join(" ")),
         ["apps"] => apps(&mut out),
         ["exposed"] => exposed(&mut out),
+        ["audit", rest @ ..] => rasd::audit::command(rest),
         ["alerts"] => alerts(&mut out),
         ["sources"] => sources(&mut out),
         ["status"] => status(&mut out),
@@ -152,8 +159,7 @@ fn show(out: &mut String, row: &Row, past: bool) {
 
 const NOT_COUNTED: &str = "\
 network use per app isn't being counted. The kernel has to be told to, once per start of the
-computer, with: sudo rasd-setup start $USER
-The README shows how to do that automatically";
+computer. To have that done each time: rasd setup";
 
 fn net_now(out: &mut String) -> Done {
     let mut sampler = Sampler::new()?;
@@ -368,6 +374,9 @@ fn alerts(out: &mut String) -> Done {
     }
     if found.is_empty() {
         *out += "Nothing found by the checks below. That doesn't prove the system is clean.\n";
+    }
+    if guard::unscanned(&dir) {
+        *out += "What was here before Rasd counts as known. To see it: rasd audit\n";
     }
     if !store()?.is_recording() {
         *out += "\nNot watching now: start rasd-recorder\n";
