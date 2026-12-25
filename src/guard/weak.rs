@@ -3,6 +3,7 @@
 //! was there before.
 
 use super::Guard;
+use super::startup::packages_busy;
 use crate::audit::packages::Packages;
 use crate::audit::special::{Round, Skip, Special};
 use crate::audit::system::{self, System};
@@ -51,7 +52,7 @@ impl Spots {
     pub fn look(&mut self, g: &mut Guard) -> bool {
         self.hear_of_scan(g);
         self.go_on(g);
-        if !self.waiting.is_empty() && !Path::new("/var/lib/pacman/db.lck").exists() {
+        if !self.waiting.is_empty() && !packages_busy() {
             for path in std::mem::take(&mut self.waiting) {
                 self.check(g, &path);
             }
@@ -60,7 +61,15 @@ impl Spots {
             return false;
         }
         self.next = time::awake() + EVERY;
+        // Where programs get dropped by hand doesn't wait for the daily round.
+        for dir in ["usr/local/bin", "usr/local/sbin"] {
+            for e in fs::read_dir(self.system.root.join(dir)).into_iter().flatten().flatten().take(2000) {
+                self.check(g, &e.path());
+            }
+        }
         compare(g, system::quick(&self.system));
+        accounts(g, &self.system.root);
+        administrators(g, &self.system.root);
         true
     }
 
@@ -141,6 +150,8 @@ impl Spots {
 
     /// Looks at one program, such as one that was just started.
     pub fn check(&mut self, g: &mut Guard, path: &Path) {
+        // A program can be reached over a link, such as `/usr/sbin` where it is `/usr/bin`.
+        let path = &fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if let Some(s) = fs::symlink_metadata(path).ok().and_then(|m| Special::read(path, &m))
             // This is only read for the few programs with extra rights.
             && !Skip::new(&self.system.home).covers(path)
@@ -157,7 +168,7 @@ impl Spots {
         }
         // Until the first round is over, all of it was there before.
         if g.log.memory.get("watched", "special").is_some() {
-            if Path::new("/var/lib/pacman/db.lck").exists() {
+            if packages_busy() {
                 if !self.waiting.contains(&s.path) {
                     self.waiting.push(s.path.clone());
                 }
@@ -170,6 +181,44 @@ impl Spots {
             }
         }
         g.log.memory.set("special", &name, &print);
+    }
+}
+
+/// Tells of a new account that someone can log in to. Services get accounts without a shell.
+fn accounts(g: &mut Guard, root: &Path) {
+    let first = g.first_look("accounts");
+    let Ok(passwd) = fs::read_to_string(root.join("etc/passwd")) else { return };
+    for line in passwd.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        let [name, .., shell] = fields[..] else { continue };
+        if !shell.ends_with("sh") || shell.ends_with("nologin") || g.log.memory.get("account", name).is_some() {
+            continue;
+        }
+        if first || g.report_again(SPOTS, format!("a new account that can log in: {name}")) {
+            g.log.memory.set("account", name, "known");
+        }
+    }
+}
+
+/// Tells of a user who is new among those that may become root.
+fn administrators(g: &mut Guard, root: &Path) {
+    let first = g.first_look("administrators");
+    let Ok(groups) = fs::read_to_string(root.join("etc/group")) else { return };
+    let mut now = HashSet::new();
+    for line in groups.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        let [group @ ("sudo" | "wheel"), _, _, members] = fields[..] else { continue };
+        for member in members.split(',').filter(|m| !m.is_empty()) {
+            let key = format!("{group} {member}");
+            let told = first || g.log.memory.get("admin", &key).is_some() || g.report_again(SPOTS, format!("{member} was added to the group {group}, which can become root"));
+            if told {
+                g.log.memory.set("admin", &key, "known");
+            }
+            now.insert(key);
+        }
+    }
+    for gone in g.log.memory.names("admin").iter().filter(|k| !now.contains(*k)) {
+        g.log.memory.remove("admin", gone);
     }
 }
 

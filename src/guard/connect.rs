@@ -6,11 +6,11 @@
 
 use super::Guard;
 use super::cause::Suspect;
-use super::programs::{is_build, oddity, space, without_numbers};
+use super::programs::{self, is_build, oddity, space, without_numbers};
 use super::{built, ways};
 use super::startup::{Owned, owner};
 use crate::kernel::bpf::{Reader, open_map};
-use crate::net::{PEER_KEY, PEER_VALUE, PEERS, peer_pin};
+use crate::net::{APP_KEY, APP_VALUE, APPS, PEER_KEY, PEER_VALUE, PEERS, app_pin, peer_pin};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -19,7 +19,7 @@ use std::path::Path;
 pub const CHECK: &str = "Connections";
 
 /// Asking the package manager takes a while, so only a few programs get their turn per look.
-const PER_LOOK: usize = 5;
+const PER_LOOK: usize = 2;
 /// Seconds of watching during which programs are only remembered. By then most of those in use
 /// have been seen. Time that the computer is off doesn't count.
 const LEARNING: i64 = 8 * 3600;
@@ -74,6 +74,43 @@ pub fn sees(dir: &Path) -> bool {
     open_map(&peer_pin(dir)).is_ok()
 }
 
+/// The parents of each process that used the network, as noted while it did.
+fn parents(dir: &Path) -> HashMap<Process, ([i32; 4], String)> {
+    let mut all = HashMap::new();
+    if let Ok(table) = open_map(&app_pin(dir)) {
+        let _ = Reader::<APP_KEY, APP_VALUE>::new(APPS).read(&table, |k, v| {
+            let pid = i32::from_ne_bytes(*k.first_chunk().unwrap_or(&[0; 4]));
+            let start = u64::from_ne_bytes(*k[8..].first_chunk().unwrap_or(&[0; 8]));
+            let above = std::array::from_fn(|i| i32::from_ne_bytes(*v[16 + 4 * i..].first_chunk().unwrap_or(&[0; 4])));
+            let comm = String::from_utf8_lossy(v[32..].split(|b| *b == 0).next().unwrap_or_default()).into_owned();
+            all.insert((pid, start), (above, comm));
+        });
+    }
+    all
+}
+
+/// Who talks to the internet: each process, one address, and the processes above it.
+pub(super) fn talkers(dir: &Path) -> Vec<(i32, SocketAddr, [i32; 4])> {
+    let Ok(table) = open_map(&peer_pin(dir)) else { return Vec::new() };
+    let above = parents(dir);
+    let mut all = HashMap::new();
+    let _ = Reader::<PEER_KEY, PEER_VALUE>::new(PEERS).read(&table, |k, _| {
+        let (process, addr, port, incoming) = peer(k);
+        if !incoming && is_far(addr) {
+            all.entry(process).or_insert(SocketAddr::from((addr, port)));
+        }
+    });
+    all.into_iter().map(|(p, to)| (p.0, to, above.get(&p).map(|a| a.0).unwrap_or_default())).collect()
+}
+
+/// What an entry of the table of peers says.
+fn peer(k: &[u8; PEER_KEY]) -> (Process, IpAddr, u16, bool) {
+    let pid = i32::from_ne_bytes(*k.first_chunk().unwrap_or(&[0; 4]));
+    let start = u64::from_ne_bytes(*k[8..].first_chunk().unwrap_or(&[0; 8]));
+    let addr = Ipv6Addr::from(*k[16..].first_chunk::<16>().unwrap_or(&[0; 16])).to_canonical();
+    ((pid, start), addr, u16::from_ne_bytes([k[4], k[5]]), k[7] != 0)
+}
+
 /// Programs in containers come from an image, which the package manager knows nothing about.
 fn in_container(pid: i32) -> bool {
     if let (Some(own), Some(its)) = (space("self"), space(&pid.to_string())) {
@@ -102,7 +139,7 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-fn is_interpreter(path: &str) -> bool {
+pub(super) fn is_interpreter(path: &str) -> bool {
     let name = file_name(path);
     INTERPRETERS.iter().any(|i| name.strip_prefix(i).is_some_and(|r| r.chars().all(|c| c.is_ascii_digit() || c == '.')))
 }
@@ -114,7 +151,7 @@ fn is_at_home(path: &str) -> bool {
 
 /// The script that an interpreter was given, as far as it is a file. Nothing else of what it was
 /// started with is kept.
-fn script_of(pid: i32) -> Option<String> {
+pub(super) fn script_of(pid: i32) -> Option<String> {
     let text = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     let args = text.split(|b| *b == 0).skip(1).map(|a| String::from_utf8_lossy(a).into_owned());
     // Code on the command line, or a module, is no file.
@@ -214,13 +251,9 @@ impl Connections {
         // One address of each process, on the internet if there is one.
         let mut talking: HashMap<Process, (IpAddr, u16)> = HashMap::new();
         let read = Reader::<PEER_KEY, PEER_VALUE>::new(PEERS).read(&table, |k, _| {
-            let pid = i32::from_ne_bytes(*k.first_chunk().unwrap_or(&[0; 4]));
-            let start = u64::from_ne_bytes(*k[8..].first_chunk().unwrap_or(&[0; 8]));
-            let addr = Ipv6Addr::from(*k[16..].first_chunk::<16>().unwrap_or(&[0; 16])).to_canonical();
-            let port = u16::from_ne_bytes([k[4], k[5]]);
-            let incoming = k[7] != 0;
+            let (process, addr, port, incoming) = peer(k);
             if !incoming && is_other(addr) {
-                let first = talking.entry((pid, start)).or_insert((addr, port));
+                let first = talking.entry(process).or_insert((addr, port));
                 if is_far(addr) && !is_far(first.0) || is_unusual((addr, port)) && !is_unusual(*first) {
                     *first = (addr, port);
                 }
@@ -238,13 +271,22 @@ impl Connections {
             self.watched = 0;
         }
         let (mut asked, mut packages) = (0, true);
+        let mut above = None;
         for (process, to) in talking {
             // One that was judged by a usual port is looked at again for another.
             let judged = (process, is_unusual(to));
             if self.done.contains(&judged) {
                 continue;
             }
-            let Some((suspect, path)) = who(process).and_then(|s| Some((s.clone(), s.path?))) else {
+            let known = who(process).or_else(|| {
+                // A copy that a program made of itself, and that has ended, is that program.
+                let all = above.get_or_insert_with(|| parents(dir));
+                let copy = fs::metadata(format!("/proc/{}", process.0)).is_err();
+                let (above, comm) = copy.then(|| all.get(&process))??;
+                // A copy has the name of the one that made it. What ran in a container doesn't count.
+                (programs::name(above[0]) == *comm && !in_container(above[0])).then(|| who((above[0], 0)))?
+            });
+            let Some((suspect, path)) = known.and_then(|s| Some((s.clone(), s.path?))) else {
                 self.done.insert(judged);
                 continue;
             };
@@ -265,7 +307,7 @@ impl Connections {
             }
         }
         if !packages {
-            return "programs in odd places; the rest needs pacman or dpkg".into();
+            return "programs in odd places; the rest needs a package manager that Rasd knows".into();
         }
         let mut reach = "programs from no package".to_string();
         if learning {

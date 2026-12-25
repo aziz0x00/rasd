@@ -51,7 +51,11 @@ fn list(ui: &Ui, c: &mut Canvas, a: Area, ways: &Ways) {
     }
     let a = a.down(2);
     if rows.is_empty() {
-        c.put(a.x, a.y, if ways.ports.is_empty() { "None" } else { "No matches" }, t.dim);
+        if ways.ports.is_empty() {
+            c.put(a.x, a.y, "None", t.dim);
+        } else {
+            super::unmatched(ui, c, a.x, a.y, a.w);
+        }
     }
     let at = rows.iter().position(|r| *r == ui.line).unwrap_or(0);
     let from = scrolled(rows.len(), a.tall(), at);
@@ -95,7 +99,10 @@ fn traffic(ui: &Ui, c: &mut Canvas, a: Area) {
     c.hit(a.x, a.y, 7, 1, Act::Focus(LINKS));
     if ui.links.is_empty() {
         let live = ui.live.now.as_ref().is_some_and(|r| r.sys[NET_SECS] > 0);
-        let text = if !ui.all_links.is_empty() { "No matches" } else if ui.history.is_listening() { LOADING } else if live { "None" } else { "Not measured. Turn it on with rasd setup, or S" };
+        if !ui.all_links.is_empty() {
+            return super::unmatched(ui, c, a.x, a.y + 1, a.w);
+        }
+        let text = if ui.history.is_listening() { LOADING } else if live { "None" } else { "Not measured. Turn it on with rasd setup, or S" };
         c.put(a.x, a.y + 1, text, t.dim);
         return;
     }

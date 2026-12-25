@@ -133,7 +133,7 @@ class Stage:
             if exe:
                 self.link(f"{d}/exe", exe)
             self.link(f"{d}/ns/mnt", "mnt:[4026531841]")
-            swap = {4061: 210_000, 2417: 96_000}.get(pid, 0)
+            swap = {4061: 210_000, 2417: 96_000, 9341: 94_700}.get(pid, 0)
             self.put(f"{d}/status", f"Name:\t{name}\nUid:\t{user}\t{user}\t{user}\t{user}\nVmSwap:\t{swap} kB\n")
             (self.root / d / "fd").mkdir(parents=True, exist_ok=True)
             self.link(f"{d}/cwd", HOME + "/src/lantern" if p[6] else "/")
@@ -247,7 +247,9 @@ class Stage:
             self.put(f"proc/{pid}/stat", f"{pid} ({name}) {state} {parent} {pid} {pid} {tty} 0 0 0 0 0 0 {int(done * 0.88)} "
                      f"{int(done * 0.12)} 0 0 20 0 {threads} 0 {begun} {pages * 4096 * 6} {pages + 900} {tail}\n", 340)
             self.put(f"proc/{pid}/statm", f"{pages * 6} {pages + 900 * (mem > 0)} {900 * (mem > 0)} 0 0 0 0\n", 80)
-            self.put(f"proc/{pid}/smaps_rollup", f"Pss_Anon: {pages * 4} kB\n", 60)
+            shared, swapped = 900 * (mem > 0) * 4, 94_700 if pid == 9341 else 0
+            self.put(f"proc/{pid}/smaps_rollup", f"Pss_Anon: {pages * 4} kB\nShared_Clean: {shared} kB\nShared_Dirty: 0 kB\n"
+                     f"Private_Clean: 0 kB\nPrivate_Dirty: {pages * 4} kB\nSwap: {swapped} kB\n", 200)
             had = self.io.setdefault(pid, [read * 4e5, write * 9e5])
             for i, rate in enumerate((read, write)):
                 had[i] += rate * 1024 * step * max(0, wave(pid + 7 + i, t, 6) * 1.6 - 0.6)

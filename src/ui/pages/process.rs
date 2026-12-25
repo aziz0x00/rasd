@@ -3,7 +3,7 @@
 use super::*;
 use crate::net::counters::Peer;
 use crate::procfs;
-use crate::row::NET_SECS;
+use crate::row::{MEM, NET_SECS};
 use crate::time;
 use crate::ui::data::{HOUR, Task, Use};
 use crate::ui::tasks::{self, Column};
@@ -127,9 +127,13 @@ fn table(ui: &Ui, c: &mut Canvas, a: Area) -> i32 {
         } else if ui.holders.as_ref().is_some_and(|h| h.3) {
             "Needs root"
         } else {
-            "No matches"
+            ""
         };
-        c.put(a.x, y, text, t.dim);
+        if text.is_empty() {
+            super::unmatched(ui, c, a.x, y, a.w);
+        } else {
+            c.put(a.x, y, text, t.dim);
+        }
         y += 1;
     } else if all as i32 > shown {
         c.right(a.x + a.w, y, &format!("{}/{all}", ui.row + 1), t.faint);
@@ -375,7 +379,7 @@ fn week(ui: &Ui, c: &mut Canvas, a: Area, u: &Use, k: usize) {
     let which = (k == NET) as usize;
     let of = |i: usize| {
         let secs = usage.week_secs.get(i).map_or(0.0, |s| s[which]);
-        (secs > 0.0).then(|| u.week.get(i).map_or(0.0, |w| w[k]) / secs)
+        (secs > 0.0).then(|| u.week.get(i).map_or(0.0, |w| f64::from(w[k])) / secs)
     };
     let high = highest((0..7 * 24).filter_map(of));
     for day in 0..7 {
@@ -406,7 +410,7 @@ fn usage_rows(a: Area) -> i32 {
 }
 
 fn fact_rows(a: Area) -> i32 {
-    if a.w >= 72 { 8 } else { 15 }
+    if a.w >= 72 { 8 } else { 13 }
 }
 
 /// Who an app talked to in the stretch being shown, or a process since that is counted.
@@ -418,8 +422,10 @@ fn connections(ui: &Ui, c: &mut Canvas, a: Area) {
     let (sent, received) = (a.x + a.w.min(78), a.x + a.w.min(78) - 13);
     if ui.links.is_empty() {
         let live = ui.live.now.as_ref().is_some_and(|r| r.sys[NET_SECS] > 0);
+        if !ui.all_links.is_empty() {
+            return super::unmatched(ui, c, a.x, a.y, a.w);
+        }
         let text = match ui.app() {
-            _ if !ui.all_links.is_empty() => "No matches",
             Some(_) if ui.history.is_listening() => LOADING,
             Some(_) if ui.usage().net_share() == 0.0 => "Not measured",
             None if !live => "Not measured",
@@ -516,8 +522,11 @@ pub fn address(ui: &Ui, c: &mut Canvas, mut a: Area, addr: IpAddr) {
     c.lit = false;
     a = a.down(1);
     if ui.links.is_empty() {
+        if !ui.all_links.is_empty() {
+            return super::unmatched(ui, c, a.x, a.y, a.w);
+        }
         let none = if ui.history.contacts(addr).is_none() { LOADING } else { "None" };
-        c.put(a.x, a.y, if ui.all_links.is_empty() { none } else { "No matches" }, t.dim);
+        c.put(a.x, a.y, none, t.dim);
         return;
     }
     let sent = a.x + a.w.min(78);
@@ -613,8 +622,6 @@ pub fn one(ui: &Ui, c: &mut Canvas, mut a: Area, pid: i32, start: u64, name: &st
     let left = [
         ("CPU", whole(task.cpu), format!("{cores:.2}/{:.0} cores", ui.cpus())),
         ("Memory", size(task.mem), whole(task.mem * 100.0 / total)),
-        ("Swap", size(task.swap), String::new()),
-        ("Shared", size(task.shared), String::new()),
         ("Virtual", bytes(s.size), String::new()),
         ("Read", speed(task.disk[0]), String::new()),
         ("Written", speed(task.disk[1]), String::new()),
@@ -643,7 +650,7 @@ pub fn one(ui: &Ui, c: &mut Canvas, mut a: Area, pid: i32, start: u64, name: &st
     if a.w >= 72 {
         list(c, a.x + half, a.y, 30, &right);
     } else {
-        list(c, a.x, a.y + 7, half, &right);
+        list(c, a.x, a.y + left.len() as i32, half, &right);
     }
     let graph_w = a.w - 40 - 34;
     if graph_w >= 20 {
@@ -664,6 +671,9 @@ pub fn one(ui: &Ui, c: &mut Canvas, mut a: Area, pid: i32, start: u64, name: &st
         c.graph(x, a.y + 1, graph_w, 6, at, |p| t.rise(fill_color(ui, t.res[0]), p));
     }
     a = a.down(fact_rows(a));
+    if task.mem > 0.0 && a.tall() >= 3 {
+        a = a.down(memory(ui, c, a, task));
+    }
     if a.tall() < 3 {
         return;
     }
@@ -742,10 +752,96 @@ pub fn one(ui: &Ui, c: &mut Canvas, mut a: Area, pid: i32, start: u64, name: &st
     }
 }
 
+/// What a process has in memory, as one bar split by who else has it, the parts named below it,
+/// and how that changed. Returns the rows it took, with a blank one after it.
+fn memory(ui: &Ui, c: &mut Canvas, a: Area, task: &Task) -> i32 {
+    let t = ui.theme;
+    // Without the right to look closely, it is only known what is backed by files or shared.
+    let (split, names, root) = match ui.inside.as_ref().and_then(|i| i.split) {
+        Some(split) => (split.map(|v| v as f64), ["own", "shared", "swapped"], ""),
+        None => (
+            [(task.mem - task.shared).max(0.0), task.shared, task.swap],
+            ["data", "files", "swapped"],
+            "own needs root",
+        ),
+    };
+    if split.iter().sum::<f64>() <= 0.0 {
+        return 0;
+    }
+    c.section(a.x, a.y, a.w, "Memory", &change(ui, task));
+    // The colors of the memory bar on Home.
+    let colors = [t.res[1], t.res[2], t.res[0]];
+    let mut y = a.y + 1;
+    // A short window must leave room for what is below.
+    if a.tall() >= 14 {
+        let mut x = a.x;
+        for (w, color) in cells(split, a.w).into_iter().zip(colors) {
+            x = c.put(x, y, &"━".repeat(w as usize), color);
+        }
+        y += 1;
+    }
+    let mut x = a.x;
+    for ((v, name), color) in split.into_iter().zip(names).zip(colors) {
+        let value = if v >= 1.0 { kib(v as u64) } else { "none".into() };
+        if x > a.x && x + len(name) + len(&value) + 1 > a.x + a.w {
+            (x, y) = (a.x, y + 1);
+        }
+        x = c.put(x, y, name, color) + 1;
+        x = c.put(x, y, &value, t.dim) + 2;
+    }
+    if !root.is_empty() {
+        if x + len(root) > a.x + a.w {
+            (x, y) = (a.x, y + 1);
+        }
+        c.put(x, y, root, t.faint);
+    }
+    y - a.y + 2
+}
+
+/// How many of `w` columns each part gets. One that isn't empty gets at least one, or it could not
+/// be seen.
+fn cells(parts: [f64; 3], w: i32) -> [i32; 3] {
+    let all: f64 = parts.iter().sum();
+    let mut cells = parts.map(|v| if v >= 1.0 { ((v / all * w as f64).round() as i32).max(1) } else { 0 });
+    // The largest makes up for the rounding.
+    let largest = (0..3).max_by(|a, b| parts[*a].total_cmp(&parts[*b])).unwrap_or(0);
+    cells[largest] += w - cells.iter().sum::<i32>();
+    cells
+}
+
+/// How what is in memory changed. History is kept by app, so an app with more processes is named.
+fn change(ui: &Ui, task: &Task) -> String {
+    let before = ui.inside.as_ref().and_then(|i| i.before);
+    let now = ui.live.now.as_ref().and_then(|r| r.apps.iter().find(|a| a.0 == task.app));
+    let (Some((then, had)), Some(now)) = (before, now) else { return String::new() };
+    let words = changed(now.1[MEM] as i64 - had as i64, ui.clock - then);
+    let others = ui.live.tasks.iter().filter(|t| t.app == task.app).count() > 1;
+    match others {
+        true if !words.is_empty() => format!("all of {} {words}", split_name(&task.app).0),
+        _ => words,
+    }
+}
+
+/// A change in KiB over some seconds, in words. Nothing if the time is too short to tell.
+fn changed(by: i64, secs: i64) -> String {
+    let time = match secs / 60 {
+        m if m < 2 => return String::new(),
+        m if m >= 55 => "the last hour".into(),
+        m => format!("{m} min"),
+    };
+    match by {
+        by if by.abs() < 1024 => format!("steady in {time}"),
+        by => format!("{} {} in {time}", if by > 0 { "up" } else { "down" }, kib(by.unsigned_abs())),
+    }
+}
+
 /// Rows of a list with the selected one marked, each drawn by `row`.
 fn rows(ui: &Ui, c: &mut Canvas, a: Area, shown: &[usize], at: usize, section: usize, row: impl Fn(&mut Canvas, usize, i32, bool)) {
     if shown.is_empty() {
-        c.put(a.x, a.y, if ui.sieve(section).is_some() { "No matches" } else { "None" }, ui.theme.dim);
+        if ui.sieve(section).is_some() {
+            return super::unmatched(ui, c, a.x, a.y, a.w);
+        }
+        c.put(a.x, a.y, "None", ui.theme.dim);
         return;
     }
     let (all, place) = (shown.len(), shown.iter().position(|i| *i == at).unwrap_or(0));
@@ -857,4 +953,23 @@ fn environment(ui: &Ui, c: &mut Canvas, a: Area) {
 /// Seconds that each column of the graph of a process stands for.
 fn tasks_per_column(w: i32) -> f64 {
     crate::ui::data::TASK_TRAIL as f64 / w.max(1) as f64
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn fills_the_bar() {
+        let of = super::cells;
+        assert_eq!(of([500.0, 250.0, 250.0], 40), [20, 10, 10]);
+        assert_eq!(of([1000.0, 1.0, 0.0], 40), [39, 1, 0]);
+        assert_eq!(of([10.0, 10.0, 10.0], 40).iter().sum::<i32>(), 40);
+    }
+
+    #[test]
+    fn tells_a_change() {
+        let of = super::changed;
+        assert_eq!(of(150 << 10, 3600), "up 150 MB in the last hour");
+        assert_eq!(of(-(2 << 10), 35 * 60), "down 2.0 MB in 35 min");
+        assert_eq!((of(100, 600), of(150 << 10, 90)), ("steady in 10 min".into(), String::new()));
+    }
 }

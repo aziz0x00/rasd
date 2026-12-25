@@ -32,7 +32,7 @@ pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
         return;
     }
     if rows.is_empty() {
-        c.put(a.x, a.y, "No matches", t.dim);
+        super::unmatched(ui, c, a.x, a.y, a.w);
         return;
     }
     let at = rows.iter().position(|r| *r == ui.line).unwrap_or(0);

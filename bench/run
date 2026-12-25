@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Measures what the guard notices, in throwaway virtual machines. See README.md next to this."""
+
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+WORK = HERE.parent / "target/bench"
+RELEASE = HERE.parent / "target/dist/rasd-x86_64-linux.tar.gz"
+USER = "sam"
+
+# Where each image comes from, and the list of checksums next to it. A * stands for the newest one.
+IMAGES = {
+    "arch": ("https://geo.mirror.pkgbuild.com/images/latest/", r"Arch-Linux-x86_64-cloudimg-[\d.]+\.qcow2", "{}.SHA256"),
+    "debian": ("https://cloud.debian.org/images/cloud/trixie/latest/", r"debian-13-generic-amd64\.qcow2", "SHA512SUMS"),
+    "ubuntu": ("https://cloud-images.ubuntu.com/releases/26.04/release/", r"ubuntu-26\.04-server-cloudimg-amd64\.img", "SHA256SUMS"),
+    "fedora": ("https://download.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/", r"Fedora-Cloud-Base-Generic-45-[\d.]+\.x86_64\.qcow2", "Fedora-Cloud-45-1.4-x86_64-CHECKSUM"),
+    "opensuse": ("https://download.opensuse.org/tumbleweed/appliances/", r"openSUSE-Tumbleweed-Minimal-VM\.x86_64-Cloud\.qcow2", "{}.sha256"),
+    "alpine": ("https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/cloud/", r"alpine-[\d.]+-x86_64-cloudinit-r\d+\.qcow2", "{}.sha512"),
+}
+
+SYSTEMS = [*IMAGES, "network"]
+
+CLOUD_CONFIG = """#cloud-config
+users:
+  - name: {user}
+    shell: {shell}
+    lock_passwd: true
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    ssh_authorized_keys: ["{key}"]
+    doas: ["permit nopass {user}"]
+# Without a network the clock is never confirmed, and some images wait for that before they let anyone in.
+bootcmd:
+  - [sh, -c, "systemctl mask --now systemd-time-wait-sync.service 2>/dev/null || true"]
+"""
+
+
+def curl(url, *options):
+    return subprocess.run(["curl", "-fsSL", "--retry", "3", *options, url], check=True, capture_output=True, text=True).stdout
+
+
+def image(system):
+    """Downloads an image once, and checks it against the list that the distribution publishes."""
+    path = WORK / "images" / f"{system}.qcow2"
+    if path.exists():
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    base, pattern, sums = IMAGES[system]
+    name = sorted(set(re.findall(pattern, curl(base))))[-1]
+    print(f"{system}: downloading {name}", flush=True)
+    part = path.with_suffix(".part")
+    curl(base + name, "-o", str(part))
+    check(part, name, curl(base + sums.format(name)))
+    part.rename(path)
+    return path
+
+
+def check(path, name, sums):
+    line = next((l for l in sums.splitlines() if name in l and re.search(r"\b[0-9a-f]{64,128}\b", l)), sums)
+    want = re.search(r"\b([0-9a-f]{128}|[0-9a-f]{64})\b", line).group(1)
+    with open(path, "rb") as f:
+        got = hashlib.file_digest(f, "sha512" if len(want) == 128 else "sha256").hexdigest()
+    if got != want:
+        sys.exit(f"{name}: the checksum is {got}, not {want}")
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Machine:
+    """One virtual machine. Its disk only holds what differs from `base`. Unless it is `online`, it
+    reaches neither the internet nor this computer: only SSH gets in."""
+
+    def __init__(self, system, disk, base, online):
+        self.system, self.disk = system, disk
+        self.port = free_port()
+        self.key = WORK / "key"
+        if not self.key.exists():
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "bench", "-f", self.key], check=True)
+        disk.unlink(missing_ok=True)
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", base, disk, "24G"], check=True)
+        net = f"user,id=n,hostfwd=tcp:127.0.0.1:{self.port}-:22" + ("" if online else ",restrict=on")
+        command = [
+            "nice", "-n", "15", "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", "4", "-m", "2560",
+            "-drive", f"file={disk},if=virtio,cache=unsafe,discard=unmap", "-netdev", net, "-device", "virtio-net-pci,netdev=n",
+            "-drive", f"file={self.seed()},format=raw,if=virtio,readonly=on",
+            "-device", "virtio-rng-pci", "-display", "none", "-serial", f"file:{WORK / system}.console",
+        ]
+        self.process = subprocess.Popen(command)
+        self.wait()
+
+    def seed(self):
+        """A small disk from which the machine gets its user and key when it first starts."""
+        self.folder = Path(tempfile.mkdtemp(dir=WORK))
+        shell = "/bin/ash" if self.system == "alpine" else "/bin/bash"
+        key = self.key.with_suffix(".pub").read_text().strip()
+        config = CLOUD_CONFIG.format(user=USER, shell=shell, key=key)
+        if self.system == "alpine":
+            # Its SSH server takes a locked account for one that nobody may use.
+            config = config.replace("lock_passwd: true", "lock_passwd: false\n    passwd: \"*\"")
+        (self.folder / "user-data").write_text(config)
+        (self.folder / "meta-data").write_text(f"instance-id: bench\nlocal-hostname: {self.system}\n")
+        iso = self.folder / "seed.iso"
+        subprocess.run(["bsdtar", "--format=iso9660", "--options", "volume-id=cidata", "-cf", iso, "-C", self.folder, "user-data", "meta-data"], check=True)
+        return iso
+
+    def ssh(self, command, **options):
+        ssh = ["ssh", "-F", "/dev/null", "-q", "-i", self.key, "-p", str(self.port), "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+               "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15", "-o", "IdentitiesOnly=yes", f"{USER}@127.0.0.1", command]
+        return subprocess.run(ssh, **options)
+
+    def wait(self):
+        end = time.monotonic() + 240
+        while self.ssh("true", stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+            if self.process.poll() is not None or time.monotonic() > end:
+                self.end()
+                sys.exit(f"{self.system}: no answer over SSH; see {WORK / self.system}.console")
+            time.sleep(1)
+
+    def put(self, *paths):
+        tar = subprocess.run(["tar", "-c", *sum((["-C", p.parent, p.name] for p in paths), [])], check=True, capture_output=True).stdout
+        self.ssh("tar -x", input=tar, check=True)
+
+    def script(self, name, log):
+        """Runs one of the scripts in `guest`, and keeps all that it says."""
+        with open(log, "ab") as out:
+            return self.ssh(f"cd guest && sh ./{name} {self.system}", stdin=subprocess.DEVNULL, stdout=out, stderr=out).returncode
+
+    def off(self):
+        self.ssh("sync; sudo poweroff || doas poweroff", stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.process.wait(60)
+        except subprocess.TimeoutExpired:
+            self.end()
+
+    def end(self):
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
+        if folder := getattr(self, "folder", None):
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+def prepared(system):
+    """An image with the tools that the tests use. Only this step needs the internet."""
+    done = WORK / f"{system}.prepared.qcow2"
+    if done.exists():
+        return done
+    part = done.with_suffix(".part")
+    print(f"{system}: installing tools", flush=True)
+    log = WORK / f"{system}.prepare.log"
+    log.unlink(missing_ok=True)
+    m = Machine(system, part, image(system), online=True)
+    try:
+        m.put(HERE / "guest")
+        if m.script("prepare.sh", log):
+            sys.exit(f"{system}: couldn't install the tools; see {log}")
+        m.off()
+    finally:
+        m.end()
+    part.rename(done)
+    return done
+
+
+def measure(system, keep):
+    base = prepared(system)
+    log = WORK / f"{system}.log"
+    log.unlink(missing_ok=True)
+    disk = WORK / f"{system}.run.qcow2"
+    m = Machine(system, disk, base, online=False)
+    try:
+        m.put(HERE / "guest", RELEASE)
+        for name in ("install.sh", "ordinary.sh", "attacks.sh"):
+            print(f"{system}: {name}", flush=True)
+            if m.script(name, log):
+                print(f"{system}: {name} didn't end well; see {log}", flush=True)
+        results = m.ssh("cat results", stdout=subprocess.PIPE).stdout
+        (WORK / f"{system}.tsv").write_bytes(results)
+        if keep:
+            print(f"{system}: ssh -i {m.key} -p {m.port} {USER}@127.0.0.1, then press enter here to throw it away", flush=True)
+            input()
+    finally:
+        m.end()
+        disk.unlink(missing_ok=True)
+
+
+def network():
+    """The network is simulated by the tests of the project, without a virtual machine."""
+    print("network: cargo test", flush=True)
+    command = ["nice", "cargo", "test", "-q", "--test", "network", "--", "--nocapture"]
+    out = subprocess.run(command, cwd=HERE.parent, capture_output=True, text=True)
+    (WORK / "network.log").write_text(out.stdout + out.stderr)
+    found = [l for l in out.stdout.splitlines() if re.match(r"(attack|ordinary)\t", l) and l.count("\t") >= 3]
+    (WORK / "network.tsv").write_text("".join(l + "\t" * (4 - l.count("\t")) + "\n" for l in found))
+
+
+def lines(system):
+    path = WORK / f"{system}.tsv"
+    text = path.read_text(errors="replace") if path.exists() else ""
+    return [l.split("\t") for l in text.splitlines() if l.count("\t") == 4]
+
+
+def report(systems):
+    """One line for each system, and then one for each case that didn't go as it should."""
+    print(f"\n{'':10}{'caught':>8}{'noted':>8}{'missed':>8}{'median':>8}{'slowest':>9}{'false alarms':>14}")
+    for system in systems:
+        all = lines(system)
+        of = lambda result: [l for l in all if l[2] == result]
+        times = sorted(float(l[3]) for l in of("caught"))
+        median, slowest = (f"{times[len(times) // 2]:.0f} s", f"{times[-1]:.0f} s") if times else ("", "")
+        print(f"{system:10}{len(of('caught')):8}{len(of('noted')):8}{len(of('missed')):8}{median:>8}{slowest:>9}{len(of('wrong')):14}")
+    for result, title in (("missed", "Missed"), ("noted", "Only in the quiet list"), ("wrong", "False alarms"), ("skipped", "Couldn't be tried")):
+        where = {}
+        for system in systems:
+            for _, name, r, _, text in lines(system):
+                if r == result:
+                    where.setdefault((name, text if result == "wrong" else ""), []).append(system)
+        if where:
+            print(f"\n{title}")
+            for (name, text), at in sorted(where.items()):
+                at = "everywhere" if len(at) == len(systems) > 1 else ", ".join(at)
+                print(f"  {name} ({at})" + (f": {text}" if text else ""))
+
+
+def techniques(systems):
+    """How it went for each technique of MITRE ATT&CK, which the names of the cases end with."""
+    found = {}
+    for system in systems:
+        for kind, name, result, _, _ in lines(system):
+            if kind == "attack" and (m := re.search(r"\[(T[\d.]+)\]$", name)) and result in ("caught", "noted", "missed"):
+                found.setdefault(m[1], []).append(result)
+    print(f"\n{'':10}{'caught':>8}{'noted':>8}{'missed':>8}")
+    for technique, results in sorted(found.items()):
+        print(f"{technique:10}" + "".join(f"{results.count(r):8}" for r in ("caught", "noted", "missed")))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("systems", nargs="*", metavar="system", help=f"any of {', '.join(SYSTEMS)}; all without one")
+    p.add_argument("--report", action="store_true", help="only show the last results again")
+    p.add_argument("--techniques", action="store_true", help="only show the last results by ATT&CK technique")
+    p.add_argument("--keep", action="store_true", help="wait before throwing a machine away, to look around in it")
+    a = p.parse_args()
+    systems = a.systems or SYSTEMS
+    if unknown := set(systems) - set(SYSTEMS):
+        p.error(f"unknown system: {', '.join(unknown)}")
+    if a.techniques:
+        return techniques(systems)
+    if not a.report:
+        if set(systems) & set(IMAGES) and not RELEASE.exists():
+            p.error("build it first: sh contrib/release.sh")
+        WORK.mkdir(parents=True, exist_ok=True)
+        for system in systems:
+            network() if system == "network" else measure(system, a.keep)
+    report(systems)
+
+
+if __name__ == "__main__":
+    main()

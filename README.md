@@ -47,7 +47,9 @@ or `S` inside Rasd, asks about one part at a time:
 | Programs | `rasd` works in any folder | no |
 | History and alerts | a small recorder, which also runs the guard | no |
 | First scan | the weak spots and odd things that are there already | no |
-| Network per app | who sends and receives what, and every program that starts | yes |
+| Network per app | who sends and receives what, every program that starts, and who reads your keys | yes |
+| Bait files | two fake keys that give away whoever looks for keys | no |
+| Hard to stop | the guard runs as a service that only root can stop | yes |
 | Names of hosts | `github.com` next to its address | yes |
 | Downloaded scripts | a `curl … \| bash` that does what malware does is stopped | yes |
 
@@ -66,7 +68,7 @@ all keys. For scripts, `rasd now`, `rasd net`, `rasd exposed` and others print p
   <img src="docs/pictures/how-light.svg" width="100%" alt="The recorder reads /proc, /sys and the counters that rasd-setup leaves in the kernel, and writes files in your home. The rasd command shows the present from Linux and the past from those files.">
 </picture>
 
-- **Cost.** The recorder takes about 5 MB of memory and 1% of one thread. Twenty years of history take about 70 MB.
+- **Cost.** The recorder takes about 4 MB of memory and 1% of one thread. Twenty years of history take about 70 MB.
 - **Privacy.** The history stays on your computer, readable only by you. Command arguments and the contents of traffic are never
   stored. Rasd goes online only to ask the AUR about your AUR packages, and you can [turn that off](docs/guard.md#settings).
 

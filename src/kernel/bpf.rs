@@ -53,6 +53,7 @@ impl Attr {
     }
 }
 
+const HASH: u32 = 1;
 const ARRAY: u32 = 2;
 const LRU_HASH: u32 = 9;
 const SK_STORAGE: u32 = 24;
@@ -65,6 +66,26 @@ pub fn create_table(name: &str, key: usize, value: usize, entries: u32) -> io::R
     let attr = Attr::new().u32(0, LRU_HASH).u32(4, key as u32).u32(8, value as u32);
     // SAFETY: there are no pointers.
     unsafe { attr.u32(12, entries).u32(16, READ_ONLY).name(28, name).open(0) }
+}
+
+/// Creates a table that only programs in the kernel use, and that nothing is pinned to. One that
+/// is full drops what was used least recently if `forgets`.
+pub fn create_private_table(name: &str, key: usize, value: usize, entries: u32, forgets: bool) -> io::Result<OwnedFd> {
+    let kind = if forgets { LRU_HASH } else { HASH };
+    let attr = Attr::new().u32(0, kind).u32(4, key as u32).u32(8, value as u32);
+    // SAFETY: there are no pointers.
+    unsafe { attr.u32(12, entries).name(28, name).open(0) }
+}
+
+/// Puts one value into a table, and then lets nobody change it from outside.
+pub fn fill(map: &OwnedFd, entries: &[(&[u8], u32)]) -> io::Result<()> {
+    for (key, value) in entries {
+        let mut attr = Attr::new().fd(0, map).pointer(8, key.as_ptr()).pointer(16, &raw const *value);
+        // SAFETY: the caller made the table with keys of this length and values of four bytes.
+        unsafe { attr.call(2)? };
+    }
+    // SAFETY: there are no pointers.
+    unsafe { Attr::new().fd(0, map).call(22).map(drop) }
 }
 
 /// Creates a fixed row of values, found by their position.
@@ -174,7 +195,10 @@ pub struct Reader<const K: usize, const V: usize> {
 }
 
 impl<const K: usize, const V: usize> Reader<K, V> {
+    /// For a table of up to `entries`, which is read a part at a time.
     pub fn new(entries: usize) -> Self {
+        // Far more than the kernel keeps together, which has to fit in one part.
+        let entries = entries.min(256);
         Reader { keys: vec![[0; K]; entries], values: vec![[0; V]; entries] }
     }
 

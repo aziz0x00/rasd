@@ -157,6 +157,7 @@ fn highest(values: impl Iterator<Item = f64>) -> f64 {
 fn header(ui: &Ui, c: &mut Canvas) {
     let t = ui.theme;
     let mut x = c.bold(2, 1, "rasd", t.strong) + 1;
+    c.hit(1, 0, x - 1, 3, Act::Name);
     let (new, serious) = ui.alerts.news();
     for (i, (view, name)) in VIEWS.iter().enumerate() {
         let on = *view == ui.view;
@@ -186,7 +187,7 @@ fn header(ui: &Ui, c: &mut Canvas) {
 fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
     let t = ui.theme;
     if ui.mode == Mode::Filter {
-        hints(c, c.w - 2, y, &[("enter", "keep"), ("esc", "clear")]);
+        hints(c, c.w - 2, y, &[("↑↓", "move"), ("enter", "keep"), ("esc", "clear")]);
         return;
     }
     let mut from = 2;
@@ -382,8 +383,8 @@ fn hint(ui: &Ui, section: usize) -> &'static str {
     }
 }
 
-/// The line over a list. With a filter, that takes the place of the note, next to how many rows
-/// it leaves. Returns whether there is one.
+/// The line over a list. With a filter, a search field takes the place of the note, followed by how
+/// many rows it leaves. Returns whether there is one.
 fn title(ui: &Ui, c: &mut Canvas, a: Area, section: usize, name: &str, note: &str, (shown, all): (usize, usize)) -> bool {
     let t = ui.theme;
     let typing = ui.mode == Mode::Filter && ui.sifted().is_some_and(|s| s.0 == section);
@@ -394,20 +395,36 @@ fn title(ui: &Ui, c: &mut Canvas, a: Area, section: usize, name: &str, note: &st
     c.wipe(a.x, a.y, a.w, 1, t.back);
     let count = format!("{shown} of {all}");
     let x = c.bold(a.x, a.y, name, if c.lit || typing { t.res[0] } else { t.strong }) + 2;
-    let x = c.bold(x, a.y, "/", t.res[0]) + 1;
-    let room = (a.x + a.w - x - len(&count) - 2).max(3);
-    let end = if typing {
-        let skip = (len(&ui.input) - room + 1).max(0) as usize;
-        let end = c.bold(x, a.y, &ui.input.chars().skip(skip).collect::<String>(), t.strong);
-        c.put(end, a.y, "█", t.res[0]);
-        let hint = if ui.input.is_empty() { cut(hint(ui, section), room - 2) } else { String::new() };
-        if hint.is_empty() { end + 1 } else { c.put(end + 2, a.y, &hint, t.faint) }
+    // While typing the field is wide, so that it is easy to find. Afterwards it closes around the
+    // words, with a cross that clears it.
+    let text = if typing { &ui.input } else { &ui.filter };
+    let most = (a.x + a.w - x - len(&count) - 3).max(8);
+    let w = (len(text) + if typing { 5 } else { 7 }).max(if typing { FIELD } else { 0 }).min(most);
+    c.fill(x, a.y, w, 1, if typing { t.pick } else { t.band });
+    let at = c.bold(x + 1, a.y, "/", t.res[0]) + 1;
+    if typing {
+        field(ui, c, at, a.y, x + w - 1 - at, hint(ui, section));
     } else {
-        c.bold(x, a.y, &cut(&ui.filter, room), t.strong)
-    };
-    c.put(end + 1, a.y, &"─".repeat((a.x + a.w - len(&count) - end - 2).max(0) as usize), t.rule);
-    c.right(a.x + a.w, a.y, &count, if shown == 0 { t.past } else { t.dim });
+        c.bold(at, a.y, &cut(text, x + w - 4 - at), t.strong);
+        c.put(x + w - 2, a.y, "×", t.dim);
+        c.hit(x + w - 3, a.y, 3, 1, Act::Press(Key::Esc));
+    }
+    let end = c.put(x + w + 2, a.y, &count, if shown == 0 { t.past } else { t.dim }) + 1;
+    c.put(end, a.y, &"─".repeat((a.x + a.w - end).max(0) as usize), t.rule);
     true
+}
+/// How wide the search field is while typing.
+const FIELD: i32 = 32;
+
+/// In place of the rows, when the filter leaves none.
+fn unmatched(ui: &Ui, c: &mut Canvas, x: i32, y: i32, w: i32) {
+    let t = ui.theme;
+    let end = c.put(x, y, &cut("No matches for ", w), t.dim);
+    let end = c.bold(end, y, &cut(&ui.filter, x + w - end), t.strong) + 3;
+    if x + w - end >= 9 {
+        hints(c, end + 9, y, &[("esc", "clear")]);
+        c.hit(end, y, 9, 1, Act::Press(Key::Esc));
+    }
 }
 
 /// Marks in the rows of a list what its filter looks for, between two columns.
@@ -473,9 +490,10 @@ fn edges(c: &mut Canvas, a: Area, all: usize, from: usize, at: usize) {
 
 /// What to say when there is nothing to show.
 fn nothing(ui: &Ui, c: &mut Canvas, x: i32, y: i32, w: i32) {
-    let text = if !ui.filter.is_empty() {
-        "No matches"
-    } else if ui.view != View::History {
+    if !ui.filter.is_empty() {
+        return unmatched(ui, c, x, y, w);
+    }
+    let text = if ui.view != View::History {
         LOADING
     } else if ui.history.first().is_none() {
         if ui.history.recording { "No history yet" } else { "No history. Turn it on with rasd setup, or S" }

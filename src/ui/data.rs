@@ -440,8 +440,9 @@ pub struct Use {
     pub sent: f64,
     pub cpu_peak: f64,
     pub mem_peak: f64,
-    pub strip: Vec<Uses>,
-    pub week: Vec<Uses>,
+    /// In half the precision, as there are hundreds of these for each app, and they are only drawn.
+    pub strip: Vec<[f32; 4]>,
+    pub week: Vec<[f32; 4]>,
 }
 
 impl Use {
@@ -453,8 +454,9 @@ impl Use {
         self.secs += secs;
         let net = if u[NET].is_nan() { 0.0 } else { u[NET] };
         let sums = [u[0] * secs, u[1] * secs, u[2], net];
-        for to in [&mut self.sum, &mut self.strip[at.0], &mut self.week[at.1]] {
-            (0..4).for_each(|k| to[k] += sums[k]);
+        (0..4).for_each(|k| self.sum[k] += sums[k]);
+        for to in [&mut self.strip[at.0], &mut self.week[at.1]] {
+            (0..4).for_each(|k| to[k] += sums[k] as f32);
         }
     }
 }

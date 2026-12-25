@@ -20,6 +20,18 @@ shows. Signs that come together, and strong ones, are alerts.
 - **Programs** that run from memory or a deleted file, or that hide twice. One that only runs from a temporary or hidden
   folder is noted. It is an alert if it also runs as root, was started by an installer such as `npm` or a Cargo build
   script, or goes on the network, itself or through a program that it starts.
+- **Keys and passwords.** SSH and cloud keys, sign-in tokens, browser logins, password stores,
+  wallets, `/etc/shadow` and `.env` files being read. The programs that use them, such as `ssh` with
+  your SSH keys or your browser with its logins, are left out. It learns for eight hours of use who else
+  reads them here. After that one such read is noted, and it is an alert if the same program also
+  talks to the internet, or reads a second kind, or if it runs from a temporary folder or an installer
+  such as `npm` started it. Reading an `.env` file only counts in the last two cases. Keys of one kind
+  that only tools such as `tar` or `rsync` read, and then talking to the internet, is noted: backups do that.
+- **Bait files.** Two fake keys that open nothing, if you put them there with `rasd bait on`. A program
+  that reads one is told of at once.
+- **Looking around.** Eight or more commands such as `id`, `ss`, `getcap` and `crontab` within two minutes
+  are noted. It is an alert if the same program also read keys, or came from an odd place, an installer
+  or over SSH.
 - **Startup.** New or changed services, scheduled jobs, shell startup files and login keys,
   unless an installed package put them there.
 - **Connections.** The first time that a program which no package installed reaches the internet. One that was compiled
@@ -37,9 +49,10 @@ shows. Signs that come together, and strong ones, are alerts.
   takes over the router's or a local DNS server's address. Also a port scan of this computer or by a
   program on it, and a first login from another computer.
 - **USB devices** that were never plugged in before, and which of them act as a keyboard.
-- **Packages.** Scripts that crates, gems, npm and pacman packages run while they are built or
-  installed, if they download, unpack hidden code or name files with keys. Also what Python runs
-  at each start.
+- **Packages.** Scripts that crates, gems, npm and the system's packages (pacman, dpkg, rpm) run while
+  they are built or installed, if they download, unpack hidden code or name files with keys. An npm
+  update that brings an install script where there was none. Also what Python runs at each start.
+- **Settings** of yours that change where packages come from, or what git, Cargo and SSH run.
 - **Projects** you work in: what VS Code starts when it opens the folder, git hooks and `.envrc`.
 - **AI tools.** New commands and MCP servers in the settings of Claude Code, Codex, Cursor and
   Gemini. In a project, those that turn up without a commit.
@@ -48,11 +61,53 @@ shows. Signs that come together, and strong ones, are alerts.
 - **Containers** that Docker makes with power over the computer, such as its files or its socket.
 - **Kernel modules** that aren't among those installed for your kernel, or that no package brought.
 - **Firmware** whose version changed.
-- **Weak spots.** New accounts and groups that amount to root, sudo and polkit rules, and login modules.
+- **Weak spots.** New accounts that can log in, new administrators, groups that amount to root, sudo and
+  polkit rules, and login modules.
 - **Root programs.** New SUID and SGID programs and capabilities, which give root's rights to whoever starts them. It
   goes through the whole disk slowly, once a day.
 - **Hidden processes** that run but are missing from the system's process list.
+- **Itself.** That it was killed or switched off, that its list of alerts or its program was changed,
+  that its part in the kernel was turned off, and programs posing as parts of the kernel.
 - **Disks** that stop answering for a while, which can look like a frozen computer.
+
+## Passing alerts to your agent
+
+An AI agent can look at each alert and say whether it is harmful and what to do. `rasd setup` asks
+once, and suggests the one that you used last. To choose or change it later:
+
+```sh
+rasd agent                    # what is chosen, and what is installed
+rasd agent claude             # a new session for each alert
+rasd agent claude <session>   # or add to a session that you have
+rasd agent run ~/bin/tell-me  # a program of your own
+rasd agent off
+```
+
+Each asks for your password once, and takes effect at once. The answers are kept in
+`~/.local/state/rasd/agent.log`, and a notification says when one is there.
+
+Alerts hold names and commands that an attacker may have chosen, and an agent that reads them can be
+talked into things. So each is started with as few rights as its command line allows:
+
+| Agent | May |
+|---|---|
+| Claude Code, OpenCode, pi | read and search files |
+| Codex | read, and run commands in a sandbox that can't write or go online |
+| Gemini | plan: read, without changing or fetching. Not tried on a signed-in setup |
+| Crush | anything: it can't be limited, so it is never suggested |
+| A program of your own | anything |
+
+With a session, the alert becomes part of it, and is still there when you work in it later with your
+usual rights. A session that is open in a terminal doesn't show what was added until you resume it.
+
+Rasd waits 20 seconds, so that one attack is one run, and runs at most once in ten minutes and 24
+times a day, with up to 20 alerts each. A run is ended after 15 minutes. Alerts that the run's own
+programs raise don't start it again. Alerts found while the recorder was not running aren't passed
+on, and the quiet list never is.
+
+A program of your own gets the numbers of the alerts as arguments, and what Rasd knows about them on
+its standard input. `rasd alerts 42` shows the same, so you can also just tell any agent to check
+alert 42. Keep such a program where only root writes, or malware could change what it does.
 
 ## What was there already
 
@@ -74,6 +129,13 @@ A clean scan isn't proof of a clean system. Malware with root can hide from it.
 
 ## What it can't do
 
+- Of the files being read, it only sees keys, passwords, sign-ins and bait files. A program that
+  copies your documents, or anything else of yours, is not noticed by what it reads.
+- A connection over which nothing was sent isn't seen.
+- System programs used as intended, such as `curl` sending a file, look like ordinary use.
+- What only root can read, such as root's SSH keys and shell files, is not watched. A changed system
+  program is found by `rasd audit`, not by the guard. Firewall rules aren't watched.
+- A package with a name that looks like a known one is not told from any other.
 - It tells, and never blocks. If you confirm a build without looking, the warning may come too
   late. Packages of programming languages are read after they arrive, when their scripts may have
   run already.
@@ -83,7 +145,12 @@ A clean scan isn't proof of a clean system. Malware with root can hide from it.
   simulated network that needs no root.
 - What is already there when it first runs counts as known. `rasd audit` looks at that.
 - Without [`rasd-setup`](../README.md#install), it looks once a second. So it misses programs that end sooner and
-  all connections, and can't tell where other users' programs, including root's, run from.
+  all connections, can't tell where other users' programs, including root's, run from, and doesn't see
+  any file being read.
+- Keys are told apart by the names of files and folders. A key with another name outside `.ssh` isn't seen,
+  nor one that was copied elsewhere first and read from there, nor what a running agent or browser hands
+  out. A program that takes the name of one that may read them, and lies where packages put programs,
+  passes. It tells after the file was read, not before.
 - A port is told of once per program, and only if it stays open for five seconds. Left out are ports that
   only this computer can reach, ports that only hear group messages, such as mDNS, and UDP ports from the
   range that the kernel picks from, which includes WireGuard's usual 51820. `rasd exposed` lists them all.
@@ -96,11 +163,11 @@ A clean scan isn't proof of a clean system. Malware with root can hide from it.
 - Who compiled a program can be forged: someone who runs a linker while writing their own program gets it noted
   instead of told. A file made by someone else while you are compiling can pass too. Signs other than the first
   connection still count.
-- A program in a temporary folder that forks and has the copy talk and exit before the next look isn't seen connecting.
 - What Go, Cargo and makepkg build and run in `/tmp` is left out, going by their names.
 - Build scripts are read, not run. Someone who tries can disguise a download from it.
 - Malware with root can hide from it, and malware with your rights can stop it or edit its list.
-  Findings also go to the system journal, which only root can change.
+  Findings also go to the system journal, which only root can change. `rasd setup` can make it a system
+  service that only root can stop, which starts again if it is killed or frozen.
 
 ## Settings
 
@@ -110,9 +177,11 @@ can't excuse itself. `*` stands for any part of a name:
 ```
 allow /tmp/my-build-*
 aur off
+agent claude /home/you/.local/bin/claude
 ```
 
-`allow` lets programs in a folder run and connect without a warning. `aur off` stops Rasd from asking
+`allow` lets programs in a folder run and connect without a warning. `agent` and
+`on-alert` are what [`rasd agent`](#passing-alerts-to-your-agent) writes. `aur off` stops Rasd from asking
 aur.archlinux.org who maintains your packages. Otherwise it asks about all of your AUR packages once,
 when it first runs, and from then on only about those that yay or paru are updating. A package that
 you install later is known from its first update on.

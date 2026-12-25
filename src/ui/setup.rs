@@ -46,6 +46,8 @@ struct Screen {
     done: Vec<Done>,
     /// What is being done right now.
     busy: Option<usize>,
+    /// Which of the installed agents is offered.
+    agent: usize,
     config: Config,
     /// Where that is kept.
     path: Option<PathBuf>,
@@ -142,7 +144,7 @@ impl Screen {
 
     fn with(place: Place, parts: Vec<Part>, config: Config, path: Option<PathBuf>, inside: bool) -> Self {
         let wishes = vec![None; parts.len()];
-        let mut s = Screen { place, parts, wishes, page: Page::Choices, pick: 0, single: false, done: Vec::new(), busy: None, config, path, inside };
+        let mut s = Screen { place, parts, wishes, page: Page::Choices, pick: 0, single: false, done: Vec::new(), busy: None, agent: 0, config, path, inside };
         // Who comes back sees how things are, and picks what to change.
         let new = s.parts.iter().all(|p| p.state != State::On) && s.config.setup != "done";
         match s.next(0).filter(|_| new) {
@@ -189,7 +191,14 @@ impl Screen {
     /// What will change.
     fn changes(&self) -> Vec<(usize, bool)> {
         let wish = |i: usize| self.wishes[i].filter(|on| self.blocked(i).is_none() && *on != self.parts[i].is_on());
-        (0..self.parts.len()).filter_map(|i| Some((i, wish(i)?))).collect()
+        let all: Vec<(usize, bool)> = (0..self.parts.len()).filter_map(|i| Some((i, wish(i)?))).collect();
+        let ids: Vec<(&str, bool)> = all.iter().map(|c| (self.parts[c.0].id, c.1)).collect();
+        all.into_iter().filter(|c| !(c.1 && setup::covered(self.parts[c.0].id, ids.iter().copied()))).collect()
+    }
+
+    /// Whether a part has more than one agent to offer.
+    fn others(&self, i: usize) -> bool {
+        self.parts[i].id == "agent" && self.blocked(i).is_none() && self.place.agent_count() > 1
     }
 
     fn needs_root(&self) -> bool {
@@ -241,6 +250,12 @@ impl Screen {
                     Key::Char('y' | 'Y') if !blocked => self.answer(i, true),
                     Key::Char('n' | 'N') if !blocked => self.answer(i, false),
                     Key::Enter => self.answer(i, self.pick == 0),
+                    Key::Char('o') if self.others(i) => {
+                        self.agent = (self.agent + 1) % self.place.agent_count();
+                        self.parts[i] = self.place.agent(self.agent);
+                        self.wishes[i] = None;
+                        self.ask(i);
+                    }
                     _ if side => self.pick = 1 - self.pick,
                     Key::Esc | Key::Backspace if self.single => self.choices(),
                     Key::Esc | Key::Backspace => match (0..i).rev().find(|i| self.blocked(*i).is_none()) {
@@ -321,6 +336,7 @@ impl Screen {
         self.done.sort_by_key(|d| d.0);
         self.busy = None;
         self.parts = self.place.parts();
+        self.agent = 0;
         self.wishes = vec![None; self.parts.len()];
         let on = self.parts.iter().any(|p| p.id == "recorder" && p.is_on());
         let failed = self.done.iter().any(|d| self.parts[d.0].id == "recorder" && d.2.is_err());
@@ -469,7 +485,10 @@ impl Screen {
         }
         let (yes, no) = if p.is_on() { ("Yes, keep it on", "No, turn it off") } else { ("Yes", "No") };
         let next = button(c, x, buttons, yes, self.pick == 0, Key::Char('y'));
-        button(c, next, buttons, no, self.pick == 1, Key::Char('n'));
+        let next = button(c, next, buttons, no, self.pick == 1, Key::Char('n'));
+        if self.others(i) {
+            button(c, next, buttons, "o  Another agent", false, Key::Char('o'));
+        }
     }
 
     fn overview(&self, c: &mut Canvas) {

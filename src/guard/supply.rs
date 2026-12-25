@@ -15,17 +15,21 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 pub const PACKAGES: &str = "Packages";
 pub const PROJECTS: &str = "Projects";
 pub const TOOLS: &str = "AI tools";
 pub const EXTENSIONS: &str = "Extensions";
+pub const SETTINGS_CHECK: &str = "Settings";
 
 const MAX_FILE: u64 = 1 << 20;
 /// The code of an extension is often one large file.
 const MAX_CODE: u64 = 16 << 20;
 /// Projects looked after at a time. The one used longest ago goes first.
 const MAX_PROJECTS: usize = 64;
+/// Python environments looked after, besides those in the usual places.
+const MAX_VENVS: usize = 200;
 /// Seconds between looks at one project, and at what lies in the home folder.
 const PROJECT_EVERY: f64 = 5.0;
 /// A folder of packages is read again after this, since a package may have been half unpacked.
@@ -79,6 +83,8 @@ pub struct Supply {
     root: PathBuf,
     projects: HashMap<PathBuf, Project>,
     stamps: HashMap<PathBuf, u64>,
+    /// Python environments that something ran from since the last look.
+    venvs: BTreeSet<PathBuf>,
     /// Folders to read again, and when.
     again: HashMap<PathBuf, f64>,
     read_much: bool,
@@ -95,6 +101,7 @@ impl Supply {
 
     /// Notes which project a new process works in.
     pub fn saw(&mut self, pid: i32) {
+        self.venvs.extend(venv_of(pid));
         let Ok(dir) = fs::read_link(format!("/proc/{pid}/cwd")) else { return };
         // The home folder itself can be under version control, for its settings.
         let mut above = dir.ancestors().take_while(|d| *d != self.home && d.parent().is_some());
@@ -119,7 +126,14 @@ impl Supply {
             let last = g.log.memory.get("state", "supply").and_then(|t| t.parse().ok());
             self.since = last.unwrap_or_else(time::now).min(time::now());
         }
+        for venv in std::mem::take(&mut self.venvs) {
+            if g.log.memory.names("venv").len() < MAX_VENVS {
+                g.log.memory.set("venv", &venv.to_string_lossy(), "used");
+            }
+        }
         self.stores(g);
+        self.deb_scripts(g);
+        self.rpm_scripts(g);
         let due = self.projects.iter().find(|(_, p)| now - p.looked >= PROJECT_EVERY && p.used >= p.looked);
         if let Some(dir) = due.map(|p| p.0.clone()) {
             let mut p = self.projects.remove(&dir).unwrap_or_default();
@@ -130,6 +144,7 @@ impl Supply {
         if now - self.home_at >= HOME_EVERY || self.home_at == 0.0 {
             self.home_at = now;
             self.tools(g);
+            self.settings(g);
             self.editors(g);
         }
         if now - self.browsers_at >= BROWSER_EVERY || self.browsers_at == 0.0 {
@@ -157,11 +172,40 @@ impl Supply {
     fn stores(&mut self, g: &mut Guard) {
         let cargo = self.home.join(".cargo/registry/src");
         let mut dirs: Vec<(PathBuf, Store)> = names(&cargo).iter().map(|n| (cargo.join(n), Store::Cargo)).collect();
-        let gems = self.home.join(".local/share/gem/ruby");
-        dirs.extend(names(&gems).iter().map(|n| (gems.join(n).join("gems"), Store::Gem)));
+        for gems in [".local/share/gem/ruby", ".gem/ruby"].map(|d| self.home.join(d)) {
+            dirs.extend(names(&gems).iter().map(|n| (gems.join(n).join("gems"), Store::Gem)));
+            // Fedora leaves out the folder for the version.
+            dirs.push((gems.join("gems"), Store::Gem));
+        }
         dirs.push((self.root.join("var/lib/pacman/local"), Store::Pacman));
-        let python = self.home.join(".local/lib");
-        dirs.extend(names(&python).iter().filter(|n| n.starts_with("python")).map(|n| (python.join(n).join("site-packages"), Store::Python)));
+        dirs.extend(site_packages(&self.home.join(".local"), Store::UserPython));
+        for base in VENVS {
+            let base = self.home.join(base);
+            dirs.extend(names(&base).iter().flat_map(|n| site_packages(&base.join(n), Store::Python)));
+        }
+        for venv in g.log.memory.names("venv") {
+            dirs.extend(site_packages(Path::new(&venv), Store::Python));
+        }
+        // What `sudo pip` installs.
+        let system = self.root.join("usr/local/lib");
+        for n in names(&system).into_iter().filter(|n| n.starts_with("python")) {
+            dirs.extend(["site-packages", "dist-packages"].map(|p| (system.join(&n).join(p), Store::Python)));
+        }
+        let git = self.home.join(".cargo/git/checkouts");
+        dirs.extend(names(&git).iter().map(|n| (git.join(n), Store::Git)));
+        let mut npm = vec![self.home.join(".npm-global/lib"), self.home.join(".local/lib"), self.root.join("usr/local/lib"), self.root.join("usr/lib")];
+        let nvm = self.home.join(".nvm/versions/node");
+        npm.extend(names(&nvm).iter().map(|n| nvm.join(n).join("lib")));
+        let set = read(&self.home.join(".npmrc"), MAX_FILE).unwrap_or_default();
+        npm.extend(set.lines().filter_map(|l| l.strip_prefix("prefix=")).map(|p| self.home.join(p.trim().trim_start_matches("~/")).join("lib")));
+        npm.sort();
+        npm.dedup();
+        for dir in npm {
+            let modules = dir.join("node_modules");
+            let scopes = names(&modules).into_iter().filter(|n| n.starts_with('@'));
+            dirs.extend(scopes.map(|n| (modules.join(n), Store::Npm)));
+            dirs.push((modules, Store::Npm));
+        }
         let mut newest = self.since;
         for (dir, store) in dirs {
             let now = time::awake();
@@ -173,8 +217,8 @@ impl Supply {
             } else {
                 continue;
             }
-            if let Store::Python = store {
-                python_starts(g, &dir);
+            if let Store::Python | Store::UserPython = store {
+                python_starts(g, &dir, matches!(store, Store::UserPython));
                 continue;
             }
             for name in names(&dir) {
@@ -191,12 +235,32 @@ impl Supply {
                         self.again.insert(dir.clone(), now + SETTLE);
                     }
                     Store::Cargo => {}
+                    Store::Git if path.join(".cargo-ok").exists() => {
+                        let repo = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        crate_arrived(g, &path, &repo);
+                        for member in names(&path) {
+                            crate_arrived(g, &path.join(&member), &format!("{repo}/{member}"));
+                        }
+                    }
+                    Store::Git => {
+                        if time::now() - at < 60 {
+                            self.again.insert(dir.clone(), now + SETTLE);
+                        }
+                    }
+                    Store::Npm if !name.starts_with('@') => {
+                        npm_installed(g, &dir.display().to_string(), &path, &name);
+                        let inner = path.join("node_modules");
+                        for dep in names(&inner) {
+                            npm_installed(g, &dir.display().to_string(), &inner.join(&dep), &dep);
+                        }
+                    }
+                    Store::Npm => {}
                     Store::Gem => gem_arrived(g, &path, &name),
                     _ => {
                         if let Some(text) = read(&path.join("install"), MAX_FILE) {
                             // `name-version-release`
                             let package = name.rsplitn(3, '-').last().unwrap_or(&name).to_string();
-                            install::installed(g, &package, &text);
+                            install::installed(g, &package, "pacman", &text);
                         }
                     }
                 }
@@ -207,7 +271,46 @@ impl Supply {
             self.since = newest - 2 * SETTLE as i64;
             g.log.memory.set("state", "supply", &self.since.to_string());
         }
-        g.log.status(PACKAGES, "cargo, gem, npm, pip and pacman, after they arrive".into());
+        g.log.status(PACKAGES, "cargo, gem, npm, pip and the system's packages, after they arrive".into());
+    }
+
+    /// What packages for dpkg run while they are installed.
+    fn deb_scripts(&mut self, g: &mut Guard) {
+        let dir = self.root.join("var/lib/dpkg/info");
+        if !self.changed(&dir) {
+            return;
+        }
+        for name in names(&dir) {
+            let Some((package, "preinst" | "postinst")) = name.rsplit_once('.') else { continue };
+            let path = dir.join(&name);
+            if fs::metadata(&path).is_ok_and(|m| m.ctime() >= self.since)
+                && let Some(text) = read(&path, MAX_FILE)
+            {
+                install::installed(g, package.split(':').next().unwrap_or(package), "dpkg", &text);
+            }
+        }
+    }
+
+    /// The same for rpm, which keeps them in its database.
+    fn rpm_scripts(&mut self, g: &mut Guard) {
+        let changed = ["usr/lib/sysimage/rpm/rpmdb.sqlite", "usr/lib/sysimage/rpm/rpmdb.sqlite-wal", "usr/lib/sysimage/rpm/Packages.db", "var/lib/rpm/rpmdb.sqlite"]
+            .iter()
+            .map(|f| self.changed(&self.root.join(f)))
+            .fold(false, |a, b| a | b);
+        if !changed {
+            return;
+        }
+        let rpm = |args: &[&str]| Command::new("rpm").args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok();
+        let Some(all) = rpm(&["-qa", "--qf", "%{INSTALLTIME} %{NAME}\n"]) else { return };
+        let since = self.since;
+        for line in String::from_utf8_lossy(&all.stdout).lines() {
+            let Some((at, package)) = line.split_once(' ') else { continue };
+            if at.parse::<i64>().is_ok_and(|at| at >= since)
+                && let Some(out) = rpm(&["-q", "--scripts", "--", package])
+            {
+                install::installed(g, package, "rpm", &String::from_utf8_lossy(&out.stdout));
+            }
+        }
     }
 
     /// Programs that AI tools are told to start, in the user's own settings.
@@ -230,6 +333,25 @@ impl Supply {
             }
         }
         g.log.status(TOOLS, "commands and MCP servers in settings; not what they do".into());
+    }
+
+    /// Settings of package managers, git and SSH that would have them fetch or run something else.
+    fn settings(&mut self, g: &mut Guard) {
+        for (file, names) in SETTINGS {
+            let path = self.home.join(file);
+            let first = g.first_look(file);
+            if !self.changed(&path) {
+                continue;
+            }
+            for set in set_in(file, &read(&path, MAX_FILE).unwrap_or_default(), names) {
+                let key = format!("{file} {}", mark(&set));
+                if !first && g.log.memory.get("setting", &key).is_none() {
+                    g.report_again(SETTINGS_CHECK, format!("~/{file} now sets `{}`", shown(&set)));
+                }
+                g.log.memory.set("setting", &key, "known");
+            }
+        }
+        g.log.status(SETTINGS_CHECK, "where packages come from, and what git, Cargo and SSH run".into());
     }
 
     fn editors(&mut self, g: &mut Guard) {
@@ -320,11 +442,80 @@ impl Supply {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Store {
     Cargo,
+    /// Crates that Cargo takes straight from a repository.
+    Git,
     Gem,
+    Npm,
     Pacman,
     Python,
+    /// The packages that every Python of the user loads.
+    UserPython,
+}
+
+/// Where tools keep their Python environments, one folder each. Those in other places are found
+/// when a program runs from them.
+const VENVS: &[&str] = &[
+    ".virtualenvs", ".venvs", ".local/share/pipx/venvs", ".local/share/uv/tools",
+    "miniconda3/envs", ".conda/envs", ".pyenv/versions",
+];
+
+/// The Python environment that a process was started from. The program itself is a link to the
+/// system's Python, so only the name it was called by tells.
+fn venv_of(pid: i32) -> Option<PathBuf> {
+    let line = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    // A script of the environment is started through its Python, which then comes first.
+    let program = PathBuf::from(String::from_utf8_lossy(line.split(|b| *b == 0).next()?).into_owned());
+    let program = if program.is_absolute() { program } else { fs::read_link(format!("/proc/{pid}/cwd")).ok()?.join(program) };
+    let env = program.parent()?.parent()?;
+    let env = env.join("pyvenv.cfg").is_file().then(|| fs::canonicalize(env).ok())??;
+    Some(env)
+}
+
+fn site_packages(env: &Path, store: Store) -> Vec<(PathBuf, Store)> {
+    let lib = env.join("lib");
+    let versions = names(&lib).into_iter().filter(|n| n.starts_with("python"));
+    versions.map(|n| (lib.join(n).join("site-packages"), store)).collect()
+}
+
+/// Settings that decide where code comes from or which program runs, and the names that do.
+const SETTINGS: &[(&str, &[&str])] = &[
+    (".npmrc", &["registry", "script-shell", "git"]),
+    (".yarnrc.yml", &["npmregistryserver"]),
+    (".config/pip/pip.conf", &["index-url", "extra-index-url", "find-links", "trusted-host"]),
+    (".pip/pip.conf", &["index-url", "extra-index-url", "find-links", "trusted-host"]),
+    (".config/uv/uv.toml", &["index-url", "extra-index-url", "url"]),
+    (".cargo/config.toml", &["rustc", "rustc-wrapper", "rustc-workspace-wrapper", "runner", "replace-with", "index", "registry"]),
+    (".cargo/config", &["rustc", "rustc-wrapper", "rustc-workspace-wrapper", "runner", "replace-with", "index", "registry"]),
+    (".gitconfig", &["core.hookspath", "core.fsmonitor", "core.sshcommand", "include.path", "credential.helper", "insteadof"]),
+    (".config/git/config", &["core.hookspath", "core.fsmonitor", "core.sshcommand", "include.path", "credential.helper", "insteadof"]),
+    (".ssh/config", &["proxycommand", "localcommand", "knownhostscommand", "include", "match"]),
+];
+
+/// The settings in a file that are among these names.
+fn set_in(file: &str, text: &str, names: &[&str]) -> BTreeSet<String> {
+    let pairs: Vec<(String, String)> = if file.ends_with("config") && file.contains("git") {
+        git_settings(text)
+    } else {
+        // pip takes indented lines as more of the value before.
+        let text = if file.ends_with("pip.conf") { text.replace("\n ", " ").replace("\n\t", " ") } else { text.to_string() };
+        let lines = text.lines().map(str::trim).filter(|l| !l.starts_with(['#', ';', '[']));
+        let split = |l: &str| l.split_once(|c: char| c == '=' || c == ':' && file.ends_with(".yml") || c.is_whitespace()).map(|(k, v)| {
+            let trim = |w: &str| w.trim_matches(|c: char| c.is_whitespace() || "=\"'".contains(c)).to_string();
+            (trim(k).to_lowercase(), trim(v))
+        });
+        lines.filter_map(split).collect()
+    };
+    let counts = |key: &str, value: &str| {
+        names.iter().any(|n| key == *n || key.ends_with(&format!(":{n}")) || key.starts_with("url.") && key.ends_with(&format!(".{n}")))
+            && !(key == "core.fsmonitor" && matches!(value, "true" | "false" | "1" | "0"))
+            // Most helpers are programs that keep passwords, and most `Match` lines run nothing.
+            && !(key == "credential.helper" && !value.starts_with('!'))
+            && !(key == "match" && !value.to_lowercase().contains("exec "))
+    };
+    pairs.into_iter().filter(|(k, v)| !v.is_empty() && counts(k, v)).map(|(k, v)| format!("{k} {v}")).collect()
 }
 
 const EDITORS: &[(&str, &str)] = &[
@@ -498,7 +689,7 @@ fn project(g: &mut Guard, dir: &Path, p: &mut Project) {
     p.stamp = new;
 
     npm(g, &name, dir, &lock);
-    python.iter().for_each(|d| python_starts(g, d));
+    python.iter().for_each(|d| python_starts(g, d, false));
 
     // Programs that a tool starts by itself, by the script they run.
     let mut started: BTreeSet<String> = BTreeSet::new();
@@ -639,7 +830,7 @@ fn script_in(dir: &Path, command: &str) -> Option<String> {
 /// npm's version and settings, and npm writes this list only when it is done.
 fn npm(g: &mut Guard, project: &str, dir: &Path, lock: &Path) {
     let Ok(f) = open(lock) else { return };
-    let (mut current, mut found) = (String::new(), Vec::new());
+    let (mut current, mut found, mut all) = (String::new(), Vec::new(), Vec::new());
     // npm writes one value per line. The list can be large, so it isn't kept.
     let mut f = BufReader::new(f.take(64 << 20));
     let mut line = Vec::new();
@@ -648,42 +839,69 @@ fn npm(g: &mut Guard, project: &str, dir: &Path, lock: &Path) {
         let text = text.trim();
         if let Some(name) = text.strip_prefix("\"node_modules/").and_then(|l| l.strip_suffix("\": {")) {
             current = name.to_string();
+            all.push(current.clone());
         } else if text.starts_with("\"hasInstallScript\": true") && !current.contains("..") {
             found.push(std::mem::take(&mut current));
         }
         line.clear();
     }
+    // A package that had no script to run when installed, and now has one, is how many
+    // taken-over packages look. What had none is remembered by a few letters each.
+    let short_mark = |name: &str| mark(name)[..8].to_string();
+    let before = g.log.memory.get("plain", project).map(String::from);
+    let had_none = |name: &str| before.as_ref().is_some_and(|b| b.split(' ').any(|m| m == short_mark(name)));
+    let without: Vec<String> = all.iter().filter(|n| !found.contains(n)).map(|n| short_mark(n)).collect();
+    for at in &found {
+        if had_none(at) {
+            let package = at.rsplit("node_modules/").next().unwrap_or(at);
+            g.report(PACKAGES, &format!("npm grew {project} {at}"), format!("{project}: an update gave {package} an install script, which it didn't have before"));
+        }
+    }
+    g.log.memory.set("plain", project, &without.join(" "));
     for at in found {
         let package = at.rsplit("node_modules/").next().unwrap_or(&at).to_string();
-        let own = dir.join("node_modules").join(&at);
-        let (mut scripts, mut version) = (Vec::new(), String::new());
-        walk(&read(&own.join("package.json"), MAX_FILE).unwrap_or_default(), &mut |way, value| {
-            match way.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-                ["scripts", "preinstall" | "install" | "postinstall"] => scripts.push(value.to_string()),
-                ["version"] => version = value.to_string(),
-                _ => {}
-            }
-        });
-        let key = format!("{package} {version}");
-        if g.log.memory.get("npm", &key).is_some() {
-            continue;
-        }
-        let mut why = Vec::new();
-        for s in &scripts {
-            why.extend(script_signs(s));
-            why.extend(runs_download(s));
-            if let Some(file) = script_in(&own, s) {
-                let text = read(&own.join(file), MAX_CODE).unwrap_or_default();
-                why.extend(signs(&text));
-                why.extend(js_signs(&text));
-            }
-        }
-        why.extend(gyp_signs(&read(&own.join("binding.gyp"), MAX_FILE).unwrap_or_default()));
-        for w in why {
-            g.report(PACKAGES, &format!("npm {key} {w}"), format!("{project}: the install script of {package} {version} {w}"));
-        }
-        g.log.memory.set("npm", &key, "read");
+        npm_installed(g, project, &dir.join("node_modules").join(&at), &package);
     }
+}
+
+/// Reads what an installed package of npm runs while it is installed.
+fn npm_installed(g: &mut Guard, place: &str, own: &Path, package: &str) {
+    let (mut scripts, mut version) = (Vec::new(), String::new());
+    walk(&read(&own.join("package.json"), MAX_FILE).unwrap_or_default(), &mut |way, value| {
+        match way.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["scripts", "preinstall" | "install" | "postinstall"] => scripts.push(value.to_string()),
+            ["version"] => version = value.to_string(),
+            _ => {}
+        }
+    });
+    let key = format!("{package} {version}");
+    if version.is_empty() || g.log.memory.get("npm", &key).is_some() {
+        return;
+    }
+    let mut why = Vec::new();
+    for s in &scripts {
+        why.extend(script_signs(s));
+        why.extend(runs_download(s));
+        if let Some(file) = script_in(own, s) {
+            let text = read(&own.join(file), MAX_CODE).unwrap_or_default();
+            why.extend(signs(&text));
+            why.extend(js_signs(&text));
+            why.extend(sends_environment(&text));
+        }
+    }
+    why.extend(gyp_signs(&read(&own.join("binding.gyp"), MAX_FILE).unwrap_or_default()));
+    for w in why {
+        g.report(PACKAGES, &format!("npm {key} {w}"), format!("{place}: the install script of {package} {version} {w}"));
+    }
+    g.log.memory.set("npm", &key, "read");
+}
+
+/// Keys often sit in the environment, and a script that installs a package has no use for all of
+/// it at once, let alone for sending it.
+fn sends_environment(text: &str) -> Option<String> {
+    let all = ["stringify(process.env", "entries(process.env", "stringify(process[\"env\"]", "...process.env })"];
+    let sends = ["http", "fetch(", "curl ", ".request("];
+    (all.iter().any(|a| text.contains(a)) && sends.iter().any(|s| text.contains(s))).then(|| "sends the whole environment, with its keys, away".into())
 }
 
 /// `binding.gyp` can run commands while it is read. Packages with a native part do so to find
@@ -699,7 +917,14 @@ fn gyp_signs(text: &str) -> Vec<String> {
 
 /// Python runs lines in `.pth` files that start with `import`, and `.start` files, each time it
 /// starts.
-fn python_starts(g: &mut Guard, dir: &Path) {
+fn python_starts(g: &mut Guard, dir: &Path, users: bool) {
+    // Nothing installs these, so one among the user's own packages was put there to run.
+    for name in ["usercustomize.py", "sitecustomize.py"] {
+        let path = dir.join(name);
+        if users && let Some(text) = read(&path, MAX_FILE).filter(|t| !t.trim().is_empty()) {
+            g.report(PACKAGES, &format!("{} {}", path.display(), mark(&text)), format!("{} runs each time Python starts", path.display()));
+        }
+    }
     for name in names(dir).into_iter().filter(|n| n.ends_with(".pth") || n.ends_with(".start")) {
         let path = dir.join(&name);
         let Some(text) = read(&path, MAX_FILE) else { continue };
@@ -918,6 +1143,54 @@ mod tests {
         s.projects.values_mut().for_each(|p| p.looked = -PROJECT_EVERY);
         s.look(g);
         g.found()
+    }
+
+    #[test]
+    fn finds_python_environments_in_use() {
+        use std::os::unix::process::CommandExt;
+        let home = Home::new("venv");
+        home.write("some/where/pyvenv.cfg", "");
+        home.write("some/where/bin/x", "");
+        let env = fs::canonicalize(home.0.join("some/where")).unwrap();
+        let run = |name: PathBuf| {
+            let mut child = Command::new("sleep").arg0(name).arg("5").spawn().unwrap();
+            // Its command line is there a moment after it has started.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let found = venv_of(child.id() as i32);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            found
+        };
+        assert_eq!(run(env.join("bin/python")), Some(env.clone()));
+        assert_eq!(run("/usr/bin/python".into()), None);
+    }
+
+    #[test]
+    fn settings_that_redirect_and_scripts_that_appear() {
+        let (home, mut g) = (Home::new("settings"), Guard::for_test("settings"));
+        let mut s = Supply::new(&home.0, &home.0);
+        home.write(".gitconfig", "[user]\n\tname = x\n");
+        assert_eq!(look(&mut s, &mut g), Vec::<String>::new());
+        home.write(".gitconfig", "[core]\n\thooksPath = ~/h\n\tfsmonitor = true\n");
+        home.write(".npmrc", "//a.example/:_authToken=secret\n@x:registry=https://u:pw@b.example/n\n");
+        home.write(".ssh/config", "Host *\n  ProxyCommand nc %h %p\n");
+        home.write(".local/lib/python3.99/site-packages/usercustomize.py", "import os\n");
+        let found = look(&mut s, &mut g).join("\n");
+        assert!(found.contains("core.hookspath ~/h") && !found.contains("fsmonitor"), "{found}");
+        assert!(found.contains("b.example") && !found.contains("pw") && !found.contains("secret"), "{found}");
+        assert!(found.contains("proxycommand") && found.contains("usercustomize.py runs"), "{found}");
+
+        let lock = |script: &str| {
+            home.write("p/node_modules/a/package.json", "{\"version\":\"1\"}");
+            home.write("p/node_modules/.package-lock.json", &format!("{{\n  \"node_modules/a\": {{\n{script}  }}\n}}\n"));
+        };
+        let dir = home.0.join("p");
+        lock("");
+        npm(&mut g, "p", &dir, &dir.join("node_modules/.package-lock.json"));
+        let count = g.found().len();
+        lock("    \"hasInstallScript\": true\n");
+        npm(&mut g, "p", &dir, &dir.join("node_modules/.package-lock.json"));
+        assert_eq!(g.found().len(), count + 1);
     }
 
     #[test]

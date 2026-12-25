@@ -129,9 +129,11 @@ impl Alerts {
         }
         self.all.clear();
         let mut causes = guard::causes(dir);
-        for f in guard::findings(dir).unwrap_or_default() {
+        for (n, f) in guard::numbered(dir).unwrap_or_default() {
             let cause = causes.remove(&line(&f));
             self.add(&f, cause);
+            // What `rasd alerts` and an agent know it by.
+            self.all.last_mut().into_iter().for_each(|a| a.facts.push(("Number", n.to_string())));
         }
         self.sort();
     }

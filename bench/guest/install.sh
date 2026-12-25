@@ -1,0 +1,35 @@
+#!/bin/sh
+# Installs Rasd the way the README says, and turns every part on.
+. ./lib.sh
+cd ~ || exit 1
+tar xf rasd-x86_64-linux.tar.gz && cd rasd-x86_64-linux || exit 1
+
+# A made-up life, there before the guard is: keys, a browser, a project.
+mkdir -p ~/.ssh ~/.aws ~/.config/google-chrome/Default ~/.vscode/extensions ~/.claude ~/work
+ssh-keygen -q -t ed25519 -N '' -C made-up -f ~/.ssh/id_ed25519
+printf '[default]\naws_access_key_id = MADEUP\naws_secret_access_key = made-up\n' >~/.aws/credentials
+echo made-up >"$HOME/.config/google-chrome/Default/Login Data"
+echo '[]' >~/.vscode/extensions/extensions.json
+echo '{}' | tee ~/.claude/settings.json >~/.claude.json
+touch ~/.bashrc ~/.profile
+git config --global user.name sam && git config --global user.email sam@example.org
+git config --global init.defaultBranch main
+
+started=$(date +%s)
+yes | ./rasd setup --plain
+[ -d /run/systemd/system ] || {
+    # Without systemd, the recorder is started by hand, as docs/install.md says.
+    setsid ./rasd-recorder >~/recorder.log 2>&1 </dev/null &
+    sleep 1
+}
+wait_for 60 grep -q '^Programs' "$guard/status" && result install silent $(($(date +%s) - started)) setup || result install wrong 0 "the guard doesn't run"
+wait_for 300 test -e "$guard/audit" && result audit silent $(($(date +%s) - started)) audit || result audit wrong 300 "the first scan never ended"
+# Setting it up is no news.
+false_alarms setup
+
+# It learns for eight hours which programs use the internet, and which read keys. Those are over now.
+stop_guard
+printf 'state\tconnections\t999999\nstate\treading\t999999\n' >>"$guard/known"
+start_guard
+"$HOME/.local/bin/rasd" alerts | tail -n 30
+cat "$guard/status"

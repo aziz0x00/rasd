@@ -25,12 +25,10 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
     c.put(left.x + 20, left.y, "name", t.dim);
     c.put(left.x + 22 + names, left.y, "reason", t.dim);
     left = left.down(1);
-    if rows == 0 {
-        let text = match ui.sieve(0) {
-            Some(_) => "No matches",
-            None if !ui.history.recording => "Nothing is watched. Turn it on with rasd setup, or S",
-            None => "None",
-        };
+    if rows == 0 && ui.sieve(0).is_some() {
+        super::unmatched(ui, c, left.x, left.y, left.w);
+    } else if rows == 0 {
+        let text = if !ui.history.recording { "Nothing is watched. Turn it on with rasd setup, or S" } else { "None" };
         c.put(left.x, left.y, &cut(text, left.w), t.dim);
     }
     let tall = left.tall() - !side as i32;

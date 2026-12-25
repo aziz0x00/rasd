@@ -30,6 +30,12 @@ pub struct Inside {
     /// Either what there is, or why that can't be known.
     pub files: Result<Vec<Held>, &'static str>,
     pub count: Option<usize>,
+    /// Its own, shared and swapped memory in KiB, if that may be known.
+    pub split: Option<[u64; 3]>,
+    /// What its app had in memory when the last hour began, or since it started, in KiB, and the
+    /// minute in which that was last looked up.
+    pub before: Option<(i64, u64)>,
+    pub asked: i64,
     /// Only the names, as values can be secrets.
     pub names: Result<Vec<String>, &'static str>,
     /// The one value that was asked for. It is never written anywhere.
@@ -39,7 +45,7 @@ pub struct Inside {
 impl Inside {
     pub fn new(pid: i32, start: u64) -> Self {
         let names = environment(pid, start).map(|all| all.into_iter().map(|v| v.0).collect());
-        Inside { pid, start, taken: f64::MIN, whole: false, files: Ok(Vec::new()), count: None, names, shown: None }
+        Inside { pid, start, taken: f64::MIN, whole: false, files: Ok(Vec::new()), count: None, split: None, before: None, asked: 0, names, shown: None }
     }
 
     pub fn is_of(&self, pid: i32, start: u64) -> bool {
@@ -52,6 +58,7 @@ impl Inside {
             return;
         }
         (self.taken, self.whole) = (taken, whole);
+        self.split = Proc::open().ok().and_then(|mut p| p.memory_split(self.pid));
         if whole {
             self.files = files(self.pid).map_err(why);
             self.count = self.files.as_ref().ok().map(|f| f.iter().filter(|f| f.fd.is_some()).count());
@@ -59,7 +66,7 @@ impl Inside {
             self.count = fs::read_dir(format!("/proc/{}/fd", self.pid)).ok().map(|d| d.count());
         }
         if !is_same(self.pid, self.start) {
-            (self.files, self.count) = (Err("Ended"), None);
+            (self.files, self.count, self.split) = (Err("Ended"), None, None);
         }
     }
 

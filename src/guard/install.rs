@@ -356,12 +356,18 @@ pub fn package_names(dir: &Path) -> Vec<String> {
     names.chain(dir.file_name().and_then(|n| n.to_str())).map(|n| n.trim().to_string()).collect()
 }
 
-/// Checks the install script of a package that pacman has just installed, wherever it came from.
+/// Checks the install script of a package that was just installed, wherever it came from.
 /// One from the AUR was read before, and isn't reported again.
-pub fn installed(g: &mut Guard, name: &str, text: &str) {
+pub fn installed(g: &mut Guard, name: &str, manager: &str, text: &str) {
     let mut found = Findings::default();
     for command in &Actions::read(&[Script { text: text.into(), as_root: true }]).as_root {
-        let text = format!("{name}: its install script, which pacman ran as root, runs `{command}`");
+        // The distributions' own scripts call Perl and Python on a line all the time.
+        let first = command.split_whitespace().next().unwrap_or("");
+        let inline = ["perl", "python"].iter().any(|i| base(first).starts_with(i)) && !command.contains("/dev/tcp/");
+        if manager != "pacman" && inline {
+            continue;
+        }
+        let text = format!("{name}: its install script, which {manager} ran as root, runs `{command}`");
         found.add(&format!("root {command}"), text);
     }
     found.report(g, name);

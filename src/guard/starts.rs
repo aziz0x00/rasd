@@ -1,17 +1,13 @@
 //! Notes every program that starts, inside the kernel, so that none is too short to be seen and
 //! root's are seen as well.
 //!
-//! The kernel writes into a fixed number of places in a circle. The user can only read them, so
-//! each entry carries its number, which tells when some were overwritten before they were read.
 
 use crate::kernel::asm::*;
 use crate::kernel::bpf::{self, When};
 use crate::kernel::btf::Btf;
+use crate::kernel::ring::{self, Ring};
 use crate::kernel::{Error, Part, offset};
-use std::fs;
-use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Places in the circle, about 1 MB. A power of two.
@@ -168,27 +164,11 @@ pub struct Start {
     pub space: u64,
 }
 
-enum Entry {
-    Start(Start),
-    /// Still being written.
-    Unfinished,
-    Overwritten,
-}
-
-fn parse(b: &[u8; SIZE], number: u64) -> Entry {
-    let four = |at: i16| u32::from_ne_bytes(*b[at as usize..].first_chunk().unwrap_or(&[0; 4]));
-    let eight = |at: i16| u64::from_ne_bytes(*b[at as usize..].first_chunk().unwrap_or(&[0; 8]));
-    let text = |at: i16, len: i16| {
-        let part = &b[at as usize..(at + len) as usize];
-        String::from_utf8_lossy(part.split(|b| *b == 0).next().unwrap_or_default()).into_owned()
-    };
-    if eight(NUMBER) > number {
-        return Entry::Overwritten;
-    }
-    if eight(NUMBER) != number || eight(NUMBER_AGAIN) != number {
-        return Entry::Unfinished;
-    }
-    Entry::Start(Start {
+fn parse(b: &[u8; SIZE]) -> Start {
+    let four = |at: i16| ring::four(b, at);
+    let eight = |at: i16| ring::eight(b, at);
+    let text = |at: i16, len: i16| ring::text(b, at, len);
+    Start {
         pid: four(PID) as i32,
         uid: four(UID),
         start: eight(START),
@@ -200,81 +180,26 @@ fn parse(b: &[u8; SIZE], number: u64) -> Entry {
         file_system: eight(FILE_SYSTEM),
         folder: eight(FOLDER),
         space: four(SPACE) as u64,
-    })
-}
-
-struct Tables {
-    ring: OwnedFd,
-    count: OwnedFd,
-    /// Tells this setup from a later one.
-    id: (u64, u64),
+    }
 }
 
 /// Reads what the kernel noted.
-pub struct Starts {
-    dir: PathBuf,
-    tables: Option<Tables>,
-    /// How many have been read.
-    read: u64,
-    /// How many were overwritten before they could be read.
-    pub missed: u64,
-}
+pub struct Starts(Ring);
 
 impl Starts {
     pub fn new(dir: &Path) -> Self {
-        Starts { dir: dir.into(), tables: None, read: 0, missed: 0 }
+        Starts(Ring::new(pin(dir), count_pin(dir), SIZE))
     }
 
     /// The programs that started since the last call, or `None` if the kernel doesn't note them.
     /// The first call returns what is still there, back to the start of the system at best.
     pub fn read(&mut self) -> Option<Vec<Start>> {
-        let id = fs::metadata(pin(&self.dir)).ok().map(|m| (m.dev(), m.ino()))?;
-        let known = self.missed;
-        let new = self.tables.as_ref().is_none_or(|t| t.id != id);
-        if new {
-            let open = |p: PathBuf| bpf::open_map(&p).ok();
-            self.tables = Some(Tables { ring: open(pin(&self.dir))?, count: open(count_pin(&self.dir))?, id });
-            self.read = self.count().ok()?.saturating_sub(PLACES as u64);
-        }
-        let starts = self.read_new().ok();
-        if new {
-            // What was overwritten before anyone was there to read it isn't missed.
-            self.missed = known;
-        }
-        starts
+        Some(self.0.read()?.iter().filter_map(|e| Some(parse(e.first_chunk()?))).collect())
     }
 
-    fn count(&self) -> io::Result<u64> {
-        let tables = self.tables.as_ref().ok_or(io::ErrorKind::NotFound)?;
-        Ok(u64::from_ne_bytes(bpf::lookup(&tables.count, 0)?))
-    }
-
-    fn read_new(&mut self) -> io::Result<Vec<Start>> {
-        let count = self.count()?;
-        let oldest = count.saturating_sub(PLACES as u64);
-        if self.read < oldest {
-            self.missed += oldest - self.read;
-            self.read = oldest;
-        }
-        let mut out = Vec::new();
-        let Some(tables) = &self.tables else { return Ok(Vec::new()) };
-        while self.read < count {
-            let entry = bpf::lookup::<SIZE>(&tables.ring, (self.read % PLACES as u64) as u32)?;
-            match parse(&entry, self.read + 1) {
-                Entry::Start(s) => out.push((self.read, s)),
-                Entry::Overwritten => self.missed += 1,
-                // It takes a moment, unless something went wrong with this one.
-                Entry::Unfinished if count - self.read < 64 => break,
-                Entry::Unfinished => self.missed += 1,
-            }
-            self.read += 1;
-        }
-        // Whatever the kernel may have begun to overwrite meanwhile can be half of each.
-        let oldest = self.count()?.saturating_sub(PLACES as u64 - 1);
-        let read = out.len();
-        out.retain(|(at, _)| *at >= oldest);
-        self.missed += (read - out.len()) as u64;
-        Ok(out.into_iter().map(|(_, s)| s).collect())
+    /// How many were overwritten before they could be read.
+    pub fn missed(&self) -> u64 {
+        self.0.missed
     }
 }
 
@@ -285,17 +210,12 @@ mod tests {
     #[test]
     fn reads_entries() {
         let mut b = [0; SIZE];
-        b[..8].copy_from_slice(&7u64.to_ne_bytes());
-        assert!(matches!(parse(&b, 7), Entry::Unfinished));
-        assert!(matches!(parse(&b, 6), Entry::Overwritten));
-        assert!(matches!(parse(&b, 8), Entry::Unfinished));
-        b[NUMBER_AGAIN as usize..].copy_from_slice(&7u64.to_ne_bytes());
         b[PID as usize] = 42;
         b[PATH as usize..][..4].copy_from_slice(b"./x\0");
-        let Entry::Start(s) = parse(&b, 7) else { panic!() };
+        let s = parse(&b);
         assert_eq!((s.pid, s.path.as_str(), s.deleted), (42, "./x", true));
         // A name that fills its place has no end mark.
         b[PATH as usize..NUMBER_AGAIN as usize].fill(b'a');
-        assert!(matches!(parse(&b, 7), Entry::Start(s) if s.path.len() == PATH_LEN as usize));
+        assert_eq!(parse(&b).path.len(), PATH_LEN as usize);
     }
 }

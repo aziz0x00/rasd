@@ -113,7 +113,7 @@ impl Ui {
     /// Goes to the hour of an alert in the history, with the app that was behind it.
     pub fn show_moment(&mut self, alert: &Alert) {
         let cleared = self.cleared;
-        self.show(super::VIEWS.iter().position(|v| v.0 == View::History).unwrap_or(0));
+        self.show(View::History as usize);
         self.go(alert.ts);
         self.origin = Some((alert.ts, alert.name.clone(), cleared));
         self.prepare();

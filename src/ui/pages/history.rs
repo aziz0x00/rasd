@@ -277,7 +277,7 @@ fn over_time(usage: &Usage, app: &App, k: usize) -> Vec<Option<f64>> {
     let u = usage.apps.get(app);
     let secs = |s: &[f64; 2]| if k == NET { s[1] } else { s[0] };
     let part = |(i, s): (usize, &[f64; 2])| {
-        let used = u.and_then(|u| u.strip.get(i)).map_or(0.0, |u| u[k]);
+        let used = u.and_then(|u| u.strip.get(i)).map_or(0.0, |u| f64::from(u[k]));
         (secs(s) > 0.0).then(|| used / secs(s))
     };
     usage.strip_secs.iter().enumerate().map(part).collect()

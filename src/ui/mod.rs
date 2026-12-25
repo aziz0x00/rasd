@@ -2,6 +2,7 @@
 //! open app can also show the past.
 
 mod alerts;
+mod brand;
 mod canvas;
 mod cause;
 mod config;
@@ -19,10 +20,12 @@ mod theme;
 mod when;
 
 use crate::disks::{self, Space};
+use crate::memory;
 use crate::net::counters::Peer;
 use crate::net::log::OTHERS;
-use crate::row::{App, CPUS, SWAP};
-use crate::store::Store;
+use crate::row::{App, CPUS, MEM, SWAP};
+use crate::procfs;
+use crate::store::{MINUTES, Store};
 use crate::time;
 use alerts::Alerts;
 use config::Config;
@@ -49,6 +52,8 @@ const SLICE: Duration = Duration::from_millis(15);
 const SOON: Duration = Duration::from_millis(20);
 /// How long one page takes to turn into another, and how often it is drawn meanwhile.
 const FADE: Duration = Duration::from_millis(140);
+/// How often freed memory is given back.
+const TRIM: Duration = Duration::from_secs(10);
 const FRAME: Duration = Duration::from_millis(16);
 /// How long lists keep their order, so that rows can be read and picked.
 const ORDER: Duration = Duration::from_secs(3);
@@ -57,13 +62,13 @@ const ORDER: Duration = Duration::from_secs(3);
 enum View {
     Home,
     Processes,
-    History,
     Ways,
+    History,
     Alerts,
 }
 const VIEWS: [(View, &str); 5] = [
-    (View::Home, "Home"), (View::Processes, "Processes"), (View::History, "History"),
-    (View::Ways, "Connections"), (View::Alerts, "Alerts"),
+    (View::Home, "Home"), (View::Processes, "Processes"), (View::Ways, "Connections"),
+    (View::History, "History"), (View::Alerts, "Alerts"),
 ];
 
 const RANGES: [&str; 5] = ["Day", "Week", "Month", "Year", "All"];
@@ -198,6 +203,8 @@ pub enum Act {
     Sort(usize),
     SortTasks(Column),
     Range(usize),
+    /// The name in the corner.
+    Name,
     At(i64),
     /// An app in the part of the time that starts then, on a heat map.
     Moment(App, i64),
@@ -380,6 +387,8 @@ struct Ui {
     size: (i32, i32),
     /// Whether to open the setup.
     setting_up: bool,
+    /// The name was clicked.
+    play: bool,
     /// Whether to go to the background.
     pause: bool,
     quit: bool,
@@ -421,6 +430,8 @@ fn show(store: Store) -> io::Result<()> {
     ui.set_theme(ui.config.theme);
     let mut next = Instant::now();
     let mut scene = ui.scene();
+    let mut trim = next + TRIM;
+    let mut brand = brand::Brand::new(next, ui.clock as u64);
     let mut fade: Option<(Instant, Vec<canvas::Cell>)> = None;
     while !ui.quit && !term.stopped() {
         if !ui.live.is_ready()? {
@@ -429,6 +440,11 @@ fn show(store: Store) -> io::Result<()> {
             ui.tick()?;
             // A steady beat, but without catching up after the computer was asleep.
             next = (next + TICK).max(Instant::now() + TICK / 2);
+        }
+        // Reading and drawing leave holes in the heap, which would stay for as long as this runs.
+        if Instant::now() >= trim {
+            memory::release();
+            trim = Instant::now() + TRIM;
         }
         term.resume()?;
         ui.size = term.size();
@@ -439,6 +455,12 @@ fn show(store: Store) -> io::Result<()> {
             let on = ui.config.motion && term.true_color;
             fade = on.then(|| (Instant::now(), term.shown.clone()));
         }
+        // Boxes and windows too small for the header have none of it.
+        let room = ui.size.0 >= 44 && ui.size.1 >= 12 && matches!(ui.mode, Mode::Page | Mode::Filter);
+        if std::mem::take(&mut ui.play) {
+            brand.play(Instant::now());
+        }
+        let moving = brand.draw(&mut canvas, Instant::now(), ui.config.motion && term.true_color && room);
         fade = fade.filter(|f| f.0.elapsed() < FADE && f.1.len() == canvas.cells.len());
         if let Some((start, from)) = &fade {
             // The first frame already moves, and the last ones slow down.
@@ -449,6 +471,7 @@ fn show(store: Store) -> io::Result<()> {
         let busy = ui.history.work(SLICE);
         let wait = if busy { Duration::ZERO } else { next.saturating_duration_since(Instant::now()) };
         let wait = if fade.is_some() { wait.min(FRAME) } else { wait };
+        let wait = moving.map_or(wait, |frame| wait.min(frame));
         // Text that moves takes its next step.
         let wait = canvas.next.map_or(wait, |next| wait.min(Duration::from_secs_f64(next + 0.002)));
         if std::mem::take(&mut ui.setting_up) {
@@ -547,7 +570,7 @@ impl Ui {
             picked: false,
             trouble: Vec::new(),
             known: Vec::new(),
-            setting_up: false,
+            setting_up: false, play: false,
             places: Vec::new(),
             room: (i64::MIN, Vec::new()),
             outside: Outside::default(),
@@ -998,7 +1021,16 @@ impl Ui {
             self.inside = Some(Inside::new(pid, start));
         }
         let whole = self.tab == Some(FILES);
-        if let Some(inside) = &mut self.inside {
+        let task = self.live.tasks.iter().find(|t| t.pid == pid);
+        if let (Some(inside), Some(task)) = (&mut self.inside, task) {
+            let minute = self.clock.div_euclid(60);
+            if inside.asked != minute {
+                inside.asked = minute;
+                let age = self.live.machine.up - start as f64 / procfs::ticks_per_second() as f64;
+                let from = (self.clock - HOUR).max(self.clock - age.max(0.0) as i64);
+                let rows = self.history.store.range(&MINUTES, from, self.clock).unwrap_or_default();
+                inside.before = rows.iter().find_map(|r| Some((r.ts, r.apps.iter().find(|a| a.0 == task.app)?.1[MEM])));
+            }
             inside.look(self.live.taken(), whole);
             if self.focus != ENVIRONMENT {
                 inside.shown = None;
@@ -1269,6 +1301,7 @@ impl Ui {
         }
         match act {
             Act::Press(key) => self.handle(key),
+            Act::Name => self.play = true,
             Act::View(i) => self.show(i),
             Act::Focus(i) => self.focus = i,
             Act::Select(app) => {
@@ -1335,7 +1368,7 @@ impl Ui {
             }
             Act::Address(addr) => self.enter(Open::Address(addr)),
             Act::PortNumber(port) => {
-                self.show(3);
+                self.show(View::Ways as usize);
                 self.sift(0, Has::Ports, &format!(":{port}"));
             }
             Act::Port(i) => {
@@ -1357,7 +1390,7 @@ impl Ui {
             Act::Range(i) => (self.range, self.wider) = (i, None),
             Act::At(ts) => {
                 if self.view != View::History || !self.open.is_empty() {
-                    self.show(2);
+                    self.show(View::History as usize);
                     self.range = DAYS;
                 } else if ts == self.at() {
                     return self.handle(Key::Enter);
@@ -2221,7 +2254,7 @@ impl Ui {
         } else if self.in_tasks() && !self.tags.is_empty() {
             self.tags.clear();
         } else if let Some((ts, name, cleared)) = self.origin.take_if(|_| self.open.is_empty()) {
-            self.show(4);
+            self.show(View::Alerts as usize);
             self.cleared = cleared;
             self.find_alert(ts, &name);
         } else if self.focus > 0 {
@@ -2233,7 +2266,7 @@ impl Ui {
         } else if self.past.is_some() {
             self.past = None;
         } else if self.view != View::Home {
-            self.show(0);
+            self.show(View::Home as usize);
         }
     }
 
@@ -2321,7 +2354,7 @@ mod tests {
         let (dir, store) = history("past", 24 * 70);
         let mut ui = ui(store);
         ui.size = (130, 42);
-        ui.press(Key::Char('3'));
+        ui.press(Key::Char('4'));
         ui.press(Key::Char('h'));
         let page = text(&mut ui);
         assert_eq!(ui.past, Some(hour_of(ui.clock) - HOUR));
@@ -2351,7 +2384,7 @@ mod tests {
         let (dir, store) = history("periods", 24 * 70);
         let mut ui = ui(store);
         ui.size = (120, 40);
-        ui.press(Key::Char('3'));
+        ui.press(Key::Char('4'));
         for _ in 0..6 {
             ui.press(Key::Char('-'));
             text(&mut ui);
@@ -2384,7 +2417,7 @@ mod tests {
     #[test]
     fn works_without_a_history() {
         let mut ui = ui(Store::open("/nonexistent"));
-        for key in ['1', '2', '3', 'l', 'k', '[', '-', 'g', ']', '5', '4', 'j', '3'] {
+        for key in ['1', '2', '4', 'l', 'k', '[', '-', 'g', ']', '5', '3', 'j', '4'] {
             ui.press(Key::Char(key));
             text(&mut ui);
         }
@@ -2398,7 +2431,7 @@ mod tests {
         // There is no page before the first one.
         ui.press(Key::Char('1'));
         assert!(ui.view == View::Home && ui.before.is_empty());
-        for (key, view) in [('4', View::Ways), ('4', View::Home), ('4', View::Ways), ('3', View::History), ('3', View::Ways)] {
+        for (key, view) in [('3', View::Ways), ('3', View::Home), ('3', View::Ways), ('4', View::History), ('4', View::Ways)] {
             ui.press(Key::Char(key));
             text(&mut ui);
             assert!(ui.view == view, "{key}");
@@ -2713,7 +2746,7 @@ mod tests {
         let mut ui = ui(Store::open("/nonexistent"));
         let me = std::process::id() as i32;
         // From a page without processes and back.
-        for view in ['1', '3', '4', '5'] {
+        for view in ['1', '4', '3', '5'] {
             ui.press(Key::Char(view));
             ui.prepare();
             ui.act(Act::Process(me));
@@ -2783,7 +2816,7 @@ mod tests {
         assert_eq!(ui.meter, Meter::Space(1));
         // Swap is only known now.
         ui.sort = BY_SWAP;
-        ui.press(Key::Char('3'));
+        ui.press(Key::Char('4'));
         assert_eq!(ui.sort, 1);
     }
 
@@ -2819,7 +2852,7 @@ mod tests {
 
         let mut ui = ui(store);
         ui.size = (130, 50);
-        ui.press(Key::Char('3'));
+        ui.press(Key::Char('4'));
         ui.sort = NET;
         ui.go(ts - 3 * HOUR);
         assert!(text(&mut ui).contains("n/a"));
@@ -2857,7 +2890,7 @@ mod tests {
         let (dir, store) = history("sections", 24 * 20);
         let mut ui = ui(store);
         ui.size = (150, 50);
-        for view in ['1', '2', '3', '4', '5'] {
+        for view in ['1', '2', '4', '3', '5'] {
             ui.press(Key::Char(view));
             ui.prepare();
             let before = ui.view;
@@ -2890,7 +2923,7 @@ mod tests {
         ui.press(Key::Esc);
         ui.prepare();
         assert_eq!((ui.in_map(), ui.map_hour(), ui.past, ui.selected.as_ref()), (true, hour, None, Some(&app)));
-        ui.press(Key::Char('3'));
+        ui.press(Key::Char('4'));
         ui.range = YEAR;
         ui.prepare();
         ui.act(Act::Moment("brave".into(), when::month_start(ui.clock, 0)));
@@ -2934,7 +2967,7 @@ mod tests {
         let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = open.local_addr().unwrap().port();
         ui.size = (120, 200);
-        ui.press(Key::Char('4'));
+        ui.press(Key::Char('3'));
         let start = Instant::now();
         while !text(&mut ui).contains("USB") && start.elapsed() < Duration::from_secs(20) {
             std::thread::sleep(SOON);

@@ -117,6 +117,12 @@ impl Proc {
         text.split(|b| *b == b'\n').any(|l| l.starts_with(b"Pss_Anon:")).then(|| value(text, b"Pss_Anon:"))
     }
 
+    /// A process's memory in KiB: its own, shared with others, and swapped out. The kernel visits
+    /// every page for this, so it is only for one process. Only the owner and root may read it.
+    pub fn memory_split(&mut self, pid: i32) -> Option<[u64; 3]> {
+        parse_split(self.read(&format!("{pid}/smaps_rollup")).ok()?)
+    }
+
     /// Bytes read from and written to disk, including by children that were waited for. Only the
     /// owner and root may read this.
     pub fn io(&mut self, pid: i32) -> io::Result<[u64; 2]> {
@@ -202,6 +208,14 @@ fn parse_stat(text: &[u8], comm: &mut Vec<u8>) -> Option<(Stat, bool)> {
     let (size, rss) = (get(0)?, get(0)?); // fields 23 and 24
     let cpu = get(14).unwrap_or(0) as u32; // field 39
     Some((Stat { ppid, tty, time, child_time, start, rss, state, priority, nice, threads, size, cpu }, renamed))
+}
+
+fn parse_split(text: &[u8]) -> Option<[u64; 3]> {
+    let has = |key: &[u8]| text.split(|b| *b == b'\n').any(|l| l.starts_with(key));
+    let of = |key: &[u8]| value(text, key);
+    has(b"Private_Dirty:").then(|| {
+        [of(b"Private_Clean:") + of(b"Private_Dirty:"), of(b"Shared_Clean:") + of(b"Shared_Dirty:"), of(b"Swap:")]
+    })
 }
 
 /// The cgroup v2 path, or systemd's own hierarchy on older setups.
@@ -360,6 +374,14 @@ fn net(text: &str, mut physical: impl FnMut(&str) -> bool) -> [u64; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splits_memory() {
+        let text = b"00-ff ---p 0 00:00 0 [rollup]\nRss:   700 kB\nShared_Clean:   90 kB\nShared_Dirty:   10 kB\n\
+            Private_Clean:   100 kB\nPrivate_Dirty:   500 kB\nSwap:   60 kB\nSwapPss:   30 kB\n";
+        assert_eq!(parse_split(text), Some([600, 100, 60]));
+        assert_eq!(parse_split(b""), None);
+    }
 
     #[test]
     fn stat_survives_a_hostile_name() {

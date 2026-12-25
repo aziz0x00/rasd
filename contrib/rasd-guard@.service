@@ -1,0 +1,20 @@
+# /etc/systemd/system/rasd-guard@.service
+# The recorder and the guard, run for the user after the @ in a way that only root can stop or
+# replace. Instead of rasd-recorder.service, not next to it.
+[Unit]
+Description=Rasd history recorder and guard, for %i
+StartLimitIntervalSec=0
+
+[Service]
+User=%i
+ExecStart=/usr/local/bin/rasd-recorder
+# Whatever ends or freezes it, it starts again.
+Restart=always
+RestartSec=2
+WatchdogSec=60
+Nice=5
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

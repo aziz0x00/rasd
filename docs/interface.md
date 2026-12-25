@@ -15,6 +15,17 @@
 `enter` goes in, `esc` goes out, and `:` jumps to an app, a PID, a port or a time, like `last fri 21`. `/` filters any list:
 `/:80` by port, `/@root` by user.
 
+## One process
+
+Open a process for its tree, threads, connections, open files and environment. `x` sends it a signal, and `n` changes its priority.
+Its memory is split into what is its own, shared and swapped, with how much its app grew or shrank in the
+last hour. The split is read only while the page is open, and needs root for other users' processes.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="pictures/process-dark.svg">
+  <img src="pictures/process-light.svg" width="100%" alt="The page of one process: its numbers, its command, its parents and its threads">
+</picture>
+
 ## Open ports and traffic
 
 Connections lists open ports with the app behind each, tunnels, Bluetooth, USB, and who your apps talked to today.
@@ -22,15 +33,6 @@ Connections lists open ports with the app behind each, tunnels, Bluetooth, USB, 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="pictures/connections-dark.svg">
   <img src="pictures/connections-light.svg" width="100%" alt="The Connections page: open ports, traffic per app, tunnels, network, Bluetooth and USB">
-</picture>
-
-## One process
-
-Open a process for its tree, threads, connections, open files and environment. `x` sends it a signal, and `n` changes its priority.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="pictures/process-dark.svg">
-  <img src="pictures/process-light.svg" width="100%" alt="The page of one process: its numbers, its command, its parents and its threads">
 </picture>
 
 ## History
@@ -48,8 +50,8 @@ History shows a day, a week, a month, a year or everything, and which apps used 
 |---|---|
 | Home | the whole computer right now, with its temperature, graphics card, battery power and fans as far as it tells them, the apps behind it, and the selected app: its processes, its connections and each hour of its last seven days, where a cell opens the app at that hour |
 | Processes | every process with its details, as a list or a tree |
-| History | a day, a week, a month, a year or everything, and which apps used the most |
 | Connections | open ports with their app and who can reach them, who the apps talked to today, tunnels, the network, Bluetooth and USB |
+| History | a day, a week, a month, a year or everything, and which apps used the most |
 | Alerts | what the guard found, where enter opens the process, file or address behind it, and checks that stopped working |
 
 `1` to `5` open the pages, and the number of the open page goes back to the last one. `S` opens the
@@ -95,12 +97,13 @@ Percentages are of the whole computer. "n/a" means that it can't be known, such 
 ## Settings
 
 Rasd uses the colors and the background of your terminal, unless you choose another theme.
+The name in the corner comes alive for a second when Rasd opens, and every few minutes after that and when you click it, if the terminal shows true color.
 
 Settings are optional. `,` changes them, and keeps them in `~/.config/rasd/config.toml`:
 
 ```toml
 theme = "nord"     # terminal, rasd, paper, gruvbox, catppuccin, nord or tokyo-night
-motion = true      # short fades
+motion = true      # short fades, moving text and the effects on the name
 ```
 
 ## From the command line

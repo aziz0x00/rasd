@@ -4,6 +4,7 @@
 //! Each file covers a fixed stretch of time and is named after it, in UTC. New rows are added as
 //! small frames, and a finished file is rewritten once as a single, much smaller one.
 
+use crate::memory;
 use crate::codec;
 use crate::net::counters::{Talk, merge};
 use crate::net::log;
@@ -280,20 +281,11 @@ impl Queue {
                     let whole = read.damaged == 0 && !read.rows.is_empty();
                     whole.then(|| codec::encode(&tidy(read.rows), 19)).transpose()
                 })?;
-                release_memory();
+                memory::release();
                 self.file = Some(file);
             }
         }
         Ok(())
-    }
-}
-
-/// Gives memory used for rewriting a file back to the system.
-fn release_memory() {
-    #[cfg(target_env = "gnu")]
-    // SAFETY: malloc_trim may be called at any time.
-    unsafe {
-        libc::malloc_trim(0);
     }
 }
 
@@ -335,7 +327,7 @@ impl TalkQueue {
                     let rows = || log::tidy(read.rows).into_iter().map(top).collect::<Vec<_>>();
                     whole.then(|| log::encode(&rows(), 19)).transpose()
                 })?;
-                release_memory();
+                memory::release();
                 self.file = Some(file);
             }
         }
@@ -419,7 +411,7 @@ impl Recorder {
             // If the disk refuses, recording goes on, and the rows are tried again later.
             let _ = self.hours.flush(&self.store);
         }
-        release_memory();
+        memory::release();
         Ok(())
     }
 

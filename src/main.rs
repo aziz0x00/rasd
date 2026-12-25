@@ -1,10 +1,11 @@
 //! The command people type: the full-screen interface, or plain text for one question.
 
+use rasd::agent::{self, Choice};
 use rasd::app::Via;
 use rasd::net::counters::{Peer, Talk};
 use rasd::net::log;
 use rasd::net::names::Names;
-use rasd::{codec, guard};
+use rasd::{codec, guard, tell};
 use rasd::row::*;
 use rasd::sample::Sampler;
 use rasd::store::{HOURS, MINUTES, Store, TALKS, TIERS, default_dir};
@@ -28,8 +29,13 @@ Usage: rasd [command]
   apps                   Which app each process was given to, and why
   exposed                What can be reached from outside: ports, tunnels, Bluetooth, USB
   audit                  Weak spots and odd things that are here already. Only reads
+  bait [on|off]          Fake keys that no program has a reason to read
   alerts                 What the guard found, and what it is able to check
+  alerts <number>...     All that is known about these alerts
   alerts quiet           What it noticed that means little by itself
+  agent                  Which AI agent looks at new alerts
+  agent <name> [session] Choose it, such as: rasd agent claude. off stops it
+  agent run <program>    Pass alerts to a program of your own instead
   sources                Where other people's code comes from, and what is seen of it
   status                 What is recorded, and how much space it takes
   --version              Which version this is
@@ -38,6 +44,7 @@ History comes from rasd-recorder. It is kept in ~/.local/state/rasd, or in RASD_
 ";
 
 fn main() {
+    rasd::memory::keep_small();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut out = String::new();
@@ -52,9 +59,16 @@ fn main() {
         ["net", when @ ..] => net_at(&mut out, &when.join(" ")),
         ["apps"] => apps(&mut out),
         ["exposed"] => exposed(&mut out),
+        ["bait", rest @ ..] => bait(&mut out, rest),
         ["audit", rest @ ..] => rasd::audit::command(rest),
         ["alerts"] => alerts(&mut out),
         ["alerts", "quiet"] => quiet(&mut out),
+        ["agent"] => agents(&mut out),
+        ["agent", "off"] => choose(Choice::Nothing),
+        ["agent", "run", program, args @ ..] => own_program(program, args),
+        ["agent", name] => agent_for(name, None),
+        ["agent", name, session] => agent_for(name, Some(session)),
+        ["alerts", numbers @ ..] => details(&mut out, numbers),
         ["sources"] => sources(&mut out),
         ["status"] => status(&mut out),
         [] if io::stdin().is_terminal() && io::stdout().is_terminal() => {
@@ -83,6 +97,27 @@ type Done = Result<(), Box<dyn Error>>;
 
 fn store() -> Result<Store, Box<dyn Error>> {
     Ok(Store::open(default_dir().ok_or("no home directory; set RASD_DIR")?))
+}
+
+fn bait(out: &mut String, args: &[&str]) -> Done {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).ok_or("HOME isn't set")?;
+    let home = std::path::Path::new(&home);
+    let placed = match args {
+        [] => guard::bait::placed(home),
+        ["on"] => guard::bait::place(home)?,
+        ["off"] => {
+            guard::bait::remove(home)?;
+            Vec::new()
+        }
+        _ => return Err("write rasd bait, rasd bait on or rasd bait off".into()),
+    };
+    if placed.is_empty() {
+        out.push_str("There are no bait files. rasd bait on puts them in place\n");
+    } else {
+        out.push_str("These open nothing. The guard tells of a program that reads one:\n");
+        placed.iter().for_each(|p| out.push_str(&format!("  {}\n", p.display())));
+    }
+    Ok(())
 }
 
 fn now(out: &mut String) -> Done {
@@ -385,10 +420,89 @@ fn quiet(out: &mut String) -> Done {
     Ok(())
 }
 
+fn agents(out: &mut String) -> Done {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").ok_or("no home directory")?);
+    *out += &match Choice::current() {
+        Choice::Nothing => "Nothing looks at new alerts yet.\n".to_string(),
+        choice => format!("New alerts are passed to {}.\n", choice.text()),
+    };
+    let found = agent::found(&home);
+    if found.is_empty() {
+        *out += "No agent that Rasd knows is installed here.\n";
+    } else {
+        *out += "\nFound here:\n";
+        for (a, _) in found {
+            *out += &format!("  {:<10}{}\n", a.id, a.may);
+        }
+    }
+    *out += "\n  rasd agent <name>             choose one, which starts a new session for each alert\n  \
+             rasd agent <name> <session>   add to a session of it instead\n  \
+             rasd agent run <program>      a program of your own: it gets the numbers of the alerts\n  \
+             rasd agent off                pass nothing on\n";
+    Ok(())
+}
+
+fn agent_for(name: &str, session: Option<&str>) -> Done {
+    let Some(a) = agent::known(name) else {
+        let names: Vec<&str> = agent::AGENTS.iter().map(|a| a.id).collect();
+        return Err(format!("Rasd knows {}. For another one: rasd agent run <program>", names.join(", ")).into());
+    };
+    let program = agent::find(a.id).ok_or_else(|| format!("{} isn't installed", a.name))?;
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").ok_or("no home directory")?);
+    let session = session.map(|id| agent::session(a, id, &home, &std::env::current_dir().unwrap_or_else(|_| home.clone())));
+    let session = session.transpose()?;
+    if !a.limited {
+        println!("{}", a.may);
+        println!("An alert holds text that an attacker may have written, which could talk it into things.");
+    }
+    if session.is_some() {
+        println!("Alert text becomes part of that session. When you work in it later, with your usual rights, the agent still has it in mind.");
+    }
+    choose(Choice::Agent { agent: a, program, session })
+}
+
+fn own_program(program: &str, args: &[&str]) -> Done {
+    let program = match program.contains('/') {
+        true => std::path::absolute(program)?,
+        false => agent::find(program).ok_or_else(|| format!("{program} isn't installed"))?,
+    };
+    let mut command = vec![program.display().to_string()];
+    command.extend(args.iter().map(|a| a.to_string()));
+    if command.iter().any(|w| w.chars().any(char::is_whitespace)) {
+        return Err("Spaces in the program or its arguments can't be kept. Put them in a script, and name that".into());
+    }
+    choose(Choice::Command(command))
+}
+
+/// Writes the choice where only root can.
+fn choose(choice: Choice) -> Done {
+    println!("This is kept in {}, which only root can write.", agent::SETTINGS);
+    setup::choose_agent(&choice)?;
+    println!("New alerts are passed to {}.", choice.text());
+    if !store()?.is_recording() {
+        println!("It takes effect once the recorder runs: see rasd setup.");
+    }
+    Ok(())
+}
+
+fn details(out: &mut String, numbers: &[&str]) -> Done {
+    let dir = default_dir().ok_or("no home directory; set RASD_DIR")?;
+    let numbers = numbers.iter().map(|n| n.trim_start_matches('#').parse());
+    let numbers: Vec<u64> = numbers.collect::<Result<_, _>>().map_err(|_| "give the numbers that rasd alerts shows")?;
+    *out += &tell::report(&dir, &numbers)?;
+    Ok(())
+}
+
 fn alerts(out: &mut String) -> Done {
     let dir = default_dir().ok_or("no home directory; set RASD_DIR")?;
-    let found = guard::findings(&dir)?;
-    list(out, &found, &format!("{}/guard/findings", dir.display()));
+    let (numbers, found): (Vec<u64>, Vec<_>) = guard::numbered(&dir)?.into_iter().unzip();
+    let skip = found.len().saturating_sub(50);
+    for (n, f) in numbers.iter().zip(&found).skip(skip) {
+        *out += &format!("{n:>4}  {}  {:<18}{}\n", time::format(f.ts), f.check, f.text);
+    }
+    if skip > 0 {
+        *out += &format!("({skip} older ones are in {}/guard/findings)\n", dir.display());
+    }
     if found.is_empty() {
         *out += "Nothing found by the checks below. That doesn't prove the system is clean.\n";
     }
@@ -398,6 +512,10 @@ fn alerts(out: &mut String) -> Done {
     }
     if guard::unscanned(&dir) {
         *out += "What was here before Rasd counts as known. To see it: rasd audit\n";
+    }
+    let choice = Choice::current();
+    if !matches!(choice, Choice::Nothing) {
+        *out += &format!("New alerts are passed to {}\n", choice.text());
     }
     if !store()?.is_recording() {
         *out += "\nNot watching now: start rasd-recorder\n";

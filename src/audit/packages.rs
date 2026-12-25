@@ -89,13 +89,17 @@ fn unescape(text: &str) -> String {
 impl Packages {
     /// Reads all lists, which takes about a second.
     pub fn load() -> Self {
-        Self::pacman(None).or_else(Self::dpkg).unwrap_or_default()
+        Self::pacman(None).or_else(Self::dpkg).or_else(|| Self::rpm(None)).unwrap_or_default()
     }
 
     /// Reads only what is needed to judge one file.
     pub fn of_file(path: &Path) -> Self {
         match owner(&path.to_string_lossy()) {
-            Owned::By(name) => Self::pacman(Some(&name)).or_else(|| {
+            Owned::By(name) => Self::pacman(Some(&name)).or_else(|| Self::rpm(Some(&name)).filter(|_| !Path::new(DPKG).exists())).or_else(|| {
+                // With neither list, as on Alpine, nothing is known about the file.
+                if !Path::new(DPKG).exists() {
+                    return None;
+                }
                 let file = Wanted { package: 0, mode: None, uid: 0, size: 0, sum: String::new() };
                 let names = vec![(name.clone(), PathBuf::from(DPKG).join(name))];
                 let files = HashMap::from([(path.to_string_lossy().into_owned(), file)]);
@@ -192,6 +196,45 @@ impl Packages {
         }
         p.changed = dpkg_verify(None);
         (!p.files.is_empty()).then_some(p)
+    }
+
+    /// What rpm knows, which is as much as pacman does.
+    fn rpm(only: Option<&str>) -> Option<Self> {
+        let format = "[%{=NAME}\t%{FILEMODES:octal}\t%{FILEUSERNAME}\t%{LONGFILESIZES}\t%{FILEDIGESTS}\t%{FILENAMES}\n]";
+        let mut rpm = Command::new("rpm");
+        rpm.args(["-q", "--qf", format]).args(only.map_or(vec!["-a"], |name| vec!["--", name]));
+        let out = rpm.env("LC_ALL", "C").stdin(Stdio::null()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success())?;
+        let users = fs::read_to_string("/etc/passwd").unwrap_or_default();
+        let p = Self::from_rpm(&String::from_utf8_lossy(&out.stdout), &users, only.is_some());
+        (!p.files.is_empty()).then_some(p)
+    }
+
+    fn from_rpm(text: &str, users: &str, all: bool) -> Self {
+        let number = |user: &str| users.lines().find_map(|l| l.strip_prefix(user)?.strip_prefix(':')?.split(':').nth(1)?.parse().ok());
+        let mut uids: HashMap<&str, u32> = HashMap::from([("root", 0)]);
+        let mut p = Packages { known: true, all, ..Default::default() };
+        let mut known: HashMap<&str, usize> = HashMap::new();
+        for line in text.lines() {
+            let mut fields = line.splitn(6, '\t');
+            let (Some(name), Some(mode), Some(user), Some(size), Some(sum), Some(path)) =
+                (fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let Ok(mode) = u32::from_str_radix(mode, 8) else { continue };
+            // Folders and links are left out, as with the others.
+            if mode & libc::S_IFMT != libc::S_IFREG || !all && !matters(path) {
+                continue;
+            }
+            let package = *known.entry(name).or_insert_with(|| {
+                p.names.push((name.to_string(), PathBuf::from("/nonexistent")));
+                p.names.len() - 1
+            });
+            let uid = *uids.entry(user).or_insert_with(|| number(user).unwrap_or(u32::MAX));
+            let size = size.parse().unwrap_or(0);
+            p.files.insert(now_at(path), Wanted { package, mode: Some(mode & 0o7777), uid, size, sum: sum.to_string() });
+        }
+        p
     }
 
     /// Whether these lists can tell where a file is from.
@@ -301,6 +344,14 @@ mod tests {
     fn reads_what_debian_says() {
         let all = dpkg_changes("??5??????   /bin/x\n??5?????? c /etc/pam.d/sudo\nmissing     /usr/bin/y\n??.......   /usr/bin/z\n");
         assert_eq!(all, HashMap::from([("/usr/bin/x".to_string(), false), ("/etc/pam.d/sudo".to_string(), true)]));
+    }
+
+    #[test]
+    fn reads_what_rpm_says() {
+        let p = Packages::from_rpm("sudo\t0104111\troot\t9\tab\t/usr/bin/sudo\nsudo\t040755\troot\t0\t\t/usr/lib/sudo\npolkit\t0100600\tpolkitd\t1\tcd\t/etc/polkit-1/x\n", "root:x:0:0::/:\npolkitd:x:114:114::/:\n", false);
+        assert!(matches!(p.origin(Path::new("/usr/bin/sudo")), Origin::Package("sudo", w) if w.mode == Some(0o4111) && w.uid == 0));
+        assert!(matches!(p.origin(Path::new("/etc/polkit-1/x")), Origin::Package("polkit", w) if w.uid == 114));
+        assert!(matches!(p.origin(Path::new("/usr/lib/sudo")), Origin::Nobody));
     }
 
     #[test]

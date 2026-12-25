@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -44,6 +45,12 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
         ("etc/crontab", "scheduled job"),
         ("etc/anacrontab", "scheduled job"),
         ("var/spool/cron", "scheduled job"),
+        ("etc/crontabs", "scheduled job"),
+        ("var/spool/cron/crontabs", "scheduled job"),
+        ("var/spool/cron/atjobs", "job to run later"),
+        ("var/spool/cron/tabs", "scheduled job"),
+        ("var/spool/atjobs", "job to run later"),
+        ("var/spool/atd", "job to run later"),
         ("etc/profile", "shell startup file"),
         ("etc/profile.d", "shell startup file"),
         ("etc/bash.bashrc", "shell startup file"),
@@ -53,6 +60,23 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
         ("etc/xdg/autostart", "program started at login"),
         ("etc/ld.so.preload", "library loaded into every program"),
         ("etc/modules-load.d", "list of kernel modules to load"),
+        ("etc/modprobe.d", "rule for loading kernel modules"),
+        ("etc/ld.so.conf", "list of library folders"),
+        ("etc/ld.so.conf.d", "list of library folders"),
+        ("etc/rc.local", "script run at start"),
+        ("etc/local.d", "script run at start"),
+        ("etc/init.d", "service script"),
+        ("var/spool/at", "job to run later"),
+        ("run/systemd/system", "system service until the next restart"),
+        ("etc/NetworkManager/dispatcher.d", "script run when the network changes"),
+        ("etc/update-motd.d", "script run at login"),
+        ("etc/dnf/libdnf5-plugins/actions.d", "package manager hook"),
+        ("etc/apt/apt.conf.d", "package manager setting"),
+        ("etc/yum.repos.d", "list of package sources"),
+        ("etc/zypp/repos.d", "list of package sources"),
+        ("etc/apk/repositories", "list of package sources"),
+        ("etc/apk/commit_hooks.d", "package manager hook"),
+        ("usr/lib/zypp/plugins/commit", "package manager hook"),
         ("etc/pacman.d/hooks", "pacman hook"),
         ("etc/pacman.conf", "list of package sources"),
         ("etc/apt/sources.list", "list of package sources"),
@@ -66,6 +90,7 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
         ("etc/pam.d", "login rule (PAM)"),
         ("usr/lib/pam.d", "login rule (PAM)"),
         ("usr/lib/security", "login module (PAM)"),
+        ("usr/lib64/security", "login module (PAM)"),
         ("usr/lib/x86_64-linux-gnu/security", "login module (PAM)"),
     ];
     let user = [
@@ -82,6 +107,7 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
         (".zshenv", "shell startup file"),
         (".zprofile", "shell startup file"),
         (".zlogin", "shell startup file"),
+        (".bash_aliases", "shell startup file"),
         (".config/fish/config.fish", "shell startup file"),
         (".config/fish/conf.d", "shell startup file"),
         (".xprofile", "shell startup file"),
@@ -94,6 +120,8 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
     };
     let mut all = at(root, &system);
     all.extend(at(home, &user));
+    // Where this is a link, what it leads to has a place of its own.
+    all.retain(|p| !(p.path.ends_with("spool/cron/crontabs") && p.path.is_symlink()));
     all
 }
 
@@ -157,7 +185,10 @@ fn is_leftover(path: &Path) -> bool {
     let unit = path.components().any(|c| c.as_os_str() == "systemd")
         && !path.to_string_lossy().contains("-generators/");
     let units = ["service", "socket", "timer", "path", "mount", "automount", "target", "slice", "swap", "conf"];
+    // rpm writes a file under a name like `x;6b2e3449` and then renames it.
+    let unfinished = name.rsplit_once(';').is_some_and(|(_, n)| n.len() == 8 && n.bytes().all(|b| b.is_ascii_hexdigit()));
     name.starts_with('.')
+        || unfinished
         || endings.iter().any(|e| name.ends_with(e))
         || unit && !path.extension().is_some_and(|e| units.iter().any(|u| *u == e))
 }
@@ -254,7 +285,7 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
                 break;
             }
             let packaged = path.starts_with("/usr") || path.starts_with("/etc");
-            if packaged && wait && Path::new("/var/lib/pacman/db.lck").exists() && !is_urgent(path) {
+            if packaged && wait && packages_busy() && !is_urgent(path) {
                 later = true;
                 continue;
             }
@@ -281,7 +312,8 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
     // Forget what is gone, so that it counts as new if it comes back.
     let names: BTreeSet<String> = now.keys().map(|p| plain(&p.to_string_lossy())).collect();
     for name in g.log.memory.names("file") {
-        if Path::new(&name).starts_with(&place.path) && !names.contains(&name) {
+        let own_folder = Path::new(&name) != place.path && g.log.memory.get("file", &name).is_some_and(|v| v.starts_with("closed folder "));
+        if Path::new(&name).starts_with(&place.path) && !names.contains(&name) && !own_folder {
             g.log.memory.remove("file", &name);
         }
     }
@@ -297,16 +329,66 @@ fn check_closed(g: &mut Guard, place: &Place, first: bool, wait: bool) -> Outcom
         return Outcome::Closed;
     }
     if !first && old.is_some() {
-        if wait && Path::new("/var/lib/pacman/db.lck").exists() {
+        if wait && packages_busy() {
             return Outcome::Later;
         }
         let text = format!("Changed {}: {name}", place.what);
-        if !g.report_again(CHECK, text) {
+        // An update of the folder's package puts files here anew, and which one changed can't be seen.
+        let told = match package_updated(&name, m.ctime()) {
+            true => g.note(CHECK, &format!("{name} {print}"), format!("{text}, while packages changed")),
+            false => g.report_again(CHECK, text),
+        };
+        if !told {
             return Outcome::Closed;
         }
     }
     g.log.memory.set("file", &name, &print);
     Outcome::Closed
+}
+
+/// Seconds that may pass from a change until the package manager writes down what it did.
+const PACKAGE_RUN: i64 = 900;
+
+/// Whether the package that owns a folder was installed or updated at about this time. Other
+/// packages don't count, so that any update at all doesn't hide what turns up here.
+fn package_updated(folder: &str, at: i64) -> bool {
+    let Owned::By(package) = owner(folder) else { return false };
+    let near = |m: fs::Metadata| (-5..PACKAGE_RUN).contains(&(m.mtime() - at));
+    let in_folder = |dir: &str| fs::read_dir(dir).into_iter().flatten().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e));
+    // pacman keeps `name-version-release` folders, dpkg `name.list` or `name:arch.list` files.
+    let pacman = in_folder("/var/lib/pacman/local").filter(|(n, _)| n.rsplitn(3, '-').last() == Some(&package));
+    let dpkg = in_folder("/var/lib/dpkg/info").filter(|(n, _)| n.strip_suffix(".list").is_some_and(|n| n.split(':').next() == Some(&package)));
+    let rpm = || run("rpm", &["-q", "--qf", "%{INSTALLTIME}\n", &package]).filter(|r| r.0);
+    let rpm_near = |(_, times): (bool, String)| times.lines().filter_map(|t| t.parse::<i64>().ok()).any(|t| (-PACKAGE_RUN..PACKAGE_RUN).contains(&(t - at)));
+    pacman.chain(dpkg).any(|(_, e)| e.metadata().is_ok_and(near)) || rpm().is_some_and(rpm_near)
+}
+
+/// Whether a package manager is at work, as far as it shows. Until it is done, what it installs
+/// may not be in its lists yet.
+pub fn packages_busy() -> bool {
+    Path::new("/var/lib/pacman/db.lck").exists()
+        || ["/usr/lib/sysimage/rpm/.rpm.lock", "/var/lib/rpm/.rpm.lock"].iter().any(|f| locked(f))
+        || Path::new("/var/lib/dpkg").exists() && runs_as_root(&["dpkg", "apt-get", "apt"])
+        || Path::new("/lib/apk").exists() && runs_as_root(&["apk"])
+}
+
+/// Whether root runs a program of one of these names. Their locks can't be seen by others, and a
+/// name alone could be taken by anyone.
+fn runs_as_root(names: &[&str]) -> bool {
+    let all = fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter(|e| e.metadata().is_ok_and(|m| m.uid() == 0))
+        .any(|e| fs::read_to_string(e.path().join("comm")).is_ok_and(|c| names.contains(&c.trim_end())))
+}
+
+/// Whether someone holds a lock on a file, which rpm does while it changes things.
+fn locked(path: &str) -> bool {
+    let Ok(file) = File::open(path) else { return false };
+    // SAFETY: all zeros is a valid `flock`, and it asks about the whole file.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as libc::c_short;
+    // SAFETY: an open file and a `flock` that lives through the call.
+    let asked = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) };
+    asked == 0 && lock.l_type != libc::F_UNLCK as libc::c_short
 }
 
 /// Places where packages don't put anything, so there is no reason to wait for one to finish.
@@ -396,19 +478,55 @@ pub fn owner(path: &str) -> Owned {
             None => {}
         }
     }
+    // Alpine.
+    if matches!(answer, Owned::Nobody)
+        && let Some((ok, text)) = run("apk", &["info", "-W", real])
+    {
+        let package = text.split_once(" is owned by ").and_then(|(_, p)| p.split_whitespace().next()?.rsplitn(3, '-').last());
+        return match package {
+            Some(name) if ok => Owned::By(name.to_string()),
+            _ if text.contains("Could not find owner") => Owned::No,
+            _ => Owned::Unclear,
+        };
+    }
+    // Fedora, openSUSE and their relatives. `rpm` alone can be there on others, as a tool.
+    if matches!(answer, Owned::Nobody) {
+        return match run("rpm", &["-qf", "--qf", "%{NAME}\n", real]) {
+            Some((true, text)) => Owned::By(text.lines().next().unwrap_or("").trim().to_string()),
+            Some((false, text)) if text.contains("is not owned by any package") => Owned::No,
+            Some(_) => Owned::Unclear,
+            None => Owned::Nobody,
+        };
+    }
     answer
 }
 
 fn verified(g: &mut Guard, path: &Path) -> bool {
     let Some(name) = path.to_str() else { return false };
     let Owned::By(owner) = owner(name) else { return false };
+    // apk compares folders, not packages.
+    let folder = path.parent().filter(|_| Path::new("/lib/apk").exists() || Path::new("/usr/lib/apk").exists());
+    let key = folder.map_or_else(|| owner.clone(), |f| f.to_string_lossy().into_owned());
     g.verified.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(5));
-    if !g.verified.contains_key(&owner) {
-        let compare = run("pacman", &["-Qkk", &owner]).or_else(|| run("dpkg", &["-V", &owner]));
+    if !g.verified.contains_key(&key) {
+        let compare = match folder {
+            Some(folder) => apk_changes(folder),
+            None => run("pacman", &["-Qkk", &owner]).or_else(|| run("dpkg", &["-V", &owner])).or_else(|| run("rpm", &["-V", &owner])),
+        };
         let Some((_, differences)) = compare else { return false };
-        g.verified.insert(owner.clone(), (Instant::now(), differences));
+        g.verified.insert(key.clone(), (Instant::now(), differences));
     }
-    g.verified.get(&owner).is_some_and(|(_, d)| !d.contains(name))
+    g.verified.get(&key).is_some_and(|(_, d)| !d.contains(name))
+}
+
+/// The files in a folder that apk finds changed, with their full paths. All of the system would
+/// take far too long.
+fn apk_changes(folder: &Path) -> Option<(bool, String)> {
+    let folder = folder.to_str()?.trim_start_matches('/');
+    // The first leaves out settings, and the second is mostly about them.
+    let lists = [run("apk", &["audit", "--system", folder])?, run("apk", &["audit", folder])?];
+    let paths = lists.iter().flat_map(|(_, text)| text.lines().filter_map(|l| l.split_once(' ')));
+    Some((true, paths.map(|(_, path)| format!("/{path}\n")).collect()))
 }
 
 /// The program that a unit, scheduled job or desktop entry starts. Only the program is named,

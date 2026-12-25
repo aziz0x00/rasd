@@ -14,6 +14,7 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Findings written per hour and check. Something that sets off thousands must neither fill the
 /// disk nor drown out the other checks.
@@ -142,7 +143,6 @@ impl Log {
         Ok(Log { dir, memory, status: BTreeMap::new(), hour: 0, this_hour: HashMap::new() })
     }
 
-    #[cfg(test)]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -202,7 +202,15 @@ fn write(dir: &Path, list: &str, ts: i64, check: &str, text: &str) -> io::Result
     // The journal's levels for a warning and for information.
     let level = if list == QUIET { 6 } else { 4 };
     say(&format!("<{level}>{check}: {text}"));
-    append(dir, list, &format!("{ts}\t{check}\t{text}\n"))
+    if list == QUIET {
+        return append(dir, list, &format!("{ts}\t{check}\t{text}\n"));
+    }
+    // An alert gets a number, by which it can be asked for. The guard and the watch over the disks
+    // both write here.
+    static NUMBERS: Mutex<()> = Mutex::new(());
+    let _held = NUMBERS.lock();
+    let n = read_in(dir, list)?.last().map_or(0, |f| f.0) + 1;
+    append(dir, list, &format!("{ts}\t{check}\t{text}\t{n}\n"))
 }
 
 fn append(dir: &Path, name: &str, line: &str) -> io::Result<()> {
@@ -223,27 +231,35 @@ pub fn note(dir: &Path, f: &Finding) -> io::Result<()> {
 
 /// Reads the findings back, oldest first.
 pub fn findings(dir: &Path) -> io::Result<Vec<Finding>> {
-    read(dir, FINDINGS)
+    Ok(numbered(dir)?.into_iter().map(|f| f.1).collect())
+}
+
+/// The findings with their numbers, oldest first.
+pub fn numbered(dir: &Path) -> io::Result<Vec<(u64, Finding)>> {
+    read_in(&dir.join("guard"), FINDINGS)
 }
 
 /// Reads back what was too weak to be a finding, oldest first.
 pub fn quiet(dir: &Path) -> io::Result<Vec<Finding>> {
-    read(dir, QUIET)
+    Ok(read_in(&dir.join("guard"), QUIET)?.into_iter().map(|f| f.1).collect())
 }
 
-fn read(dir: &Path, list: &str) -> io::Result<Vec<Finding>> {
+fn read_in(dir: &Path, list: &str) -> io::Result<Vec<(u64, Finding)>> {
     let mut all = Vec::new();
+    let mut n = 0;
     for name in [&format!("{list}.old"), list] {
-        let text = match fs::read(dir.join("guard").join(name)) {
+        let text = match fs::read(dir.join(name)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             text => text?,
         };
         for line in String::from_utf8_lossy(&text).lines() {
-            let mut f = line.splitn(3, '\t');
+            let mut f = line.splitn(4, '\t');
             if let (Some(ts), Some(check), Some(text)) = (f.next(), f.next(), f.next())
                 && let Ok(ts) = ts.parse()
             {
-                all.push(Finding { ts, check: plain(check), text: plain(text) });
+                // Lines from before alerts had numbers are counted.
+                n = f.next().and_then(|n| n.parse().ok()).unwrap_or(n + 1);
+                all.push((n, Finding { ts, check: plain(check), text: plain(text) }));
             }
         }
     }

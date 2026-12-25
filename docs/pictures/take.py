@@ -269,7 +269,7 @@ def top(s, look, name):
             time.sleep(1.0)
 
     watch(4)
-    for key in ("4", "5", "Enter"):
+    for key in ("3", "5", "Enter"):
         s.keys(key, wait=1.0)
         watch(4)
     p = Picture(s.columns, s.rows, look, "Rasd shows what runs, which ports are open and what the guard found, then opens the process behind an alert")
@@ -300,9 +300,9 @@ def still(title, *keys, rows=None, marks=(), wait=1.5):
 SHOTS = {
     "top": (120, 34, top),
     "home": (120, 40, still("The first page of Rasd", marks=[(0.1, 2), (46.5, 2), (82.5, 2), (0.1, 12), (62.2, 13), (43.4, 38)])),
-    "year": (120, 34, still("A year of history", "3", "-", "-", "-", rows=30)),
+    "year": (120, 34, still("A year of history", "4", "-", "-", "-", rows=30)),
     "process": (120, 34, still("One process", ":", "=9341", "Enter", wait=45)),
-    "connections": (120, 34, still("What can be reached from outside, and who the apps talked to", "4")),
+    "connections": (120, 34, still("What can be reached from outside, and who the apps talked to", "3")),
     "alerts": (120, 20, still("What the guard found", "5", "j", rows=16)),
 }
 

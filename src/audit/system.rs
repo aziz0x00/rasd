@@ -546,7 +546,24 @@ pub fn quick(s: &System) -> Vec<Weak> {
     ssh(s, &mut out);
     keys(s, &mut out);
     impostors(s, &mut out);
+    hashes(s, &mut out);
     out
+}
+
+/// Password hashes are for root alone.
+fn hashes(s: &System, out: &mut Vec<Weak>) {
+    for name in ["etc/shadow", "etc/gshadow"] {
+        let path = s.root.join(name);
+        if fs::metadata(&path).is_ok_and(|m| m.mode() & 0o004 != 0) {
+            out.push(Weak {
+                key: format!("readable {name}"),
+                level: Level::Serious,
+                what: format!("everyone can read /{name}, which holds password hashes"),
+                why: "Any program here can copy them and try passwords against them.".into(),
+                fix: format!("sudo chmod o-r /{name}"),
+            });
+        }
+    }
 }
 
 /// One line of the sudo rules, with those that go on in the next line put together.

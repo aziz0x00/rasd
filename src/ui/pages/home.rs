@@ -564,8 +564,9 @@ fn card(ui: &Ui, c: &mut Canvas, mut a: Area, each: i32) {
     let t = ui.theme;
     // One block, set apart by a shade of the terminal's own background.
     let back = t.band;
+    // A filter that leaves no app leaves nothing to show about one.
+    let Some(app) = ui.selected.as_ref().filter(|_| !ui.list.is_empty()) else { return };
     c.wipe(a.x, a.y, a.w, a.tall(), back);
-    let Some(app) = &ui.selected else { return };
     // Without much height, the hours need the empty rows.
     let gap = (a.tall() >= 13) as i32;
     a = Area { x: a.x + PAD, y: a.y + gap, w: a.w - 2 * PAD, end: a.end - gap };
