@@ -4,6 +4,7 @@
 //! tells. It never stops a program, and it can't prove that a system is clean. Malware that has
 //! root can hide from it.
 
+mod cause;
 pub(crate) mod code;
 mod connect;
 mod containers;
@@ -16,11 +17,15 @@ pub(crate) mod starts;
 mod startup;
 mod supply;
 mod watch;
+mod ways;
 
+pub use cause::{Cause, FILE as CAUSES, Parent, boot, causes};
 pub use log::{findings, note, status};
-pub(crate) use log::{plain, short};
+pub use log::plain;
+pub(crate) use log::short;
 
 use crate::{say, time, vet};
+use cause::Suspect;
 use log::Log;
 use startup::Outcome;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -100,10 +105,44 @@ pub struct Guard {
     verified: startup::Verified,
     /// Units that were just reported, so that switching them on isn't reported again.
     reported_units: HashMap<PathBuf, Instant>,
+    /// The process behind what is being looked at.
+    suspect: Option<Suspect>,
+    /// Those behind findings that still run.
+    running: Vec<Cause>,
     stop: &'static AtomicBool,
 }
 
 impl Guard {
+    /// Does something, and keeps a process as the cause of what that finds.
+    fn blaming<T>(&mut self, suspect: Suspect, look: impl FnOnce(&mut Self) -> T) -> T {
+        self.suspect = Some(suspect);
+        let result = look(self);
+        self.suspect = None;
+        result
+    }
+
+    /// Keeps what is known about the process behind a finding.
+    fn keep_cause(&mut self, f: &Finding) {
+        let Some(cause) = self.suspect.as_ref().and_then(Cause::read) else { return };
+        if let Err(e) = self.log.add_cause(f, &cause) {
+            say(&format!("can't write down what caused a finding: {e}"));
+        }
+        if cause.runs() {
+            self.running.push(cause);
+        }
+    }
+
+    /// Notes when those that caused findings end.
+    fn look_for_ends(&mut self) {
+        let (running, ended) = std::mem::take(&mut self.running).into_iter().partition(Cause::runs);
+        self.running = running;
+        for cause in ended {
+            if let Err(e) = self.log.add_end(&cause, time::now()) {
+                say(&format!("can't write down when a process ended: {e}"));
+            }
+        }
+    }
+
     /// Reports something once for good, however often it is seen again. Returns whether it has
     /// been written down, now or before.
     fn report(&mut self, check: &str, key: &str, text: String) -> bool {
@@ -125,6 +164,9 @@ impl Guard {
             say(&format!("can't write a finding down: {e}"));
             true
         });
+        if room {
+            self.keep_cause(&finding);
+        }
         let now = time::awake();
         self.shown.retain(|t| now - t < 60.0);
         if room && self.notify && self.shown.len() < NOTIFY_PER_MINUTE {
@@ -148,6 +190,11 @@ impl Guard {
 }
 
 #[cfg(test)]
+pub fn cause_of(pid: i32) -> Option<Cause> {
+    Cause::read(&Suspect::of(pid))
+}
+
+#[cfg(test)]
 impl Guard {
     fn for_test(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("rasd-{name}-{}", std::process::id()));
@@ -160,6 +207,8 @@ impl Guard {
             notify: false,
             verified: Default::default(),
             reported_units: HashMap::new(),
+            suspect: None,
+            running: Vec::new(),
             stop: Box::leak(Box::default()),
         }
     }
@@ -235,6 +284,8 @@ pub fn start(dir: &Path, roots: Roots, stop: &'static AtomicBool) -> io::Result<
         notify: roots.notify,
         verified: Default::default(),
         reported_units: HashMap::new(),
+        suspect: None,
+        running: causes(dir).into_values().filter(|c| c.ended.is_none() && c.runs()).collect(),
         stop,
     };
     let watcher = Watcher::new()?;
@@ -266,8 +317,8 @@ struct Run {
     poll: programs::Poll,
     kernel: PathBuf,
     starts: starts::Starts,
-    /// The path is missing if it isn't known.
-    recent: VecDeque<(i32, u64, Option<String>)>,
+    /// With their start in nanoseconds after boot. The path is missing if it isn't known.
+    recent: VecDeque<(u64, Suspect)>,
     /// The group of processes that the guard itself can see.
     space: Option<u64>,
     connections: connect::Connections,
@@ -275,6 +326,8 @@ struct Run {
     modules: String,
     supply: supply::Supply,
     containers: containers::Containers,
+    ways: ways::Ways,
+    sys: PathBuf,
     firmware: PathBuf,
     vet: PathBuf,
     /// Packages that are being updated, and whose maintainers aren't checked yet.
@@ -308,6 +361,8 @@ impl Run {
             modules: String::new(),
             supply: supply::Supply::new(&roots.root, &roots.home),
             containers: containers::Containers::new(&roots.docker, &roots.home),
+            ways: Default::default(),
+            sys: roots.root.join("sys"),
             firmware: roots.root.join("sys/class/dmi/id"),
             vet: roots.vet,
             updated: BTreeSet::new(),
@@ -325,7 +380,7 @@ impl Run {
         programs::check_firmware(&mut self.g, &self.firmware);
         self.g.log.memory.set("state", "learned", "yes");
         self.g.learning = false;
-        let (mut next_look, mut next_sweep, mut next_connect) = (0.0, 0.0, 0.0);
+        let (mut next_look, mut next_sweep, mut next_connect, mut next_ways) = (0.0, 0.0, 0.0, 0.0);
         while !self.g.stop.load(Ordering::Relaxed) {
             self.save();
             let due = self.pending.iter().map(|p| p.due).fold(next_look, f64::min);
@@ -341,12 +396,18 @@ impl Run {
             let now = time::awake();
             if now >= next_look {
                 next_look = now + 1.0;
+                self.g.look_for_ends();
                 self.look_at_programs();
                 self.supply.look(&mut self.g);
                 self.containers.look(&mut self.g);
+                self.ways.look_at_usb(&mut self.g, &self.sys);
                 self.look_at_stopped();
                 self.ask_aur();
                 self.hear_from_aur();
+            }
+            if now >= next_ways {
+                next_ways = now + ways::EVERY;
+                self.ways.look(&mut self.g);
             }
             if now >= next_connect {
                 next_connect = now + CONNECT_EVERY;
@@ -523,7 +584,8 @@ impl Run {
                 if exe.ends_with(" (deleted)") && parent.and_then(programs::exe).as_ref() == Some(&exe) {
                     continue;
                 }
-                programs::check_start(&mut self.g, &exe, parent, &parent.map(programs::name).unwrap_or_default());
+                let suspect = Suspect { path: Some(exe.clone()), ..Suspect::of(pid) };
+                self.g.blaming(suspect, |g| programs::check_start(g, &exe, parent, &parent.map(programs::name).unwrap_or_default()));
             }
         }
         let mut last = std::mem::take(&mut self.modules);
@@ -551,16 +613,17 @@ impl Run {
             if self.space.is_some_and(|own| own != s.space) {
                 continue;
             }
-            programs::check_noted(&mut self.g, s);
+            let suspect = Suspect::noted(s, programs::noted_path(&s.path).filter(|p| p.starts_with('/')));
+            self.g.blaming(suspect.clone(), |g| programs::check_noted(g, s));
             if s.path.ends_with("/makepkg") {
                 // A package that is built by hand, outside the helpers' folders.
                 if let Ok(dir) = fs::read_link(format!("/proc/{}/cwd", s.pid))
                     && !self.helpers.iter().any(|h| dir.starts_with(h))
                 {
-                    install::check(&mut self.g, &dir);
+                    self.g.blaming(suspect.clone(), |g| install::check(g, &dir));
                 }
             }
-            self.recent.push_back((s.pid, s.start, programs::noted_path(&s.path)));
+            self.recent.push_back((s.start, suspect));
         }
         self.recent.drain(..self.recent.len().saturating_sub(RECENT));
         // One that hides right away is found here, long before its id gets its turn.
@@ -596,10 +659,13 @@ impl Run {
     fn look_at_connections(&mut self) {
         let recent = &self.recent;
         let path_of = |(pid, start): (i32, u64)| {
-            let noted = recent.iter().rev().find(|r| (r.0, r.1) == (pid, start)).and_then(|r| r.2.clone());
             // For a script this is the script, and not the shell that runs it.
-            let noted = noted.filter(|p| p.starts_with('/'));
-            noted.or_else(|| programs::exe(pid).filter(|_| programs::is_same(pid, start)))
+            let noted = recent.iter().rev().find(|r| (r.1.pid, r.0) == (pid, start)).map(|r| r.1.clone());
+            let mut suspect = noted.unwrap_or(Suspect::of(pid));
+            if suspect.path.is_none() {
+                suspect.path = programs::exe(pid).filter(|_| programs::is_same(pid, start));
+            }
+            suspect.path.is_some().then_some(suspect)
         };
         let reach = self.connections.look(&mut self.g, &self.kernel, path_of, CONNECT_EVERY as i64);
         self.g.log.status(connect::CHECK, reach);
@@ -609,7 +675,7 @@ impl Run {
         let name = programs::name(pid);
         let name = if name.is_empty() { "A process".to_string() } else { name };
         let text = format!("{name} is running as process {pid}, but is missing from the system's process list");
-        self.g.report(programs::HIDDEN, &format!("{pid} {name}"), text);
+        self.g.blaming(Suspect::of(pid), |g| g.report(programs::HIDDEN, &format!("{pid} {name}"), text));
     }
 
     fn look_for_hidden(&mut self) {
@@ -677,5 +743,33 @@ impl Run {
         let here = self.helpers.iter().any(|h| h.is_dir());
         let scripts = if here { "yay and paru build scripts" } else { "no yay or paru folder" };
         self.g.log.status(install::CHECK, format!("{scripts}; maintainers {maintainers}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_what_caused_a_finding() {
+        let mut g = Guard::for_test("cause");
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = child.id() as i32;
+        g.blaming(Suspect::of(pid), |g| g.report("Programs", "a", "a\tb".into()));
+        g.report("Programs", "c", "c".into());
+        let dir = g.log.dir().parent().unwrap().to_path_buf();
+        // Told once, so kept once, and only for what it is behind.
+        g.blaming(Suspect::of(pid), |g| g.report("Programs", "a", "a\tb".into()));
+        let all = causes(&dir);
+        let f = &findings(&dir).unwrap()[0];
+        let cause = &all[&format!("{}\t{}\t{}", f.ts, f.check, f.text)];
+        assert_eq!((all.len(), cause.pid, cause.ended), (1, pid, None));
+        g.look_for_ends();
+        assert_eq!(g.running.len(), 1);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        g.look_for_ends();
+        assert!(g.running.is_empty() && causes(&dir).values().all(|c| c.ended.is_some()));
+        let _ = fs::remove_dir_all(dir);
     }
 }

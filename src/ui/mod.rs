@@ -3,25 +3,38 @@
 
 mod alerts;
 mod canvas;
+mod cause;
 mod config;
 mod data;
+mod file;
+mod filter;
+mod inside;
+mod outside;
 mod pages;
+mod shell;
 mod tasks;
 mod term;
 mod theme;
 mod when;
 
 use crate::disks::{self, Space};
+use crate::net::counters::Peer;
+use crate::net::log::OTHERS;
 use crate::row::{App, CPUS, SWAP};
 use crate::store::Store;
 use crate::time;
 use alerts::Alerts;
 use config::Config;
-use data::{HOUR, History, Live, NET, Stretch, Task, Uses, Wanted, app_uses, hour_of, midnight};
+use file::File;
+use filter::{Filter, Has};
+use inside::Inside;
+use data::{HOUR, History, Live, NET, Side, Stretch, Task, Uses, Wanted, app_uses, hour_of, midnight};
+use outside::Outside;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::io;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tasks::{Column, Line, SIGNALS};
@@ -44,13 +57,23 @@ enum View {
     Home,
     Processes,
     History,
+    Ways,
     Alerts,
 }
-const VIEWS: [(View, &str); 4] = [
-    (View::Home, "Home"), (View::Processes, "Processes"), (View::History, "History"), (View::Alerts, "Alerts"),
+const VIEWS: [(View, &str); 5] = [
+    (View::Home, "Home"), (View::Processes, "Processes"), (View::History, "History"),
+    (View::Ways, "Connections"), (View::Alerts, "Alerts"),
 ];
 
 const RANGES: [&str; 5] = ["Day", "Week", "Month", "Year", "All"];
+/// The section with the connections, on the page of an app or a process.
+const LINKS: usize = 1;
+/// The other sections with what belongs to a process. The first one has its family.
+const THREADS: usize = 2;
+const FILES: usize = 3;
+const ENVIRONMENT: usize = 4;
+/// The section with the heat map, on the first page.
+const MAP: usize = 2;
 const DAYS: usize = 0;
 const WEEK: usize = 1;
 const MONTH: usize = 2;
@@ -67,6 +90,53 @@ enum Open {
     App(App),
     /// Its id, when it started, and its name.
     Process(i32, u64, String),
+    /// The other end of connections.
+    Address(IpAddr),
+    /// A file or a folder.
+    File(PathBuf),
+    /// The process behind an alert, which is given by the line of its finding.
+    Cause(String),
+}
+
+/// A place to come back to: a page with what is open over it, and what was selected there.
+#[derive(Clone)]
+struct Place {
+    view: View,
+    open: Vec<Open>,
+    marks: Vec<Option<(App, Peer)>>,
+    linked: Option<(App, Peer)>,
+    selected: Option<App>,
+    task: Option<i32>,
+    /// The section, and the selected rows.
+    at: [usize; 7],
+    held: bool,
+    time: (usize, Option<i64>, Option<usize>),
+    map: (Option<i64>, Option<Left>),
+    meter: (Meter, bool),
+    /// What was selected of a process.
+    inside: (Option<i32>, Option<Option<i32>>, usize, Option<usize>),
+    /// The alert by its time and name, as others may come in above it.
+    alert: Option<(i64, String)>,
+    cleared: bool,
+    origin: Option<(i64, String, bool)>,
+    filter: (String, Option<(usize, Filter)>),
+}
+
+/// The range, moment and section that a heat map was left from.
+type Left = (usize, Option<i64>, usize);
+
+/// How many places are remembered in each direction.
+const PLACES: usize = 100;
+
+/// The connections of an app with one peer.
+#[derive(Clone)]
+struct Link {
+    app: App,
+    peer: Peer,
+    /// Received and sent.
+    bytes: [u64; 2],
+    /// The hours of the first and the last one, where that is known.
+    seen: Option<(i64, i64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,8 +147,10 @@ enum Mode {
     Go,
     Help,
     Settings,
-    /// Asks before it ends a process.
+    /// Asks which signal to send to processes.
     End,
+    /// Asks for their priority.
+    Nice,
 }
 
 /// One of the rows at the top of the first page.
@@ -111,10 +183,23 @@ pub enum Act {
     Open(App),
     Task(i32),
     Process(i32),
+    Link(usize),
+    /// One of the family of the open process, one of its files, and one of its variables.
+    Kin(i32),
+    Held(Option<i32>),
+    Var(usize),
+    /// A line of a file.
+    Line(usize),
+    Port(usize),
+    /// The number of an open port, wherever it is in the list.
+    PortNumber(u16),
+    Address(IpAddr),
     Sort(usize),
     SortTasks(Column),
     Range(usize),
     At(i64),
+    /// An app in the part of the time that starts then, on a heat map.
+    Moment(App, i64),
     Meter(Meter),
     Alert(usize),
     Theme(&'static str),
@@ -164,6 +249,12 @@ impl<K: Hash + Eq> Steady<K> {
     }
 }
 
+/// A process by its id, its start and its name.
+type Target = (i32, u64, String);
+
+/// The values that a process can have for its priority. Less means more of the processor.
+const NICE: std::ops::Range<i32> = -20..20;
+
 struct Ui {
     live: Live,
     history: History,
@@ -208,6 +299,41 @@ struct Ui {
     /// How far a list without a selection is scrolled.
     scroll: usize,
 
+    /// The processes that were tagged.
+    tags: BTreeMap<i32, (u64, String)>,
+    /// Whether the list of processes stays as it is.
+    still: bool,
+
+    /// The open process between its parents and its children, and which of them is selected.
+    family: Vec<Line>,
+    kin: Option<i32>,
+    /// What it has open, and the selected file and variable.
+    inside: Option<Inside>,
+    fd: Option<Option<i32>>,
+    var: usize,
+    /// Which section is shown next to its family, if someone chose one.
+    tab: Option<usize>,
+
+    /// The file that is open, and the selected line of it.
+    file: Option<File>,
+    line: usize,
+    /// The hour that is selected on the heat map.
+    cell: Option<i64>,
+    left: Option<Left>,
+
+    /// The connections on the page, and the selected one.
+    links: Vec<Link>,
+    /// The same without a filter.
+    all_links: Vec<Link>,
+    /// How many apps and processes there are without a filter.
+    all_apps: usize,
+    all_tasks: usize,
+    all_family: usize,
+    link: usize,
+    linked: Option<(App, Peer)>,
+    /// What was selected below each open page, to come back to it.
+    marks: Vec<Option<(App, Peer)>>,
+
     /// The row at the top whose graph is shown, and whether someone chose it.
     meter: Meter,
     picked: bool,
@@ -219,18 +345,36 @@ struct Ui {
     /// How full the disks were, and when that was read.
     room: (i64, Vec<(i64, Space)>),
 
+    /// What can get into this computer.
+    outside: Outside,
+
     alerts: Alerts,
     alert: usize,
     /// Whether cleared alerts are shown too.
     cleared: bool,
+    /// The alert that led to the history, by time and name, and whether cleared ones were shown.
+    origin: Option<(i64, String, bool)>,
+    /// The lines of the page about the process behind an alert, and when they were made.
+    leads: Vec<cause::Lead>,
+    led: Instant,
 
+    /// Where Ctrl-O and Ctrl-I go, with the nearest place at the end.
+    before: Vec<Place>,
+    after: Vec<Place>,
+
+    /// What was typed after `/`, the section whose list it is for, and what it means.
     filter: String,
+    sieve: Option<(usize, Filter)>,
+    /// The processes that hold the port of the filter, when that was found out, and whether some
+    /// are hidden.
+    holders: Option<(String, Instant, HashSet<i32>, bool)>,
     mode: Mode,
     input: String,
     pick: usize,
-    /// The process that the open box is about.
-    ending: Option<(i32, u64, String)>,
-    /// After a first `g`.
+    /// The processes that the open box is about: id, start and name.
+    targets: Vec<Target>,
+    /// What is selected, and since when.
+    spot: (u64, Instant),
     toast: Option<(String, Instant)>,
     size: (i32, i32),
     /// Whether to go to the background.
@@ -293,6 +437,8 @@ fn show(store: Store) -> io::Result<()> {
         let busy = ui.history.work(SLICE);
         let wait = if busy { Duration::ZERO } else { next.saturating_duration_since(Instant::now()) };
         let wait = if fade.is_some() { wait.min(FRAME) } else { wait };
+        // Text that moves takes its next step.
+        let wait = canvas.next.map_or(wait, |next| wait.min(Duration::from_secs_f64(next + 0.002)));
         if std::mem::take(&mut ui.pause) {
             term.suspend()?;
         }
@@ -304,7 +450,7 @@ fn show(store: Store) -> io::Result<()> {
                 Key::Click(x, y) => {
                     // After one click, the picture is out of date until it is drawn again.
                     if let Some(act) = canvas.take().and_then(|c| c.into_hit(x, y)) {
-                        ui.act(act);
+                        ui.jump(|ui| ui.act(act));
                         ui.prepare();
                     } else if ui.mode != Mode::Page && ui.mode != Mode::Filter {
                         ui.mode = Mode::Page;
@@ -355,20 +501,49 @@ impl Ui {
             folded: HashSet::from([2]),
             held: false,
             scroll: 0,
+            tags: BTreeMap::new(),
+            still: false,
+            family: Vec::new(),
+            kin: None,
+            inside: None,
+            fd: None,
+            var: 0,
+            tab: None,
+            file: None,
+            line: 0,
+            cell: None,
+            left: None,
+            links: Vec::new(),
+            all_links: Vec::new(),
+            all_apps: 0,
+            all_tasks: 0,
+            all_family: 0,
+            link: 0,
+            linked: None,
+            marks: Vec::new(),
             meter: Meter::Cpu,
             picked: false,
             trouble: Vec::new(),
             known: Vec::new(),
             places: Vec::new(),
             room: (i64::MIN, Vec::new()),
+            outside: Outside::default(),
             alerts: Alerts::default(),
             alert: 0,
             cleared: false,
+            origin: None,
+            leads: Vec::new(),
+            led: Instant::now(),
+            before: Vec::new(),
+            after: Vec::new(),
             filter: String::new(),
+            sieve: None,
+            holders: None,
             mode: Mode::Page,
             input: String::new(),
             pick: 0,
-            ending: None,
+            targets: Vec::new(),
+            spot: (0, Instant::now()),
             toast: None,
             size: (80, 24),
             pause: false,
@@ -389,7 +564,7 @@ impl Ui {
         let had = self.alerts.open();
         self.alerts.refresh(self.history.store.dir(), self.clock);
         // The one being read stays selected.
-        if self.page() == Some(View::Alerts) && had > 0 {
+        if self.view == View::Alerts && had > 0 {
             self.alert += self.alerts.open().saturating_sub(had);
         }
         self.toast.take_if(|t| t.1.elapsed() > Duration::from_secs(6));
@@ -459,30 +634,199 @@ impl Ui {
         self.history.usage_for(&self.stretch())
     }
 
-    fn matches(&self, name: &str) -> bool {
-        name.to_lowercase().contains(&self.filter.to_lowercase())
+    /// The section of the page whose list `/` is about, and what its rows have.
+    fn sifted(&self) -> Option<(usize, Has)> {
+        let at = self.focus;
+        Some(match (self.open.last(), self.view) {
+            (Some(Open::App(_)), _) if at == LINKS => (LINKS, Has::Ports),
+            (Some(Open::App(_)), _) => (0, Has::Users),
+            (Some(Open::Process(..)), _) => (at, if at == LINKS { Has::Ports } else { Has::Text }),
+            (Some(Open::Address(_)), _) => (0, Has::Ports),
+            (Some(Open::File(_)), _) => (0, Has::Text),
+            (Some(Open::Cause(_)), _) => return None,
+            (_, View::Home | View::Alerts) => (0, Has::Text),
+            (_, View::Processes) => (0, Has::Users),
+            (_, View::History) => (1, Has::Text),
+            (_, View::Ways) => (at, Has::Ports),
+        })
     }
 
-    fn matches_task(&self, t: &Task) -> bool {
-        self.filter.is_empty()
-            || t.pid.to_string() == self.filter
-            || [&t.name, &*t.user, &*t.command].iter().any(|s| self.matches(s))
+    /// The filter of a section, if it has one.
+    fn sieve(&self, section: usize) -> Option<&Filter> {
+        self.sieve.as_ref().filter(|s| s.0 == section).map(|s| &s.1)
+    }
+
+    /// Changes what a list is filtered by, which starts it from the top.
+    fn sift(&mut self, section: usize, has: Has, text: &str) {
+        self.filter = text.trim().into();
+        self.sieve = (!self.filter.is_empty()).then(|| (section, Filter::new(&self.filter, has)));
+        (self.cursor, self.row, self.held) = (0, 0, false);
+        (self.link, self.linked, self.line, self.scroll) = (0, None, 0, 0);
+        (self.kin, self.fd, self.alert) = (None, None, 0);
+        self.select_var(0);
+    }
+
+    fn unsift(&mut self) {
+        self.filter.clear();
+        self.sieve = None;
+    }
+
+    /// The rows of a list that are shown, of `n`. `fits` tells which ones fit the filter.
+    fn shown(&self, section: usize, n: usize, fits: impl Fn(&Filter, usize) -> bool) -> Vec<usize> {
+        match self.sieve(section) {
+            Some(f) => (0..n).filter(|i| fits(f, *i)).collect(),
+            None => (0..n).collect(),
+        }
+    }
+
+    fn ports(&self) -> &[outside::Port] {
+        self.outside.ways.as_ref().map_or(&[], |w| &w.ports)
+    }
+
+    fn port_rows(&self) -> Vec<usize> {
+        let all = self.ports();
+        self.shown(0, all.len(), |f, i| {
+            let p = &all[i];
+            f.fits(&[&p.port.to_string(), if p.tcp { "tcp" } else { "udp" }, &p.owner.name, &p.addr, p.reach.name()], Some(p.port))
+        })
+    }
+
+    fn thread_rows(&self) -> Vec<usize> {
+        let all = &self.live.threads;
+        self.shown(THREADS, all.len(), |f, i| f.fits(&[&all[i].0.to_string(), &all[i].1], None))
+    }
+
+    fn file_rows(&self) -> Vec<usize> {
+        let all = self.files();
+        self.shown(FILES, all.len(), |f, i| f.fits(&[&all[i].path, all[i].kind], None))
+    }
+
+    /// Only names are looked at, as a filter would tell something about the values.
+    fn var_rows(&self) -> Vec<usize> {
+        let all = self.vars();
+        self.shown(ENVIRONMENT, all.len(), |f, i| f.fits(&[&all[i]], None))
+    }
+
+    fn line_rows(&self) -> Vec<usize> {
+        let all = self.file.as_ref().map_or(&[][..], |f| &f.lines);
+        self.shown(0, all.len(), |f, i| f.fits(&[&all[i]], None))
+    }
+
+    /// The processes that fit the filter.
+    fn fitting(&mut self) -> impl Fn(&Task) -> bool + use<> {
+        let here = self.page() == Some(View::Processes) || self.app().is_some();
+        let sieve = self.sieve(0).filter(|_| here).cloned();
+        let port = sieve.as_ref().and_then(|f| f.port()).map(str::to_string);
+        if self.holders.as_ref().map(|h| &h.0) != port.as_ref() || self.holders.as_ref().is_some_and(|h| h.1.elapsed() > ORDER) {
+            self.holders = port.map(|p| {
+                let (pids, hidden) = filter::holders(&p);
+                (p, Instant::now(), pids, hidden)
+            });
+        }
+        let holders = self.holders.as_ref().map(|h| h.2.clone());
+        // While a name is being typed, its start is enough.
+        let user = sieve.as_ref().and_then(|f| f.user()).unwrap_or_default();
+        let whole = self.live.tasks.iter().any(|t| t.user.to_lowercase() == user);
+        move |t| {
+            let Some(f) = &sieve else { return true };
+            let name = t.user.to_lowercase();
+            let is = |user: &str| if whole { name == user } else { name.starts_with(user) };
+            let holds = |_: &str| holders.as_ref().is_none_or(|h| h.contains(&t.pid));
+            f.fits_with(&[&t.name, &t.user, &t.command, &t.pid.to_string()], holds, is)
+        }
     }
 
     /// The sections of the page that can have the keys. The first is the main one.
     fn sections(&self) -> usize {
         match (self.open.last(), self.view) {
-            (Some(Open::App(_)), _) => 2,
+            (Some(Open::App(_)), _) => 3,
+            (Some(Open::Process(..)), _) => 5,
             (Some(_), _) => 1,
-            (_, View::Home) => 1 + (self.size.1 >= pages::LOW) as usize,
-            (_, View::History) => 2,
+            (_, View::Home) if self.size.1 < pages::LOW => 1,
+            (_, View::Home) => 2 + pages::has_map(self) as usize,
+            (_, View::History | View::Ways) => 2,
             _ => 1,
         }
+    }
+
+    /// Whether a section is on the page, as there may be no connections, or no room for them.
+    fn has_section(&self, i: usize) -> bool {
+        self.app().is_none() || i != LINKS || !self.all_links.is_empty() && pages::has_room(self.size)
+    }
+
+    /// Gives the keys to the next section, or the one before.
+    fn next_section(&mut self, by: usize) {
+        if self.process().is_some() {
+            // The family is one, and what belongs to the process is the other.
+            self.focus = if self.focus == 0 { self.tab() } else { 0 };
+            return;
+        }
+        let n = self.sections();
+        let next = |i: usize| (i + by) % n;
+        self.focus = std::iter::successors(Some(next(self.focus)), |i| Some(next(*i)))
+            .find(|i| self.has_section(*i))
+            .unwrap_or(0);
+    }
+
+    fn in_links(&self) -> bool {
+        match self.open.last() {
+            Some(Open::App(_) | Open::Process(..)) => self.focus == LINKS,
+            Some(Open::Address(_)) => true,
+            Some(Open::File(_) | Open::Cause(_)) => false,
+            None => self.view == View::Ways && self.focus == LINKS,
+        }
+    }
+
+    /// Whether the keys go to the heat map of the first page.
+    fn in_map(&self) -> bool {
+        self.page() == Some(View::Home) && self.focus == MAP
+    }
+
+    /// The selected hour on that map, which shows a week.
+    fn map_hour(&self) -> i64 {
+        let now = hour_of(self.clock);
+        self.cell.unwrap_or(now).clamp(midnight(now, -6), now)
     }
 
     /// Whether the keys go to the list of apps, or to the one of processes.
     fn in_apps(&self) -> bool {
         matches!((self.page(), self.focus), (Some(View::Home), 0) | (Some(View::History), 1))
+    }
+
+    /// Shows the next part of what belongs to the open process, or the one before.
+    fn next_tab(&mut self, by: usize) {
+        self.focus = LINKS + (self.focus - LINKS + by) % ENVIRONMENT;
+    }
+
+    /// Which section with what belongs to the open process is shown next to its family.
+    fn tab(&self) -> usize {
+        self.tab.unwrap_or(if self.links.is_empty() { THREADS } else { LINKS })
+    }
+
+    fn files(&self) -> &[inside::Held] {
+        self.inside.as_ref().and_then(|i| i.files.as_deref().ok()).unwrap_or_default()
+    }
+
+    fn vars(&self) -> &[String] {
+        self.inside.as_ref().and_then(|i| i.names.as_deref().ok()).unwrap_or_default()
+    }
+
+    /// The selected one of the open files, by its place among all.
+    fn file_row(&self) -> usize {
+        let rows = self.file_rows();
+        let chosen = self.fd.and_then(|fd| self.files().iter().position(|f| f.fd == fd));
+        chosen.filter(|i| rows.contains(i)).or(rows.first().copied()).unwrap_or(0)
+    }
+
+    /// The selected process of the family, which is the open one until someone chooses.
+    fn kin(&self) -> Option<i32> {
+        let pid = |l: &Line| self.live.tasks[l.task].pid;
+        let there = |p: &i32| self.family.iter().any(|l| pid(l) == *p);
+        self.kin.filter(there).or(self.process().filter(there)).or(self.family.first().map(pid))
+    }
+
+    fn in_family(&self) -> bool {
+        self.process().is_some() && self.focus == 0
     }
 
     fn in_tasks(&self) -> bool {
@@ -497,13 +841,64 @@ impl Ui {
         self.watch_meters();
         let swap_shown = home && (self.sort == BY_SWAP || self.meter == Meter::Swap);
         let tasks = page == Some(View::Processes) || !self.open.is_empty();
-        self.live.want(Wanted {
-            tasks,
+        let card = home && pages::has_map(self);
+        let mut wanted = Wanted {
+            tasks: tasks || card,
+            only: self.selected.clone().filter(|_| card),
             swap: swap_shown || self.open.last().is_some() || tasks && self.size.0 >= tasks::WIDE,
             threads: self.process(),
-        });
+            talks: match self.open.last() {
+                Some(Open::Process(pid, ..)) => Some(Side::Process(*pid)),
+                Some(Open::Address(addr)) => Some(Side::Address(*addr)),
+                None if self.view == View::Ways => Some(Side::All),
+                _ => None,
+            },
+        };
+        self.live.hold(self.still);
+        self.live.want(wanted.clone());
+        if !self.tags.is_empty() {
+            let alive = inside::alive(self.tags.iter().map(|(pid, t)| (*pid, t.0)));
+            self.tags.retain(|pid, t| alive.contains(&(*pid, t.0)));
+        }
+        self.look_inside();
+        // A number that is typed there can be a port.
+        if self.mode == Mode::Go && self.input.bytes().any(|b| b.is_ascii_digit()) {
+            self.outside.look();
+        }
+        if page == Some(View::Ways) {
+            self.outside.look();
+            let rows = self.port_rows();
+            if !rows.contains(&self.line) {
+                self.line = rows.iter().rev().find(|i| **i < self.line).or(rows.first()).copied().unwrap_or(0);
+            }
+            let hour = hour_of(self.clock);
+            self.history.listen(midnight(hour, 0), hour + HOUR);
+        }
+        if let Some(Open::Address(addr)) = self.open.last() {
+            self.history.ask(*addr);
+        }
+        if let Some(Open::File(path)) = self.open.last() {
+            if self.file.as_ref().is_none_or(|f| f.path != *path || f.is_old()) {
+                self.file = Some(File::read(path));
+            }
+            let rows = self.line_rows();
+            if !rows.contains(&self.line) {
+                self.line = rows.iter().rev().find(|i| **i < self.line).or(rows.first()).copied().unwrap_or(0);
+            }
+        } else {
+            self.file = None;
+        }
+        if !matches!(self.open.last(), Some(Open::Cause(_))) {
+            self.leads.clear();
+        } else if self.leads.is_empty() || self.led.elapsed() > ORDER {
+            (self.leads, self.led) = (self.find_leads(), Instant::now());
+        }
         if home {
-            self.history.look_at(hour_of(self.clock));
+            let hour = hour_of(self.clock);
+            self.history.look_at(hour, 7);
+            if card {
+                self.history.listen(midnight(hour, -6), hour + HOUR);
+            }
             let minute = self.clock / 60;
             if self.room.0 != minute {
                 self.room = (minute, disks::past(self.history.store.dir()));
@@ -514,8 +909,11 @@ impl Ui {
             self.history.add_up(&time);
             if self.app().is_some() {
                 self.history.listen(time.from, time.until);
+                if self.past.is_some() {
+                    self.history.look_at(self.at(), 1);
+                }
             } else if self.range == DAYS {
-                self.history.look_at(self.at());
+                self.history.look_at(self.at(), 1);
             }
             // Most stretches are ready right away, which avoids a flash of half an answer.
             if !self.history.usage_for(&time).is_done() {
@@ -525,14 +923,134 @@ impl Ui {
         if home || page == Some(View::History) {
             self.list_apps();
         }
+        if card && wanted.only != self.selected {
+            wanted.only = self.selected.clone();
+            self.live.want(wanted);
+        }
         if tasks {
             self.list_tasks();
         } else {
             // They point into what is known only while a page shows processes.
             self.lines.clear();
         }
+        self.list_links();
+        if !self.has_section(self.focus) {
+            self.focus = 0;
+        }
         let most = self.alert_rows().saturating_sub(1);
         self.alert = self.alert.min(most);
+        let mut spot = std::hash::DefaultHasher::new();
+        (self.view as u8, self.open.len(), self.focus, self.mode as u8, self.pick).hash(&mut spot);
+        (&self.selected, self.task, self.link, self.line, self.alert, self.size).hash(&mut spot);
+        (self.kin, self.fd, self.var, self.scroll).hash(&mut spot);
+        if self.spot.0 != spot.finish() {
+            self.spot = (spot.finish(), Instant::now());
+        }
+    }
+
+    /// Reads what the open process has, and finds its family.
+    fn look_inside(&mut self) {
+        self.family.clear();
+        let Some(Open::Process(pid, start, _)) = self.open.last() else {
+            self.inside = None;
+            return;
+        };
+        let (pid, start) = (*pid, *start);
+        if !self.live.tasks.iter().any(|t| (t.pid, t.stat.start) == (pid, start)) {
+            self.inside = None;
+            return;
+        }
+        self.family = tasks::family(&self.live.tasks, pid);
+        self.all_family = self.family.len();
+        if let Some(f) = self.sieve(0).cloned() {
+            let tasks = &self.live.tasks;
+            self.family.retain(|l| f.fits(&[&tasks[l.task].name, &tasks[l.task].pid.to_string()], None));
+            // Without what is in between, the branches would lead nowhere.
+            self.family.iter_mut().for_each(|l| l.lead.clear());
+        }
+        if self.focus > 0 {
+            self.tab = Some(self.focus);
+        }
+        if !self.inside.as_ref().is_some_and(|i| i.is_of(pid, start)) {
+            self.inside = Some(Inside::new(pid, start));
+        }
+        let whole = self.tab == Some(FILES);
+        if let Some(inside) = &mut self.inside {
+            inside.look(self.live.taken(), whole);
+            if self.focus != ENVIRONMENT {
+                inside.shown = None;
+            }
+        }
+        let keep = |rows: Vec<usize>, at: usize| if rows.contains(&at) { at } else { rows.first().copied().unwrap_or(0) };
+        self.select_var(keep(self.var_rows(), self.var));
+        self.scroll = keep(self.thread_rows(), self.scroll);
+    }
+
+    fn list_links(&mut self) {
+        let live = |t: &crate::net::counters::Talk| Link { app: t.app.clone(), peer: t.peer, bytes: t.bytes, seen: None };
+        self.links = match self.open.last() {
+            Some(Open::App(app)) => {
+                let peers = self.history.talks.by_app.get(app).into_iter().flatten();
+                peers.map(|(peer, bytes)| Link { app: app.clone(), peer: *peer, bytes: *bytes, seen: None }).collect()
+            }
+            // Another process may have the number of one that ended.
+            Some(Open::Process(pid, start, _)) if self.live.find(*pid).is_some_and(|p| p.0 == *start) => {
+                self.live.talks.iter().map(live).collect()
+            }
+            Some(Open::Address(addr)) => {
+                let past = self.history.contacts(*addr).into_iter().flatten();
+                let mut all: HashMap<(App, Peer), Link> = past
+                    .map(|((app, peer), (bytes, first, last))| {
+                        let link = Link { app: app.clone(), peer: *peer, bytes: *bytes, seen: Some((*first, *last)) };
+                        ((app.clone(), *peer), link)
+                    })
+                    .collect();
+                // The last minutes aren't written yet. Otherwise the same bytes are in both.
+                let now = hour_of(self.clock);
+                for t in &self.live.talks {
+                    let link = all.entry((t.app.clone(), t.peer)).or_insert_with(|| live(t));
+                    link.bytes = [0, 1].map(|i| link.bytes[i].max(t.bytes[i]));
+                    link.seen = link.seen.or(Some((now, now)));
+                }
+                all.into_values().collect()
+            }
+            None if self.view == View::Ways => {
+                let past = self.history.talks.by_app.iter().flat_map(|(app, peers)| peers.iter().map(move |p| (app, p)));
+                let mut all: HashMap<(App, Peer), Link> = past
+                    .map(|(app, (peer, bytes))| {
+                        ((app.clone(), *peer), Link { app: app.clone(), peer: *peer, bytes: *bytes, seen: None })
+                    })
+                    .collect();
+                for t in &self.live.talks {
+                    let link = all.entry((t.app.clone(), t.peer)).or_insert_with(|| live(t));
+                    link.bytes = [0, 1].map(|i| link.bytes[i].max(t.bytes[i]));
+                }
+                all.into_values().collect()
+            }
+            _ => Vec::new(),
+        };
+        // Those that were added up when they were stored go last.
+        self.links.sort_by(|a, b| {
+            let key = |l: &Link| (l.peer == OTHERS, std::cmp::Reverse(l.bytes[0].saturating_add(l.bytes[1])), l.peer);
+            key(a).cmp(&key(b)).then_with(|| a.app.cmp(&b.app))
+        });
+        let section = if matches!(self.open.last(), Some(Open::Address(_))) { 0 } else { LINKS };
+        self.all_links = self.links.clone();
+        if let Some(f) = self.sieve(section).cloned() {
+            let names = &self.history.names;
+            self.links.retain(|l| {
+                let (address, kind) = pages::parts(&l.peer);
+                f.fits(&[&*l.app, &address, &kind, names.of(l.peer.addr).unwrap_or_default()], Some(l.peer.port))
+            });
+        }
+        let same = |l: &Link| self.linked.as_ref().is_some_and(|k| k.0 == l.app && k.1 == l.peer);
+        let place = self.links.iter().position(same);
+        self.link = place.unwrap_or(self.link.min(self.links.len().saturating_sub(1)));
+    }
+
+    fn select_link(&mut self, i: usize) {
+        self.link = i.min(self.links.len().saturating_sub(1));
+        self.linked = self.links.get(self.link).map(|l| (l.app.clone(), l.peer));
     }
 
     fn list_apps(&mut self) {
@@ -555,7 +1073,11 @@ impl Ui {
             };
             usage.apps.iter().map(|(a, u)| (a.clone(), of(u))).collect()
         };
-        list.retain(|(app, u)| u.iter().any(|v| *v > 0.0) && (self.filter.is_empty() || self.matches(app)));
+        list.retain(|(_, u)| u.iter().any(|v| *v > 0.0));
+        self.all_apps = list.len();
+        if let Some(f) = self.sieve((self.view == View::History) as usize) {
+            list.retain(|(app, _)| f.fits(&[app], None));
+        }
         let swaps = &self.live.swaps;
         let (k, sign) = (self.sort, self.reverse);
         let value = |x: &(App, Uses)| match k {
@@ -585,9 +1107,10 @@ impl Ui {
     fn list_tasks(&mut self) {
         let app = self.app().cloned();
         let here = |t: &Task| app.as_ref().is_none_or(|a| *a == t.app);
-        let mut order: Vec<usize> = (0..self.live.tasks.len())
-            .filter(|i| here(&self.live.tasks[*i]) && self.matches_task(&self.live.tasks[*i]))
-            .collect();
+        let fits = self.fitting();
+        let mut order: Vec<usize> = (0..self.live.tasks.len()).filter(|i| here(&self.live.tasks[*i])).collect();
+        self.all_tasks = order.len();
+        order.retain(|i| fits(&self.live.tasks[*i]));
         let (tasks, column, reverse) = (&self.live.tasks, self.task_sort, self.task_reverse);
         self.lines = if self.tree && app.is_none() && self.filter.is_empty() {
             tasks::tree(tasks, &self.folded)
@@ -713,8 +1236,11 @@ impl Ui {
     }
 
     fn act(&mut self, act: Act) {
+        if self.mode == Mode::Filter {
+            self.mode = Mode::Page;
+        }
         match act {
-            Act::Press(key) => self.press(key),
+            Act::Press(key) => self.handle(key),
             Act::View(i) => self.show(i),
             Act::Focus(i) => self.focus = i,
             Act::Select(app) => {
@@ -726,7 +1252,7 @@ impl Ui {
                 (self.selected, self.held) = (Some(app), true);
             }
             Act::Open(app) => {
-                self.filter.clear();
+                self.unsift();
                 self.enter(Open::App(app));
             }
             Act::Task(pid) => {
@@ -738,16 +1264,67 @@ impl Ui {
                 (self.task, self.held) = (Some(pid), true);
             }
             Act::Process(pid) => {
-                if let Some((start, name, _)) = self.live.find(pid) {
-                    self.enter(Open::Process(pid, start, name));
+                // A list that was paused can hold what ended since, and its number may be taken again.
+                let listed = self.live.tasks.iter().find(|t| t.pid == pid).map(|t| t.stat.start);
+                match self.live.find(pid) {
+                    Some((start, name, _)) if listed.is_none_or(|s| s == start) => {
+                        self.enter(Open::Process(pid, start, name));
+                    }
+                    _ => self.say("Ended"),
                 }
             }
+            Act::Link(i) => {
+                let again = self.in_links() && self.link == i;
+                if self.app().is_some() || self.process().is_some() || self.page() == Some(View::Ways) {
+                    self.focus = LINKS;
+                }
+                self.select_link(i);
+                if again {
+                    self.choose();
+                }
+            }
+            Act::Kin(pid) => {
+                let again = self.focus == 0 && self.kin() == Some(pid);
+                (self.focus, self.kin) = (0, Some(pid));
+                if again {
+                    self.choose();
+                }
+            }
+            Act::Held(fd) => {
+                let again = self.focus == FILES && self.files().get(self.file_row()).is_some_and(|f| f.fd == fd);
+                (self.focus, self.fd) = (FILES, Some(fd));
+                if again {
+                    self.choose();
+                }
+            }
+            Act::Var(i) => {
+                let again = self.focus == ENVIRONMENT && self.var == i;
+                self.focus = ENVIRONMENT;
+                self.select_var(i);
+                if again {
+                    self.choose();
+                }
+            }
+            Act::Address(addr) => self.enter(Open::Address(addr)),
+            Act::PortNumber(port) => {
+                self.show(3);
+                self.sift(0, Has::Ports, &format!(":{port}"));
+            }
+            Act::Port(i) => {
+                let again = self.focus == 0 && self.line == i;
+                (self.focus, self.line) = (0, i);
+                if again {
+                    self.choose();
+                }
+            }
+            Act::Line(i) if self.line == i => self.choose(),
+            Act::Line(i) => self.line = i,
             Act::Sort(i) if self.sort == i => self.reverse = !self.reverse,
             Act::Sort(i) => (self.sort, self.reverse) = (i, false),
             Act::SortTasks(c) if self.task_sort == c => self.task_reverse = !self.task_reverse,
             Act::SortTasks(c) => (self.task_sort, self.task_reverse, self.tree) = (c, false, false),
             Act::Meter(m) => (self.meter, self.picked, self.focus) = (m, true, 1),
-            Act::Alert(i) if self.alert == i => self.press(Key::Enter),
+            Act::Alert(i) if self.alert == i => self.handle(Key::Enter),
             Act::Alert(i) => self.alert = i,
             Act::Range(i) => (self.range, self.wider) = (i, None),
             Act::At(ts) => {
@@ -755,10 +1332,22 @@ impl Ui {
                     self.show(2);
                     self.range = DAYS;
                 } else if ts == self.at() {
-                    return self.press(Key::Enter);
+                    return self.handle(Key::Enter);
                 }
                 self.focus = 0;
                 self.go(ts);
+            }
+            Act::Moment(app, ts) => {
+                let left = (self.range, self.past, if self.view == View::Home { MAP } else { 1 });
+                let months = self.view == View::History && self.range >= YEAR;
+                if self.view == View::Home {
+                    self.cell = Some(ts);
+                }
+                self.act(Act::Open(app));
+                // An app shows the time before the moment, so a month is seen from its end.
+                self.range = if months { MONTH } else { DAYS };
+                self.go(if months { when::month_start(ts, 1) - HOUR } else { ts });
+                self.left = Some(left);
             }
             Act::Theme(name) => {
                 self.set_theme(name);
@@ -768,7 +1357,7 @@ impl Ui {
                 self.pick = i;
                 self.turn(1);
             }
-            Act::Signal(i) if self.pick == i => self.press(Key::Enter),
+            Act::Signal(i) if self.pick == i => self.handle(Key::Enter),
             Act::Signal(i) => self.pick = i,
             Act::Show(overlay) => {
                 self.mode = match overlay {
@@ -783,6 +1372,14 @@ impl Ui {
             }
             Act::Nothing => {}
         }
+    }
+
+    fn select_var(&mut self, i: usize) {
+        // A value stays on the screen only as long as its line is selected.
+        if let Some(inside) = self.inside.as_mut().filter(|_| self.var != i) {
+            inside.shown = None;
+        }
+        self.var = i;
     }
 
     /// Whatever was on the page with the alerts counts as seen once it is left.
@@ -807,7 +1404,9 @@ impl Ui {
         self.open.clear();
         self.reset();
         (self.past, self.range, self.wider, self.picked, self.cleared) = (None, DAYS, None, false, false);
-        (self.cursor, self.selected, self.alert) = (0, None, 0);
+        (self.cursor, self.selected, self.alert, self.origin) = (0, None, 0, None);
+        (self.cell, self.left) = (None, None);
+        self.tags.clear();
     }
 
     fn only_home_has_swap(&mut self) {
@@ -818,8 +1417,14 @@ impl Ui {
 
     /// Starts at the top of a page.
     fn reset(&mut self) {
-        self.filter.clear();
+        self.unsift();
+        if self.mode == Mode::Filter {
+            self.mode = Mode::Page;
+        }
         (self.focus, self.scroll, self.row, self.task, self.held) = (0, 0, 0, None, false);
+        (self.link, self.linked, self.line) = (0, None, 0);
+        self.leads.clear();
+        (self.kin, self.fd, self.var, self.still) = (None, None, 0, false);
     }
 
     fn enter(&mut self, open: Open) {
@@ -835,9 +1440,13 @@ impl Ui {
             self.selected = Some(app.clone());
         }
         // Going from one to another by name doesn't pile them up.
-        if self.open.len() >= 2 || matches!((self.open.last(), &open), (Some(_), Open::App(_))) {
+        let file = matches!(open, Open::File(_));
+        let same = |a: &Open| !file && std::mem::discriminant(a) == std::mem::discriminant(&open);
+        if self.open.last().is_some_and(|last| same(last) || matches!((last, &open), (Open::Process(..), Open::App(_)))) {
             self.open.pop();
         }
+        self.marks.resize(self.open.len(), None);
+        self.marks.push(self.linked.take());
         self.open.push(open);
         self.reset();
         self.prepare();
@@ -847,14 +1456,30 @@ impl Ui {
     fn close(&mut self) {
         let closed = self.open.pop();
         self.reset();
+        self.linked = self.marks.get(self.open.len()).cloned().flatten();
         self.held = true;
         if self.open.is_empty() && self.view == View::Home {
             self.past = None;
         }
+        if let Some((range, past, focus)) = self.left.take_if(|_| self.open.is_empty()) {
+            (self.range, self.past, self.focus) = (range, past, focus);
+        }
         self.prepare();
-        if let Some(Open::Process(pid, ..)) = closed {
+        if !self.leads.is_empty() {
+            self.line = self.lead_to(closed.as_ref());
+        } else if let Some(Open::Process(pid, ..)) = closed {
             self.row = self.lines.iter().position(|l| self.live.tasks[l.task].pid == pid).unwrap_or(0);
             self.task = Some(pid);
+        } else if let Some(Open::Address(addr)) = closed {
+            if self.links.iter().any(|l| l.peer.addr == addr) {
+                self.focus = LINKS;
+            }
+        } else if let (Some(Open::File(path)), Some(file)) = (&closed, &self.file) {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            self.line = file.lines.iter().position(|l| l.trim_end_matches('/') == name).unwrap_or(0);
+        } else if let (Some(Open::File(path)), Some(_)) = (&closed, self.process()) {
+            self.focus = FILES;
+            self.fd = self.files().iter().find(|f| f.open.as_ref() == Some(path)).map(|f| f.fd);
         } else if self.page() == Some(View::History) {
             self.focus = 1;
         }
@@ -913,9 +1538,106 @@ impl Ui {
         }
     }
 
+    // ---------- places ----------
+
+    fn here(&self) -> Place {
+        let alert = self.alert_at(self.alert).and_then(|i| self.alerts.all.get(i));
+        Place {
+            view: self.view,
+            open: self.open.clone(),
+            marks: self.marks.clone(),
+            linked: self.linked.clone(),
+            selected: self.selected.clone(),
+            task: self.task,
+            at: [self.focus, self.cursor, self.row, self.scroll, self.link, self.line, self.alert],
+            held: self.held,
+            time: (self.range, self.past, self.wider),
+            map: (self.cell, self.left),
+            meter: (self.meter, self.picked),
+            inside: (self.kin, self.fd, self.var, self.tab),
+            alert: alert.map(|a| (a.ts, a.name.clone())),
+            cleared: self.cleared,
+            origin: self.origin.clone(),
+            filter: (self.filter.clone(), self.sieve.clone()),
+        }
+    }
+
+    /// Does something, and remembers the place if that led to another one.
+    fn jump(&mut self, what: impl FnOnce(&mut Self)) {
+        let from = self.here();
+        what(self);
+        if from.view != self.view || from.open != self.open {
+            self.after.clear();
+            self.before.push(from);
+            let extra = self.before.len().saturating_sub(PLACES);
+            self.before.drain(..extra);
+        }
+    }
+
+    /// Goes to the place before this one, or after it.
+    fn travel(&mut self, back: bool) {
+        let here = self.here();
+        let (from, to) = if back { (&mut self.before, &mut self.after) } else { (&mut self.after, &mut self.before) };
+        let Some(p) = from.pop() else { return };
+        to.push(here);
+        self.restore(p);
+    }
+
+    /// Opens a page. If it is open already, goes back to the one before it, as that was left. From
+    /// something that is open over the page, it first goes to the page itself.
+    fn flip(&mut self, view: usize) {
+        if self.view != VIEWS[view].0 || !self.open.is_empty() {
+            return self.show(view);
+        }
+        let other = |p: &&Place| p.view != self.view;
+        let last = self.before.iter().rev().find(other).or(self.after.iter().rev().find(other));
+        match last.cloned() {
+            Some(p) => self.restore(p),
+            None => self.show(view),
+        }
+    }
+
+    fn restore(&mut self, p: Place) {
+        self.leave();
+        self.reset();
+        if self.view != p.view {
+            self.tags.clear();
+        }
+        (self.view, self.open, self.marks, self.linked) = (p.view, p.open, p.marks, p.linked);
+        (self.selected, self.task, self.held) = (p.selected, p.task, p.held);
+        [self.focus, self.cursor, self.row, self.scroll, self.link, self.line, self.alert] = p.at;
+        (self.range, self.past, self.wider) = p.time;
+        (self.cell, self.left) = p.map;
+        (self.meter, self.picked) = p.meter;
+        (self.kin, self.fd, self.var, self.tab) = p.inside;
+        (self.cleared, self.origin) = (p.cleared, p.origin);
+        (self.filter, self.sieve) = p.filter;
+        if let Some((ts, name)) = p.alert {
+            self.find_alert(ts, &name);
+        }
+        self.only_home_has_swap();
+    }
+
+    /// Selects an alert again, wherever it is in the list by now.
+    fn find_alert(&mut self, ts: i64, name: &str) {
+        let same = |r: &usize| self.alert_at(*r).is_some_and(|i| {
+            let a = &self.alerts.all[i];
+            a.ts == ts && a.name == name
+        });
+        self.alert = (0..self.alert_rows()).find(same).unwrap_or(0);
+    }
+
     // ---------- keys ----------
 
     fn press(&mut self, key: Key) {
+        match key {
+            Key::Ctrl('o') if self.mode == Mode::Page => self.travel(true),
+            Key::Ctrl('i') if self.mode == Mode::Page => self.travel(false),
+            _ => self.jump(|ui| ui.handle(key)),
+        }
+    }
+
+    fn handle(&mut self, key: Key) {
         if key == Key::Ctrl('c') {
             // Leaves what is open first, as people press it to get out of things.
             match self.mode {
@@ -933,6 +1655,24 @@ impl Ui {
             Mode::Help if up => self.pick = self.pick.saturating_sub(1),
             Mode::Help if matches!(key, Key::Click(..)) => {}
             Mode::Help => self.mode = Mode::Page,
+            Mode::Nice => match key {
+                _ if up || down => {
+                    self.pick = if down { (self.pick + 1).min(NICE.len() - 1) } else { self.pick.saturating_sub(1) };
+                    self.input.clear();
+                }
+                Key::Enter => self.renice(),
+                Key::Esc | Key::Char('q') => self.mode = Mode::Page,
+                Key::Char('-') => self.input = "-".into(),
+                Key::Char(c @ '0'..='9') => {
+                    // Another digit adds to those before it if there is such a value.
+                    let typed = [format!("{}{c}", self.input), c.to_string()];
+                    let find = |t: &String| t.parse().ok().filter(|v| NICE.contains(v));
+                    if let Some((t, v)) = typed.iter().find_map(|t| Some((t, find(t)?))) {
+                        (self.input, self.pick) = (t.clone(), (v - NICE.start) as usize);
+                    }
+                }
+                _ => {}
+            },
             Mode::Settings | Mode::End => {
                 let n = if self.mode == Mode::End { SIGNALS.len() } else { config::NAMES.len() };
                 match key {
@@ -940,6 +1680,14 @@ impl Ui {
                     _ if up => self.pick = (self.pick + n - 1) % n,
                     Key::Enter if self.mode == Mode::End => self.signal(),
                     Key::Esc | Key::Char('q') => self.mode = Mode::Page,
+                    Key::Char(c @ '0'..='9') if self.mode == Mode::End => {
+                        // A second digit adds to the first if there is such a signal.
+                        let typed = [format!("{}{c}", self.input), c.to_string()];
+                        let find = |t: &String| SIGNALS.iter().position(|s| s.1.to_string() == *t);
+                        if let Some((t, i)) = typed.iter().find_map(|t| Some((t, find(t)?))) {
+                            (self.input, self.pick) = (t.clone(), i);
+                        }
+                    }
                     _ if self.mode == Mode::End => {}
                     Key::Char('l' | ' ') | Key::Right | Key::Enter => self.turn(1),
                     Key::Char('h') | Key::Left => self.turn(-1),
@@ -950,22 +1698,53 @@ impl Ui {
         }
     }
 
-    /// Sends what was chosen to the process that the box asked about.
+    /// Sends what was chosen to the processes that the box asked about.
     fn signal(&mut self) {
         self.mode = Mode::Page;
-        let (Some((pid, start, name)), Some(s)) = (self.ending.take(), SIGNALS.get(self.pick)) else { return };
-        // The terminal has to be left in order first.
-        if pid as u32 == std::process::id() && s.1 == libc::SIGSTOP {
-            self.pause = true;
-            return;
-        } else if pid as u32 == std::process::id() && s.1 == libc::SIGKILL {
-            self.quit = true;
-            return;
+        let Some(&(name, number, _)) = SIGNALS.get(self.pick) else { return };
+        let (me, others): (Vec<Target>, _) = self.targets.drain(..).partition(|t| t.0 as u32 == std::process::id());
+        if !others.is_empty() {
+            self.each(name, others, |pid, start| tasks::send(pid, start, number));
         }
-        match tasks::send(pid, start, s.1) {
-            Ok(()) => self.say(&format!("{}: {name} {pid}", s.0)),
-            Err(e) => self.say(&format!("{name} {pid}: {e}")),
+        if !me.is_empty() {
+            // The terminal has to be left in order first.
+            match number {
+                libc::SIGSTOP | libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU => self.pause = true,
+                libc::SIGCONT | libc::SIGCHLD | libc::SIGURG | libc::SIGWINCH => {}
+                _ => self.quit = true,
+            }
         }
+    }
+
+    /// Gives them the nice value that was chosen.
+    fn renice(&mut self) {
+        self.mode = Mode::Page;
+        let nice = NICE.start + self.pick as i32;
+        let all = std::mem::take(&mut self.targets);
+        self.each(&format!("Nice {nice}"), all, |pid, start| tasks::renice(pid, start, nice));
+    }
+
+    /// Does something to each of these processes, and says how that went.
+    fn each(&mut self, what: &str, all: Vec<Target>, act: impl Fn(i32, u64) -> io::Result<()>) {
+        let (n, mut failed) = (all.len(), Vec::new());
+        let one = all.first().map(|(pid, _, name)| format!("{name} {pid}")).unwrap_or_default();
+        for (pid, start, name) in all {
+            if let Err(e) = act(pid, start) {
+                failed.push(format!("{name} {pid}: {e}"));
+            }
+        }
+        self.say(&match (n, failed.len()) {
+            (1, 0) => format!("{what}: {one}"),
+            (1, _) => failed.remove(0),
+            (_, 0) => format!("{what}: {n} processes"),
+            (_, bad) => format!("{what}: {} of {n}. {}", n - bad, failed.join(", ")),
+        });
+    }
+
+    /// The nice values that the processes of the box have.
+    fn nices(&self) -> impl Iterator<Item = i32> {
+        let of = |t: &Target| self.live.tasks.iter().find(|k| (k.pid, k.stat.start) == (t.0, t.1)).map(|k| k.stat.nice);
+        self.targets.iter().filter_map(of)
     }
 
     fn typing_key(&mut self, key: Key) {
@@ -988,7 +1767,7 @@ impl Ui {
             }
             Key::Esc => {
                 if self.mode == Mode::Filter {
-                    self.filter.clear();
+                    self.unsift();
                 }
                 self.mode = Mode::Page;
                 return;
@@ -1010,8 +1789,9 @@ impl Ui {
         match self.mode {
             Mode::Go => self.pick = self.pick.min(self.places().len().saturating_sub(1)),
             _ if self.filter != self.input.trim() => {
-                self.filter = self.input.trim().into();
-                (self.cursor, self.row, self.held) = (0, 0, false);
+                if let Some((section, has)) = self.sifted() {
+                    self.sift(section, has, &self.input.clone());
+                }
             }
             _ => {}
         }
@@ -1041,26 +1821,37 @@ impl Ui {
         found.sort_by_key(|f| f.0);
         // The number of a process, or what can be read as a time, is one, whatever else matches.
         let pid = wanted.parse().ok().and_then(|pid| Some((pid, self.live.find(pid)?.1)));
+        let address = wanted.parse().ok().map(|a: IpAddr| (a.to_string(), "address", Act::Address(a)));
         let process = pid.map(|(pid, name)| (format!("{name} {pid}"), "process", Act::Process(pid)));
         let time = when::parse(&self.input, self.clock).map(|ts| (when::full(ts), "time", Act::At(ts)));
-        process.into_iter().chain(time).chain(found.into_iter().map(|f| f.1)).collect()
+        // With or without the colon, as `/` wants one.
+        let number: Option<u16> = wanted.trim_start_matches(':').parse().ok();
+        let held = self.ports().iter().filter(|p| Some(p.port) == number);
+        let mut ports: Vec<_> = held.map(|p| (format!("{} {}", p.owner.name, p.port), "port", Act::PortNumber(p.port))).collect();
+        ports.dedup_by(|a, b| a.0 == b.0);
+        process.into_iter().chain(ports).chain(address).chain(time).chain(found.into_iter().map(|f| f.1)).collect()
     }
 
     /// Lines on the page with the alerts: those that aren't cleared, a line for the others, and
     /// those too if it was opened.
     fn alert_rows(&self) -> usize {
-        let (open, all) = (self.alerts.open(), self.alerts.all.len());
-        open + if all == open { 0 } else { 1 + if self.cleared { all - open } else { 0 } }
+        self.alert_list().len()
     }
 
-    /// The alert on a line, or nothing for the line that opens the cleared ones.
+    /// The alert on each line, and nothing for the line that opens the cleared ones.
+    fn alert_list(&self) -> Vec<Option<usize>> {
+        let all = &self.alerts.all;
+        let fit = self.shown(0, all.len(), |f, i| {
+            let facts = all[i].facts.iter().map(|x| &*x.1);
+            f.fits(&[&*all[i].name, &*all[i].reason].into_iter().chain(facts).collect::<Vec<_>>(), None)
+        });
+        let (open, cleared): (Vec<_>, Vec<_>) = fit.into_iter().map(Some).partition(|i| i.is_some_and(|i| !all[i].cleared));
+        let more = (!cleared.is_empty()).then_some(None);
+        open.into_iter().chain(more).chain(cleared.into_iter().filter(|_| self.cleared)).collect()
+    }
+
     fn alert_at(&self, row: usize) -> Option<usize> {
-        let open = self.alerts.open();
-        match row {
-            r if r < open => Some(r),
-            r if r == open => None,
-            r => Some(r - 1).filter(|i| *i < self.alerts.all.len()),
-        }
+        self.alert_list().get(row).copied().flatten()
     }
 
     /// Moves within what has the keys.
@@ -1068,16 +1859,40 @@ impl Ui {
         let to = |at: usize, len: usize| {
             (at as i64).saturating_add(by).clamp(0, len.saturating_sub(1) as i64) as usize
         };
+        // The same among rows that a filter left.
+        let along = |rows: &[usize], at: usize| {
+            let place = rows.iter().position(|r| *r == at).unwrap_or(0);
+            rows.get(to(place, rows.len())).copied().unwrap_or(0)
+        };
         // All the way up means the top, whatever is there.
         self.held = by > i64::MIN / 4;
-        if self.in_apps() {
+        if self.in_map() {
+            // Up and down are days, as on the map of the history.
+            self.cell = Some(when::days_from(self.map_hour(), by.clamp(-6, 6)));
+        } else if self.in_apps() {
             self.cursor = to(self.cursor, self.list.len());
             self.selected = self.list.get(self.cursor).map(|(a, _)| a.clone());
         } else if self.in_tasks() {
             self.row = to(self.row, self.lines.len());
             self.task = self.lines.get(self.row).map(|l| self.live.tasks[l.task].pid);
+        } else if self.in_links() {
+            self.select_link(to(self.link, self.links.len()));
+        } else if !self.leads.is_empty() {
+            self.line = to(self.line, self.leads.len());
+        } else if self.file.is_some() {
+            self.line = along(&self.line_rows(), self.line);
+        } else if self.in_family() {
+            let pids: Vec<i32> = self.family.iter().map(|l| self.live.tasks[l.task].pid).collect();
+            let at = pids.iter().position(|p| Some(*p) == self.kin()).unwrap_or(0);
+            self.kin = pids.get(to(at, pids.len())).copied();
+        } else if self.process().is_some() && self.focus == FILES {
+            self.fd = self.files().get(along(&self.file_rows(), self.file_row())).map(|f| f.fd);
+        } else if self.process().is_some() && self.focus == ENVIRONMENT {
+            self.select_var(along(&self.var_rows(), self.var));
         } else if self.process().is_some() {
-            self.scroll = to(self.scroll, self.live.threads.len());
+            self.scroll = along(&self.thread_rows(), self.scroll);
+        } else if self.page() == Some(View::Ways) {
+            self.line = along(&self.port_rows(), self.line);
         } else if self.page() == Some(View::Home) {
             let all = self.meters();
             let at = all.iter().position(|m| *m == self.meter).unwrap_or(0);
@@ -1138,11 +1953,13 @@ impl Ui {
         let tree = self.tree && self.in_tasks() && self.app().is_none() && self.filter.is_empty();
         match key {
             Key::Char('q') => self.quit = true,
-            Key::Char(c @ '1'..='4') => self.show(c as usize - '1' as usize),
-            Key::Tab => self.focus = (self.focus + 1) % self.sections(),
-            Key::BackTab => self.focus = (self.focus + self.sections() - 1) % self.sections(),
+            Key::Char(c @ '1'..='5') => self.flip(c as usize - '1' as usize),
+            Key::Tab => self.next_section(1),
+            Key::BackTab => self.next_section(self.sections() - 1),
             Key::Esc | Key::Backspace => self.back(),
             Key::Enter => self.choose(),
+            Key::Char('h') | Key::Left if self.process().is_some() && self.focus > 0 => self.next_tab(ENVIRONMENT - 1),
+            Key::Char('l') | Key::Right if self.process().is_some() && self.focus > 0 => self.next_tab(1),
             Key::Char('h') | Key::Left if timeline => self.step_time(-1, 0),
             Key::Char('l') | Key::Right if timeline => self.step_time(1, 0),
             Key::Char('j') | Key::Down if timeline => self.step_time(0, 1),
@@ -1154,6 +1971,8 @@ impl Ui {
             }
             Key::Char('G') | Key::End if timeline => self.past = None,
             Key::Char('g') | Key::Home if timeline => self.go(self.history.first().unwrap_or(0)),
+            Key::Char('h') | Key::Left if self.in_map() => self.cell = Some(self.map_hour() - HOUR),
+            Key::Char('l') | Key::Right if self.in_map() => self.cell = Some(self.map_hour() + HOUR),
             Key::Char('h') | Key::Left if tree => self.fold(false),
             Key::Char('l') | Key::Right if tree => self.fold(true),
             Key::Char('h') | Key::Left if lists => self.sort_by(-1),
@@ -1168,7 +1987,7 @@ impl Ui {
             Key::Char('r') if self.in_apps() => self.reverse = !self.reverse,
             Key::Char('t') if self.page() == Some(View::Processes) => {
                 self.tree = !self.tree;
-                self.filter.clear();
+                self.unsift();
             }
             Key::Char('x') if self.page() == Some(View::Alerts) => {
                 if let Some(i) = self.alert_at(self.alert) {
@@ -1177,24 +1996,55 @@ impl Ui {
                 }
             }
             Key::Char('X') if self.page() == Some(View::Alerts) => {
-                let done = self.alerts.clear_all(self.history.store.dir());
+                let these: Vec<usize> = self.alert_list().into_iter().flatten().collect();
+                let done = self.alerts.clear_these(self.history.store.dir(), &these);
                 self.report(done);
                 self.alert = 0;
             }
-            Key::Char('x') if self.in_tasks() || self.process().is_some() => {
-                self.ending = self.endable();
+            Key::Char(' ') if self.in_tasks() => {
+                if let Some(t) = self.task.and_then(|pid| self.live.tasks.iter().find(|t| t.pid == pid)) {
+                    if self.tags.remove(&t.pid).is_none() {
+                        self.tags.insert(t.pid, (t.stat.start, t.name.clone()));
+                    }
+                    self.step(1);
+                }
+            }
+            Key::Char('p') if self.in_tasks() => {
+                self.still = !self.still;
+                self.live.hold(self.still);
+            }
+            Key::Char('n') if self.in_tasks() || self.process().is_some() => {
+                self.targets = self.chosen();
                 self.held = true;
-                if self.ending.is_some() {
-                    (self.mode, self.pick) = (Mode::End, 0);
+                if let Some(now) = self.nices().min() {
+                    (self.mode, self.input) = (Mode::Nice, String::new());
+                    self.pick = (now - NICE.start).clamp(0, NICE.len() as i32 - 1) as usize;
+                }
+            }
+            Key::Char('x') if self.in_tasks() || self.process().is_some() => {
+                self.targets = self.chosen();
+                self.held = true;
+                if !self.targets.is_empty() {
+                    let usual = SIGNALS.iter().position(|s| s.1 == libc::SIGTERM);
+                    (self.mode, self.pick, self.input) = (Mode::End, usual.unwrap_or(0), String::new());
                 }
             }
             Key::Char('[') if in_time => self.step_period(-1),
             Key::Char(']') if in_time => self.step_period(1),
             Key::Char('-') if in_time => self.set_range(1),
             Key::Char('+' | '=') if in_time => self.set_range(-1),
-            Key::Char('/') if lists || timeline => {
-                if timeline {
-                    self.focus = 1;
+            Key::Char('/') => {
+                // Where there is no list, the one of the page is meant.
+                match self.open.last() {
+                    Some(Open::App(_)) if self.focus > LINKS => self.focus = 0,
+                    None if self.view == View::Home => self.focus = 0,
+                    None if self.view == View::History => self.focus = 1,
+                    _ => {}
+                }
+                let Some((section, _)) = self.sifted() else { return };
+                // The filter of another list is over.
+                if self.sieve.as_ref().is_some_and(|s| s.0 != section) {
+                    self.unsift();
                 }
                 (self.mode, self.input) = (Mode::Filter, self.filter.clone());
             }
@@ -1205,14 +2055,19 @@ impl Ui {
         }
     }
 
-    /// The process that `x` is about. Another one may have the number of the one on the screen.
-    fn endable(&self) -> Option<(i32, u64, String)> {
-        let pid = self.process().or(self.task)?;
-        let (start, name, _) = self.live.find(pid)?;
-        match self.open.last() {
-            Some(Open::Process(_, s, _)) if *s != start => None,
-            _ => Some((pid, start, name)),
+    /// The processes that a key such as `x` is about: those that were tagged, or the selected one.
+    /// Another one may have the number of the one on the screen.
+    fn chosen(&self) -> Vec<Target> {
+        if self.in_tasks() && !self.tags.is_empty() {
+            return self.tags.iter().map(|(pid, (start, name))| (*pid, *start, name.clone())).collect();
         }
+        let pid = if self.in_family() { self.kin() } else { self.process().or(self.task) };
+        let same = |t: &&Task| match self.open.last() {
+            Some(Open::Process(p, start, _)) if *p == t.pid => *start == t.stat.start,
+            _ => Some(t.pid) == pid,
+        };
+        let found = self.live.tasks.iter().find(|t| Some(t.pid) == pid).filter(same);
+        found.map(|t| (t.pid, t.stat.start, t.name.clone())).into_iter().collect()
     }
 
     /// Enter: goes into what is selected.
@@ -1224,6 +2079,53 @@ impl Ui {
         } else if self.in_tasks() {
             if let Some(pid) = self.task {
                 self.act(Act::Process(pid));
+            }
+        } else if self.in_links() {
+            self.select_link(self.link);
+            let Some(link) = self.links.get(self.link) else { return };
+            if matches!(self.open.last(), Some(Open::Address(_))) {
+                self.act(Act::Open(link.app.clone()));
+            } else if !link.peer.addr.is_unspecified() {
+                self.act(Act::Address(link.peer.addr));
+            }
+        } else if self.in_family() {
+            if let Some(pid) = self.kin().filter(|pid| Some(*pid) != self.process()) {
+                self.act(Act::Process(pid));
+            }
+        } else if self.process().is_some() {
+            if self.focus == FILES {
+                match self.files().get(self.file_row()).filter(|_| !self.file_rows().is_empty()).map(|f| f.open.clone()) {
+                    Some(Some(path)) => self.enter(Open::File(path)),
+                    Some(None) => self.say("Not a file"),
+                    None => {}
+                }
+            } else if self.focus == ENVIRONMENT && !self.var_rows().is_empty() {
+                let i = self.var;
+                self.inside.iter_mut().for_each(|x| x.turn(i));
+            }
+        } else if !self.leads.is_empty() {
+            self.follow();
+        } else if let Some(file) = &self.file {
+            if let Some(name) = file.lines.get(self.line).filter(|_| file.folder) {
+                let path = file.path.join(name.trim_end_matches('/'));
+                self.enter(Open::File(path));
+            }
+        } else if self.in_map() {
+            if let Some(app) = self.selected.clone() {
+                self.act(Act::Moment(app, self.map_hour()));
+            }
+        } else if self.page() == Some(View::Ways) {
+            let chosen = Some(self.line).filter(|i| self.port_rows().contains(i));
+            let Some(owner) = chosen.map(|i| self.ports()[i].owner.clone()) else { return };
+            // An app may run many programs, and a script is run by one that others use too.
+            let running = owner.path.and_then(|p| self.live.running(&p)).and_then(|p| self.live.find(p)).map(|p| p.2);
+            let named = || {
+                let apps = self.live.now.iter().flat_map(|r| &r.apps).map(|a| &a.0);
+                apps.filter(|a| pages::split_name(a).0 == owner.name).max_by_key(|a| a.len()).cloned()
+            };
+            match named().or(running) {
+                Some(app) => self.enter(Open::App(app)),
+                None => self.say("Not known without root"),
             }
         } else if self.page() == Some(View::Home) {
             self.sort = match self.meter {
@@ -1243,21 +2145,56 @@ impl Ui {
             }
         } else if self.page() == Some(View::Alerts) {
             match self.alert_at(self.alert) {
-                Some(i) => {
-                    let ts = self.alerts.all[i].ts;
-                    self.show(2);
-                    self.go(ts);
-                }
+                Some(i) => self.trace(i),
                 None if self.alert_rows() > 0 => self.cleared = !self.cleared,
                 None => {}
             }
         }
     }
 
+    /// Goes to the process behind an alert. If that isn't known, to what the alert is about: a
+    /// program that runs, the address, or the file. When that is gone, to the hour, with the app that was behind it.
+    fn trace(&mut self, i: usize) {
+        let alert = self.alerts.all[i].clone();
+        if self.trace_cause(&alert) {
+            return;
+        }
+        let program = alert.fact("Program").or(alert.fact("Starts"));
+        if let Some(pid) = program.and_then(|p| self.live.running(p)) {
+            return self.act(Act::Process(pid));
+        }
+        if let Some(pid) = alert.fact("PID").and_then(|p| p.parse().ok()).filter(|p| self.live.find(*p).is_some()) {
+            return self.act(Act::Process(pid));
+        }
+        if let Some(to) = alert.fact("Address").and_then(|a| a.parse::<std::net::SocketAddr>().ok()) {
+            return self.act(Act::Address(to.ip()));
+        }
+        let gone = match alert.place() {
+            Some(Ok(path)) => {
+                self.enter(Open::File(path));
+                let at = alert.fact("Command").and_then(|c| self.file.as_ref()?.find(c));
+                (self.line, self.held) = (at.unwrap_or(0), true);
+                return;
+            }
+            Some(Err(path)) => path.file_name().map(|n| format!("Deleted: {}", n.to_string_lossy())),
+            None => None,
+        };
+        self.show_moment(&alert);
+        if let Some(gone) = gone {
+            self.say(&gone);
+        }
+    }
+
     /// Esc: undoes the last step into something.
     fn back(&mut self) {
         if !self.filter.is_empty() {
-            self.filter.clear();
+            self.unsift();
+        } else if self.in_tasks() && !self.tags.is_empty() {
+            self.tags.clear();
+        } else if let Some((ts, name, cleared)) = self.origin.take_if(|_| self.open.is_empty()) {
+            self.show(4);
+            self.cleared = cleared;
+            self.find_alert(ts, &name);
         } else if self.focus > 0 {
             self.focus = 0;
         } else if !self.open.is_empty() {
@@ -1296,6 +2233,7 @@ fn fits(name: &str, wanted: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::Cause;
     use crate::codec;
     use crate::net::counters::{Peer, Talk};
     use crate::net::log;
@@ -1417,12 +2355,51 @@ mod tests {
     #[test]
     fn works_without_a_history() {
         let mut ui = ui(Store::open("/nonexistent"));
-        for key in ['1', '2', '3', 'l', 'k', '[', '-', 'g', ']', '4', '3'] {
+        for key in ['1', '2', '3', 'l', 'k', '[', '-', 'g', ']', '5', '4', 'j', '3'] {
             ui.press(Key::Char(key));
             text(&mut ui);
         }
         assert_eq!(ui.past, None);
         assert!(text(&mut ui).contains("No history"));
+    }
+
+    #[test]
+    fn the_same_number_goes_back() {
+        let mut ui = ui(Store::open("/nonexistent"));
+        // There is no page before the first one.
+        ui.press(Key::Char('1'));
+        assert!(ui.view == View::Home && ui.before.is_empty());
+        for (key, view) in [('4', View::Ways), ('4', View::Home), ('4', View::Ways), ('3', View::History), ('3', View::Ways)] {
+            ui.press(Key::Char(key));
+            text(&mut ui);
+            assert!(ui.view == view, "{key}");
+        }
+        // Ctrl-O takes the same steps back.
+        ui.press(Key::Ctrl('o'));
+        assert!(ui.view == View::History);
+        // The page is as it was left, with its filter and row.
+        ui.press(Key::Char('2'));
+        ui.tick().unwrap();
+        let me = std::process::id() as i32;
+        for c in format!("/{me}").chars() {
+            ui.press(Key::Char(c));
+        }
+        ui.press(Key::Enter);
+        text(&mut ui);
+        ui.press(Key::Char('5'));
+        text(&mut ui);
+        // A click on the page's name does the same.
+        ui.jump(|ui| ui.act(Act::Press(Key::Char('5'))));
+        text(&mut ui);
+        assert_eq!((ui.view == View::Processes, ui.lines.len() < 9, ui.task), (true, true, Some(me)));
+        // From a process, first to its page.
+        ui.press(Key::Enter);
+        text(&mut ui);
+        assert_eq!(ui.process(), Some(me));
+        ui.press(Key::Char('2'));
+        assert!(ui.view == View::Processes && ui.open.is_empty());
+        ui.press(Key::Char('2'));
+        assert!(ui.view == View::Alerts);
     }
 
     #[test]
@@ -1470,7 +2447,8 @@ mod tests {
         ui.press(Key::Enter);
         let page = text(&mut ui);
         assert!(page.contains("command") && page.contains("cached"), "{page}");
-        assert_eq!((ui.lines.len(), ui.task), (1, Some(me)));
+        // Other tests may run programs that name this one.
+        assert_eq!((ui.lines.len() < 9, ui.task), (true, Some(me)));
         ui.press(Key::Enter);
         assert_eq!(ui.process(), Some(me));
         text(&mut ui);
@@ -1479,12 +2457,18 @@ mod tests {
         assert!(page.contains("Threads") && page.contains("Started") && page.contains(&me.to_string()), "{page}");
         // Asks first, and Esc does nothing to the process.
         ui.press(Key::Char('x'));
-        assert!(ui.mode == Mode::End && text(&mut ui).contains("Continue"));
+        assert!(ui.mode == Mode::End && text(&mut ui).contains("SIGCONT"));
+        assert_eq!(SIGNALS[ui.pick].0, "SIGTERM");
+        for (key, name) in [('1', "SIGHUP"), ('9', "SIGSTOP"), ('9', "SIGKILL"), ('k', "SIGFPE")] {
+            ui.press(Key::Char(key));
+            assert_eq!(SIGNALS[ui.pick].0, name);
+        }
         ui.press(Key::Esc);
         assert!(ui.mode == Mode::Page && ui.toast.is_none());
         ui.press(Key::Char('x'));
         ui.press(Key::Enter);
-        assert!(ui.toast.as_ref().unwrap().0.contains("not in a test"));
+        // To itself, that means to leave in order.
+        assert!(std::mem::take(&mut ui.quit));
         ui.press(Key::Esc);
         assert_eq!((ui.process(), ui.task), (None, Some(me)));
         ui.press(Key::Char('t'));
@@ -1492,17 +2476,221 @@ mod tests {
     }
 
     #[test]
+    fn walks_a_family_and_what_a_process_has() {
+        let mut ui = ui(Store::open("/nonexistent"));
+        ui.size = (120, 40);
+        let me = std::process::id() as i32;
+        let mut child = std::process::Command::new("sleep").arg("60").env("RASD_A", "hush").spawn().unwrap();
+        let kid = child.id() as i32;
+        ui.press(Key::Char('2'));
+        text(&mut ui);
+        ui.tick().unwrap();
+        ui.act(Act::Process(me));
+        text(&mut ui);
+        // From itself down to the child, in and back.
+        assert_eq!(ui.kin(), Some(me));
+        ui.act(Act::Kin(kid));
+        assert_eq!((ui.kin(), ui.chosen()[0].0), (Some(kid), kid));
+        ui.press(Key::Enter);
+        let page = text(&mut ui);
+        assert_eq!(ui.process(), Some(kid));
+        assert!(page.contains("Tree") && page.contains("Environment") && page.contains(&me.to_string()), "{page}");
+        // Values stay hidden until someone asks, and again as soon as the line changes.
+        // Tab goes to the other half and back, and h and l go around within it.
+        ui.press(Key::Tab);
+        let from = ui.focus;
+        let around: Vec<usize> = (0..4).map(|_| { ui.press(Key::Char('l')); ui.focus }).collect();
+        assert!(from > 0 && around[3] == from && !around.contains(&0), "{around:?}");
+        ui.act(Act::Focus(LINKS));
+        ui.press(Key::Left);
+        text(&mut ui);
+        ui.press(Key::Tab);
+        assert_eq!(ui.focus, 0);
+        ui.press(Key::Tab);
+        let page = text(&mut ui);
+        assert!(ui.focus == ENVIRONMENT && page.contains("***") && !page.contains("hush"), "{page}");
+        let i = ui.vars().iter().position(|v| v == "RASD_A").unwrap();
+        ui.act(Act::Var(i));
+        assert!(!text(&mut ui).contains("hush"));
+        ui.press(Key::Enter);
+        assert!(text(&mut ui).contains("hush"));
+        ui.press(Key::Char(if i == 0 { 'j' } else { 'k' }));
+        assert!(!text(&mut ui).contains("hush"));
+        ui.act(Act::Var(i));
+        ui.press(Key::Enter);
+        ui.press(Key::Char('h'));
+        assert!(ui.focus == FILES && !text(&mut ui).contains("hush"));
+        // The folder it is in opens, and closing that comes back to its line.
+        ui.press(Key::Enter);
+        assert!(matches!(ui.open.last(), Some(Open::File(_))));
+        text(&mut ui);
+        ui.press(Key::Esc);
+        text(&mut ui);
+        assert_eq!((ui.process(), ui.focus, ui.file_row()), (Some(kid), FILES, 0));
+        ui.press(Key::Ctrl('o'));
+        ui.press(Key::Ctrl('o'));
+        text(&mut ui);
+        assert_eq!(ui.process(), Some(kid));
+        ui.press(Key::Ctrl('o'));
+        text(&mut ui);
+        assert_eq!((ui.process(), ui.kin()), (Some(me), Some(kid)));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        ui.tick().unwrap();
+        text(&mut ui);
+        assert_eq!(ui.kin(), Some(me));
+    }
+
+    #[test]
+    fn tags_and_pauses() {
+        let mut ui = ui(Store::open("/nonexistent"));
+        ui.size = (120, 40);
+        ui.press(Key::Char('2'));
+        text(&mut ui);
+        ui.tick().unwrap();
+        text(&mut ui);
+        // Others may end while this runs.
+        for pid in [std::process::id() as i32, 1] {
+            (ui.task, ui.held) = (Some(pid), true);
+            text(&mut ui);
+            ui.press(Key::Char(' '));
+        }
+        assert!(ui.tags.len() == 2 && text(&mut ui).contains("2 tagged"));
+        // Both keys are about all of them, and leaving the box does nothing.
+        for (key, mode) in [('x', Mode::End), ('n', Mode::Nice)] {
+            ui.press(Key::Char(key));
+            assert!(ui.mode == mode && ui.targets.len() == 2 && text(&mut ui).contains("2 processes"));
+            ui.press(Key::Esc);
+        }
+        ui.press(Key::Char('n'));
+        for (key, nice) in [('1', 1), ('5', 15), ('9', 9), ('-', 9), ('5', -5), ('k', -6)] {
+            ui.press(Key::Char(key));
+            assert_eq!(NICE.start + ui.pick as i32, nice);
+        }
+        let page = text(&mut ui);
+        assert!(page.contains("▲") && page.contains("Runs before others"), "{page}");
+        // The arrows can be clicked, and stop at the ends.
+        ui.act(Act::Press(Key::Down));
+        assert_eq!((NICE.start + ui.pick as i32, ui.mode == Mode::Nice), (-5, true));
+        for _ in 0..50 {
+            ui.press(Key::Wheel(1));
+        }
+        assert_eq!(NICE.start + ui.pick as i32, 19);
+        assert!(text(&mut ui).contains("Gives way to others"));
+        ui.press(Key::Esc);
+        // What has the number of a tagged one by now isn't tagged.
+        let pid = *ui.tags.keys().next().unwrap();
+        ui.tags.get_mut(&pid).unwrap().0 += 1;
+        text(&mut ui);
+        assert_eq!(ui.tags.len(), 1);
+        ui.press(Key::Esc);
+        assert!(ui.tags.is_empty());
+        // One that ended stays in a paused list, but nothing can be opened or done there.
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let kid = child.id() as i32;
+        ui.tick().unwrap();
+        text(&mut ui);
+        ui.press(Key::Char('p'));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        ui.tick().unwrap();
+        assert!(text(&mut ui).contains("Paused") && ui.live.tasks.iter().any(|t| t.pid == kid));
+        ui.act(Act::Process(kid));
+        assert_eq!((ui.process(), ui.toast.as_ref().map(|t| &*t.0)), (None, Some("Ended")));
+        ui.press(Key::Char('p'));
+        assert!(!text(&mut ui).contains("Paused") && !ui.live.tasks.iter().any(|t| t.pid == kid));
+        // Another page goes on.
+        ui.press(Key::Char('p'));
+        ui.press(Key::Char('1'));
+        text(&mut ui);
+        assert!(!ui.still);
+    }
+
+    #[test]
+    fn filters_every_list() {
+        let mut ui = ui(Store::open("/nonexistent"));
+        ui.size = (120, 40);
+        let port = |port, name: &str, reach| outside::Port {
+            tcp: true, port, addr: "any".into(), reach,
+            owner: crate::ways::ports::Owner { name: name.into(), path: None, pid: None },
+        };
+        use crate::ways::ports::Reach;
+        let ports = vec![port(8765, "web", Reach::Local), port(80, "web", Reach::Network), port(1080, "x", Reach::Network)];
+        ui.view = View::Ways;
+        ui.outside.ways = Some(outside::Ways { ports, ..Default::default() });
+        for (text, rows) in [("web", vec![0, 1]), (":80", vec![1]), ("80", vec![1, 2]), ("network web", vec![1]), (":87", vec![0]), ("zz", vec![])] {
+            ui.sift(0, Has::Ports, text);
+            assert_eq!(ui.port_rows(), rows, "{text}");
+        }
+        // Nothing happens without a row.
+        ui.choose();
+        assert!(ui.open.is_empty() && ui.toast.is_none());
+        ui.outside.ways = None;
+
+        // Variables are found by name, never by value.
+        let mut child = std::process::Command::new("sleep").arg("60").env_clear().env("AA", "hush").env("BB", "1").spawn().unwrap();
+        ui.press(Key::Char('2'));
+        text(&mut ui);
+        ui.tick().unwrap();
+        text(&mut ui);
+        ui.act(Act::Process(child.id() as i32));
+        ui.act(Act::Focus(ENVIRONMENT));
+        text(&mut ui);
+        for c in "/hush".chars() {
+            ui.press(Key::Char(c));
+        }
+        let page = text(&mut ui);
+        assert!(ui.var_rows().is_empty() && page.contains("0 of 2") && page.contains("No matches"), "{page}");
+        ui.press(Key::Ctrl('u'));
+        ui.press(Key::Char('b'));
+        assert!(text(&mut ui).contains("1 of 2") && ui.var_rows() == [1]);
+        ui.press(Key::Enter);
+        text(&mut ui);
+        assert_eq!((ui.mode == Mode::Page, ui.var), (true, 1));
+        // The filter stays with its list, and goes when another one gets one.
+        ui.press(Key::Char('h'));
+        text(&mut ui);
+        assert!(ui.focus == FILES && ui.sieve(ENVIRONMENT).is_some() && ui.sieve(FILES).is_none());
+        ui.press(Key::Char('/'));
+        assert!(ui.sieve(ENVIRONMENT).is_none() && ui.mode == Mode::Filter);
+        ui.press(Key::Esc);
+        ui.press(Key::Esc);
+        ui.press(Key::Esc);
+        assert_eq!(ui.process(), None);
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn filters_by_user() {
+        let mut ui = ui(Store::open("/nonexistent"));
+        ui.press(Key::Char('2'));
+        text(&mut ui);
+        ui.tick().unwrap();
+        text(&mut ui);
+        let me = std::process::id() as i32;
+        let user = ui.live.tasks.iter().find(|t| t.pid == me).unwrap().user.to_string();
+        for (filter, there) in [(format!("@{user}"), true), (format!("@{user} {me}"), true), ("@nobody-here".into(), false), ("@".into(), true)] {
+            ui.sift(0, Has::Users, &filter);
+            text(&mut ui);
+            let all: Vec<&Task> = ui.lines.iter().map(|l| &ui.live.tasks[l.task]).collect();
+            assert_eq!(all.iter().any(|t| t.pid == me), there, "{}", ui.filter);
+            assert!(ui.filter == "@" || all.iter().all(|t| *t.user == *user));
+        }
+    }
+
+    #[test]
     fn keeps_to_the_process_it_shows() {
         let mut ui = ui(Store::open("/nonexistent"));
         let me = std::process::id() as i32;
         // From a page without processes and back.
-        for view in ['1', '3', '4'] {
+        for view in ['1', '3', '4', '5'] {
             ui.press(Key::Char(view));
             ui.prepare();
             ui.act(Act::Process(me));
             assert_eq!(ui.process(), Some(me));
             ui.press(Key::Char('x'));
-            assert_eq!(ui.ending.as_ref().map(|e| e.0), Some(me));
+            assert_eq!(ui.targets.first().map(|e| e.0), Some(me));
             ui.press(Key::Esc);
             ui.press(Key::Esc);
             assert!(ui.open.is_empty() && ui.lines.is_empty());
@@ -1511,7 +2699,7 @@ mod tests {
         ui.open.push(Open::Process(me, 1, "old".into()));
         ui.prepare();
         ui.press(Key::Char('x'));
-        assert!(ui.mode == Mode::Page && ui.ending.is_none());
+        assert!(ui.mode == Mode::Page && ui.targets.is_empty());
         // What someone chose stays, even at the top.
         ui.press(Key::Char('2'));
         ui.prepare();
@@ -1612,6 +2800,26 @@ mod tests {
         for part in ["50% measured", "14.2 MB", "203.0.113.7", "tcp 443", "5.1 MB in", "1.0 MB out"] {
             assert!(page.contains(part), "{part} is not in:\n{page}");
         }
+        // The connections are the next section, and an address opens with what is known about it.
+        ui.press(Key::Tab);
+        assert!(ui.in_links() && ui.focus == LINKS);
+        ui.press(Key::Enter);
+        let page = text(&mut ui);
+        for part in ["203.0.113.7  internet", "First", "Alerts", "brave", "tcp 443 https", "1.0 MB out"] {
+            assert!(page.contains(part), "{part} is not in:\n{page}");
+        }
+        ui.press(Key::Enter);
+        assert!(ui.app().is_some_and(|a| **a == *"brave"));
+        ui.press(Key::Esc);
+        assert!(matches!(ui.open.last(), Some(Open::Address(_))));
+        ui.press(Key::Esc);
+        assert!(ui.app().is_some() && ui.in_links());
+        // Too low for connections, so they can't have the keys.
+        ui.size.1 = 18;
+        ui.prepare();
+        assert_eq!(ui.focus, 0);
+        ui.press(Key::Tab);
+        assert_eq!(ui.focus, 2);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1620,7 +2828,7 @@ mod tests {
         let (dir, store) = history("sections", 24 * 20);
         let mut ui = ui(store);
         ui.size = (150, 50);
-        for view in ['1', '2', '3', '4'] {
+        for view in ['1', '2', '3', '4', '5'] {
             ui.press(Key::Char(view));
             ui.prepare();
             let before = ui.view;
@@ -1634,13 +2842,82 @@ mod tests {
             assert!(ui.focus == 0);
         }
         // The rows at the top choose the graph, and Enter sorts by them.
-        ui.press(Key::Char('1'));
+        ui.act(Act::View(0));
         ui.press(Key::Tab);
         ui.press(Key::Char('j'));
         assert_eq!(ui.meter, Meter::Memory);
         ui.press(Key::Enter);
         assert_eq!((ui.sort, ui.focus), (1, 0));
+        // The heat map opens an app at an hour, and Esc comes back to the same place.
+        ui.press(Key::BackTab);
+        ui.prepare();
+        assert!(ui.in_map());
+        for key in ['h', 'h', 'l', 'h', 'k', 'j'] {
+            ui.press(Key::Char(key));
+        }
+        let (app, hour) = (ui.selected.clone().unwrap(), hour_of(ui.clock) - 2 * HOUR);
+        ui.press(Key::Enter);
+        assert!(ui.app() == Some(&app) && (ui.range, ui.past) == (DAYS, Some(hour)));
+        ui.press(Key::Esc);
+        ui.prepare();
+        assert_eq!((ui.in_map(), ui.map_hour(), ui.past, ui.selected.as_ref()), (true, hour, None, Some(&app)));
+        ui.press(Key::Char('3'));
+        ui.range = YEAR;
+        ui.prepare();
+        ui.act(Act::Moment("brave".into(), when::month_start(ui.clock, 0)));
+        assert_eq!((ui.range, ui.past), (MONTH, None));
+        ui.press(Key::Esc);
+        assert_eq!((ui.range, ui.past, ui.focus), (YEAR, None, 1));
+        // Back through the places that led here, and forth again.
+        ui.before.clear();
+        ui.press(Key::Char('1'));
+        ui.prepare();
+        for key in ['j', 'j'] {
+            ui.press(Key::Char(key));
+        }
+        let app = ui.selected.clone();
+        ui.press(Key::Enter);
+        ui.prepare();
+        ui.press(Key::Char('5'));
+        ui.prepare();
+        let mut go = |c, view, open, n: usize| {
+            ui.press(Key::Ctrl(c));
+            ui.prepare();
+            assert_eq!((ui.view, ui.app().is_some(), ui.before.len()), (view, open, n));
+        };
+        go('o', View::Home, true, 2);
+        go('o', View::Home, false, 1);
+        go('o', View::History, false, 0);
+        go('o', View::History, false, 0);
+        go('i', View::Home, false, 1);
+        assert_eq!((ui.cursor, &ui.selected), (2, &app));
+        // Tab only changes the section. A new way drops the places ahead.
+        ui.press(Key::Tab);
+        assert_eq!((ui.view, ui.after.len()), (View::Home, 2));
+        ui.press(Key::Char('2'));
+        assert!(ui.after.is_empty() && ui.before.len() == 2);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shows_ways_in() {
+        let mut ui = ui(Store::open("/nonexistent"));
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = open.local_addr().unwrap().port();
+        ui.size = (120, 200);
+        ui.press(Key::Char('4'));
+        let start = Instant::now();
+        while !text(&mut ui).contains("USB") && start.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(SOON);
+        }
+        let page = text(&mut ui);
+        let line = page.lines().find(|l| l.contains(&format!("tcp {port:>5}"))).unwrap_or_else(|| panic!("{page}"));
+        assert!(line.contains("127.0.0.1") && line.contains("local"), "{line}");
+        ui.line = ui.outside.ways.as_ref().unwrap().ports.iter().position(|p| p.port == port).unwrap();
+        ui.press(Key::Enter);
+        assert!(ui.app().is_some());
+        ui.press(Key::Esc);
+        assert_eq!((ui.view, ui.app()), (View::Ways, None));
     }
 
     #[test]
@@ -1649,9 +2926,9 @@ mod tests {
         let ts = hour_of(time::now()) - 2 * HOUR;
         let mut ui = ui(store);
         ui.size = (120, 30);
-        ui.press(Key::Char('4'));
+        ui.press(Key::Char('5'));
         let page = text(&mut ui);
-        assert!(page.contains("None") && page.contains("Off"), "{page}");
+        assert!(page.contains("None") && page.contains("off"), "{page}");
         std::fs::create_dir_all(dir.join("guard")).unwrap();
         let lines = format!("{}\tStartup\told one\n{ts}\tPrograms\tnew one\n", ts - HOUR);
         std::fs::write(dir.join("guard/findings"), lines).unwrap();
@@ -1659,7 +2936,7 @@ mod tests {
         ui.history.recording = true;
         ui.alerts.refresh(&dir, ui.clock);
         let page = text(&mut ui);
-        assert!(page.contains("4 Alerts 2") && page.contains("only yours"), "{page}");
+        assert!(page.contains("5 Alerts 2") && !page.contains("only yours"), "{page}");
         assert!(page.find("new one") < page.find("old one"), "{page}");
         ui.press(Key::Char('x'));
         let page = text(&mut ui);
@@ -1674,8 +2951,75 @@ mod tests {
         ui.press(Key::Char('G'));
         ui.press(Key::Enter);
         assert!(ui.view == View::History && ui.past == Some(ts - HOUR));
+        // Back to the same one.
+        ui.press(Key::Esc);
+        assert_eq!((ui.view, ui.alert), (View::Alerts, 1));
+        // A program that still runs is shown itself.
+        let me = std::env::current_exe().unwrap();
+        ui.alerts.all[1].facts = vec![("Program", me.display().to_string())];
+        ui.press(Key::Enter);
+        assert_eq!(ui.process(), Some(std::process::id() as i32));
+        ui.press(Key::Esc);
+        assert_eq!((ui.page(), ui.alert), (Some(View::Alerts), 1));
+        ui.press(Key::Char('1'));
         // Seen by now.
         assert_eq!(ui.alerts.news().0, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn goes_to_the_cause_of_an_alert() {
+        let (dir, store) = history("cause", 100);
+        let mut ui = ui(store);
+        let mut child = std::process::Command::new("sleep").arg("3141.59").spawn().unwrap();
+        let (me, pid) = (std::process::id() as i32, child.id() as i32);
+        ui.tick().unwrap();
+        std::fs::create_dir_all(dir.join("guard")).unwrap();
+        let finding = format!("{}\tPrograms\t/tmp/x/sleep was started from a folder for temporary files", ui.clock - 60);
+        std::fs::write(dir.join("guard/findings"), format!("{finding}\n")).unwrap();
+        let cause = crate::guard::cause_of(pid).unwrap();
+        std::fs::write(dir.join("guard/causes"), cause.line(&finding)).unwrap();
+        ui.press(Key::Char('5'));
+        ui.alerts.refresh(&dir, ui.clock);
+        let page = text(&mut ui);
+        assert!(page.contains(&format!("{} {pid}, running", cause.name)), "{page}");
+        ui.press(Key::Enter);
+        assert_eq!(ui.process(), Some(pid));
+        ui.press(Key::Esc);
+
+        // Another process with its id isn't it.
+        let other = Cause { start: cause.start - 1, ..cause.clone() };
+        std::fs::write(dir.join("guard/causes"), other.line(&finding) + &other.end_line(ui.clock)).unwrap();
+        ui.alerts.changed_for_test();
+        ui.alerts.refresh(&dir, ui.clock);
+        assert!(ui.alerts.all[0].cause.as_ref().is_some_and(|c| c.ended == Some(ui.clock)));
+        ui.press(Key::Enter);
+        let page = text(&mut ui);
+        assert!(ui.process().is_none() && page.contains("Ended") && page.contains("Related"), "{page}");
+        assert!(page.contains(&format!("{} {pid}", cause.name)) && page.contains(&me.to_string()), "{page}");
+        // A parent that still runs opens, and going back comes to its line.
+        let at = ui.leads.iter().position(|l| l.text.ends_with(&format!(" {me}"))).unwrap();
+        ui.act(Act::Line(at));
+        ui.press(Key::Enter);
+        assert_eq!(ui.process(), Some(me));
+        ui.press(Key::Esc);
+        text(&mut ui);
+        assert_eq!((ui.leads.is_empty(), ui.line), (false, at));
+        // The way on that is selected first is the moment, and from there it goes back to the list.
+        ui.press(Key::Esc);
+        ui.press(Key::Enter);
+        ui.press(Key::Enter);
+        assert!(ui.view == View::History);
+        ui.press(Key::Esc);
+        assert_eq!(ui.page(), Some(View::Alerts));
+        // Nothing to filter there, and nothing to break.
+        ui.press(Key::Enter);
+        for key in [Key::Char('/'), Key::Char('G'), Key::Tab, Key::Char('x'), Key::Char('k')] {
+            ui.press(key);
+            text(&mut ui);
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1709,6 +3053,15 @@ mod tests {
         std::fs::create_dir_all(dir.join("guard")).unwrap();
         let lines: String = (0..90).map(|i| format!("{}\tPrograms\t{} é\n", i * 40_000_000, "/x".repeat(i))).collect();
         std::fs::write(dir.join("guard/findings"), lines).unwrap();
+        let ts = hour_of(time::now()) - HOUR;
+        let talk = |i: u8| Talk {
+            app: ["brave", "service:docker"][i as usize % 2].into(),
+            peer: Peer { addr: [10, 0, 0, i / 3].into(), port: i as u16, udp: i.is_multiple_of(3), incoming: i.is_multiple_of(5) },
+            bytes: [i as u64 * 999, 5],
+        };
+        std::fs::create_dir_all(dir.join("talks")).unwrap();
+        let file = dir.join("talks").join(data::file_name(ts)[..10].to_string() + ".rasd");
+        std::fs::write(file, log::encode(&[(ts, (0..60).map(talk).collect())], 3).unwrap()).unwrap();
         let mut ui = ui(store);
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut random = |n: usize| {
@@ -1722,7 +3075,7 @@ mod tests {
             Key::Enter, Key::Enter, Key::Esc, Key::Tab, Key::BackTab, Key::Backspace, Key::Wheel(1),
             Key::Wheel(-1), Key::Ctrl('u'), Key::Ctrl('d'), Key::Ctrl('w'), Key::Ctrl('p'), Key::Ctrl('c'),
         ];
-        let chars: Vec<char> = "jkhlgG1234[]-+tr/:?, aoné9xX".chars().collect();
+        let chars: Vec<char> = "jkhlgG12345[]-+tr/:?, aoné9xX".chars().collect();
         for i in 0..3000 {
             if i % 20 == 0 {
                 ui.size = (1 + random(200) as i32, 1 + random(70) as i32);

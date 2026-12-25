@@ -21,6 +21,7 @@ rasd-recorder &             # or use contrib/rasd-recorder.service
 rasd at 2025-11-14 21       # what each app used in that hour
 rasd at 2025-11-14 21:30    # or in that minute, for the last month
 rasd status                 # what is recorded, and its size
+rasd exposed                # open ports, tunnels, Bluetooth, the network and USB
 rasd alerts                 # what the guard found, and what it can check
 rasd sources                # where other people's code comes from, and what is seen of it
 ```
@@ -46,23 +47,40 @@ rasd net 2025-11-14 21      # the same for that hour, for the last 90 days
 This needs Linux 5.19 or later with BTF, which the usual distributions have. To undo it, run
 `sudo systemctl disable --now rasd-setup@$USER`.
 
+Connections show addresses. For the domain names next to them, let the recorder hear what the
+system's own resolver, systemd-resolved, answers. That takes one rule, and no program with root:
+
+```sh
+sed "s/USER/$USER/" contrib/49-rasd.rules | sudo tee /etc/polkit-1/rules.d/49-rasd.rules >/dev/null
+```
+
+The rule lets every program that runs as you hear the names that are looked up. Programs that look
+names up by themselves, as browsers can, still show only addresses.
+
 ## The interface
 
 | Page | |
 |---|---|
-| Home | the whole computer right now, the apps behind it, and their last 24 hours |
+| Home | the whole computer right now, with its temperature, graphics card, battery power and fans as far as it tells them, the apps behind it, and the selected app: its processes, its connections and each hour of its last seven days, where a cell opens the app at that hour |
 | Processes | every process with its details, as a list or a tree |
 | History | a day, a week, a month, a year or everything, and which apps used the most |
-| Alerts | what the guard found, and what it can and can't watch |
+| Connections | open ports with their app and who can reach them, who the apps talked to today, tunnels, the network, Bluetooth and USB |
+| Alerts | what the guard found, where enter opens the process, file or address behind it, and checks that stopped working |
 
-`1` to `4` open the pages. `tab` goes from section to section, `h` `j` `k` `l` move in it, `enter`
+`1` to `5` open the pages. `tab` goes from section to section, `h` `j` `k` `l` move in it, `enter`
 goes in and `esc` goes out. An app opens with its processes and connections, and a process with its
-threads. `[` `]` step through time, and `-` `+` choose a longer or shorter period. `/` filters a
-list, and `:` goes to anything: an app, a PID, or a time like `last fri 21`. `x` ends or pauses a
-process, after asking. `?` shows all keys. The mouse works too.
+parents and children, connections, threads, open files and environment, whose values stay hidden until
+`enter` shows one. An address opens with the apps that talked to it in the last 90 days. `[`
+`]` step through time, and `-` `+` choose a longer or shorter period. `/` filters a list, and `:` goes to anything: an app, a PID, or a time like `last fri 21`. `x` sends a
+process any signal, chosen from a list or by its number, and `n` changes its priority. `space` tags
+processes, so that both go to all of them. `p` pauses the list, and `/@root` shows the processes of one user. `Ctrl-O` goes
+back through the screens you were on and `Ctrl-I` forth again, or alt with the arrows where the terminal
+can't tell `Ctrl-I` from tab. `?` shows all keys. The mouse works too.
 
 On Home, a row turns yellow or red when something is about to go wrong: memory, swap or storage
 running out, or a disk that doesn't answer. A busy processor is no reason to worry, so it never does.
+Graphs and bars get brighter the higher they reach. Yellow and red are only for the numbers of memory, swap,
+storage and temperature close to their limit.
 Percentages are of the whole computer. "n/a" means that it can't be known, such as network use that wasn't counted.
 
 It uses the colors and the background of your terminal, unless you choose another theme.
@@ -88,7 +106,7 @@ RASD_DIR=/tmp/rasd-demo rasd
 | Memory | 3 MB, plus 4 KB per process inside the kernel, and up to 20 MB for a moment when it rewrites a finished file |
 | CPU | about 0.4% of one thread with 490 processes, and 0.5% during a Rust build |
 | Disk | about 70 MB for 20 years |
-| The interface, while open | 0.3 to 1.3% of one thread, depending on the page, and 8 to 12 MB |
+| The interface, while open | 0.3 to 2.3% of one thread, depending on the page, and 8 to 12 MB |
 
 The recorder was measured on a 4-thread cloud machine, and the interface on a laptop with 12 threads
 and 470 processes. The disk figure comes from
@@ -110,6 +128,12 @@ disks that hang. Every check is a fixed rule. It shows a desktop notification an
 - **Connections.** The first time that a program which no package installed reaches the internet.
   It learns for eight hours of use before it warns. A script given to an interpreter, as in
   `python3 x.py`, counts as the interpreter.
+- **Open ports.** A TCP or UDP port that a program opens to the network, and tunnels such as
+  cloudflared, ngrok or `ssh -R`, which let others in without one.
+- **Bluetooth.** A newly paired device, and an adapter that every device nearby can see for five minutes.
+- **Network.** Wi-Fi without encryption, a new DNS server in a network you know, and another router
+  in it, above all one that takes over while you are connected.
+- **USB devices** that were never plugged in before, and which of them act as a keyboard.
 - **Packages.** Scripts that crates, gems, npm and pacman packages run while they are built or
   installed, if they download, unpack hidden code or name files with keys. Also what Python runs
   at each start.
@@ -132,6 +156,14 @@ What it can't do matters as much:
 - What is already there when it first runs counts as known.
 - Without `rasd-setup` from above, it looks once a second. So it misses programs that end sooner and
   all connections, and can't tell where other users' programs, including root's, run from.
+- A port is told of once per program, and only if it stays open for five seconds. Left out are ports that
+  only this computer can reach, ports that only hear group messages, such as mDNS, and UDP ports from the
+  range that the kernel picks from, which includes WireGuard's usual 51820. `rasd exposed` lists them all.
+  Whether a firewall is in the way only root may know.
+- Tunnels are recognized by the program's name and command. One that was renamed isn't, nor
+  `RemoteForward` in SSH's settings, `tailscale funnel` in the background, or a program that calls out on its own.
+- Pairings need BlueZ to be running. A USB device that copies the numbers of a known one is taken for it. Thunderbolt
+  isn't checked, nor routers that are only reached over IPv6.
 - Programs inside containers aren't checked, nor those that separate themselves in the same way.
 - What Go, Cargo and makepkg build and run in `/tmp` is left out, going by their names.
 - Build scripts are read, not run. Someone who tries can disguise a download from it.
@@ -222,8 +254,9 @@ the path, user and parent of every program that starts, whoever starts it. It ke
 memory, for the same user to read. Arguments are never noted.
 
 **Privacy.** Only you can read the history. Command arguments are never stored. For scripts, the
-script's file name is. Who each app talked to is stored as addresses and ports, without website
-names or contents, and the recorder deletes it after 90 days. The totals per app are kept.
+script's file name is. Who each app talked to is stored as addresses and ports, without
+contents. If you let the recorder hear domain names, it stores those of the addresses that something
+talked to, and no others. The recorder deletes all of this after 90 days. The totals per app are kept.
 
 **Memory per app** is what its processes hold for themselves. Shared libraries, files and shared
 memory are left out, and memory shared by forked processes is divided among them. Linux only allows

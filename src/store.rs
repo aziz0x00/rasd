@@ -7,6 +7,7 @@
 use crate::codec;
 use crate::net::counters::{Talk, merge};
 use crate::net::log;
+use crate::net::names::{self, Listener};
 use crate::row::{Rollup, Row};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -140,7 +141,8 @@ impl Store {
     /// Deletes talks that are too old.
     fn expire_talks(&self, now: i64) -> io::Result<()> {
         let oldest = self.path(&TALKS, now - TALKS_DAYS * 86400);
-        self.files(&TALKS)?.iter().filter(|f| **f < oldest).try_for_each(fs::remove_file)
+        self.files(&TALKS)?.iter().filter(|f| **f < oldest).try_for_each(fs::remove_file)?;
+        names::expire(&self.dir, &utc(now - TALKS_DAYS * 86400)[..10])
     }
 
     /// Adds a frame to a file. Either all of it is added, or nothing.
@@ -348,6 +350,7 @@ pub struct Recorder {
     minutes: Queue,
     hours: Queue,
     talks: TalkQueue,
+    names: Listener,
     minute: Rollup,
     hour: Rollup,
     minute_start: i64,
@@ -372,6 +375,7 @@ impl Recorder {
             minutes: queue(&MINUTES),
             hours: queue(&HOURS),
             talks: TalkQueue { written: now, ..TalkQueue::default() },
+            names: Listener::default(),
             minute: Rollup::default(),
             hour: Rollup::default(),
             minute_start: now - now.rem_euclid(60),
@@ -443,9 +447,16 @@ impl Recorder {
         result
     }
 
+    /// Takes in which names were looked up. Call it often, as the resolver doesn't wait for long.
+    pub fn hear_names(&mut self) {
+        self.names.listen(crate::time::awake());
+    }
+
     /// Adds who talked to whom just before `ts`. Writes to disk every ten minutes.
     pub fn push_talks(&mut self, ts: i64, talks: Vec<Talk>) -> io::Result<()> {
+        let named = self.names.note(&self.store.dir, &utc(ts)[..10], &talks);
         self.talks.push(ts, talks);
+        named?;
         // A clock that was put back must not hold this up.
         if (ts - self.talks.written).unsigned_abs() < TALKS_EVERY as u64 {
             return Ok(());

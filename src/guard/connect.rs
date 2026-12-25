@@ -4,6 +4,7 @@
 //! what someone just installed on purpose.
 
 use super::Guard;
+use super::cause::Suspect;
 use super::programs::{space, without_numbers};
 use super::startup::{Owned, owner};
 use crate::kernel::bpf::{Reader, open_map};
@@ -59,9 +60,9 @@ fn in_container(pid: i32) -> bool {
 }
 
 impl Connections {
-    /// `path_of` names the program of a process, and `passed` is the time in seconds since the last
+    /// `who` tells the program of a process, with its path, and `passed` is the time in seconds since the last
     /// look. Returns how far the check reaches.
-    pub fn look(&mut self, g: &mut Guard, dir: &Path, path_of: impl Fn(Process) -> Option<String>, passed: i64) -> String {
+    pub fn look(&mut self, g: &mut Guard, dir: &Path, who: impl Fn(Process) -> Option<Suspect>, passed: i64) -> String {
         const OFF: &str = "off: needs rasd-setup";
         let Ok(table) = open_map(&peer_pin(dir)) else { return OFF.into() };
         // The first far address of each process.
@@ -92,7 +93,7 @@ impl Connections {
             if self.done.contains(&process) {
                 continue;
             }
-            let Some(path) = path_of(process) else {
+            let Some((suspect, path)) = who(process).and_then(|s| Some((s.clone(), s.path?))) else {
                 self.done.insert(process);
                 continue;
             };
@@ -124,7 +125,7 @@ impl Connections {
                     Owned::No => {
                         let to = if addr.is_ipv6() { format!("[{addr}]:{port}") } else { format!("{addr}:{port}") };
                         let text = format!("{path}, which no package installed, connected to the internet for the first time, to {to}");
-                        if !g.report_again(CHECK, text) {
+                        if !g.blaming(suspect, |g| g.report_again(CHECK, text)) {
                             continue;
                         }
                         "told"

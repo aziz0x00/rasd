@@ -37,7 +37,7 @@ pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
             c.put(x - 7, a.y, "less", t.faint);
             x -= 2;
             for i in 0..5 {
-                c.fill(x + i * 2, a.y, 2, 1, warmth(ui, [0.0, 0.03, 0.15, 0.4, 1.0][i as usize], 1.0));
+                c.fill(x + i * 2, a.y, 2, 1, warmth(ui, k, [0.0, 0.03, 0.15, 0.4, 1.0][i as usize], 1.0));
             }
             c.put(x + 11, a.y, "more", t.faint);
         } else {
@@ -64,16 +64,20 @@ pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
         parts(ui, c, right, k);
     }
     c.lit = ui.focus == 1;
-    let title = if ui.focus == 1 { t.res[0] } else { t.strong };
+    let ink = if ui.focus == 1 { t.res[0] } else { t.strong };
     apps(ui, c, left, 1);
-    let end = c.bold(a.x, a.y, "Apps", title);
+    let end = c.bold(a.x, a.y, "Apps", ink);
     c.hit(a.x, a.y, end - a.x, 1, Act::Focus(1));
+    if ui.sieve(1).is_some() || ui.mode == Mode::Filter {
+        c.wipe(a.x, a.y, 4, 1, t.back);
+        super::title(ui, c, Area { y: a.y - 1, ..left }, 1, "Apps", "", (ui.list.len(), ui.all_apps));
+    }
 }
 
 /// Behind the squares of the whole computer. Without small apps next to large ones, an even scale
 /// tells busy days apart better.
-fn plain(ui: &Ui, v: f64, high: f64) -> Rgb {
-    warmth(ui, v * v / high.max(1e-9), high)
+fn plain(ui: &Ui, k: usize, v: f64, high: f64) -> Rgb {
+    warmth(ui, k, v * v / high.max(1e-9), high)
 }
 
 /// The value of one bar or square.
@@ -117,7 +121,9 @@ fn bars(ui: &Ui, c: &mut Canvas, a: Area, k: usize) -> i32 {
         let x = x0 + i as i32 * each;
         let on = (*from..*to).contains(&ui.at()) || (ui.range == DAYS && hour_of(*from) == ui.at());
         match v {
-            Some(v) => c.column(x, a.y, w, tall, v / top, if on { t.past } else { fill_color(ui, t.res[0]) }),
+            Some(v) => c.column(x, a.y, w, tall, v / top, |p| {
+                if on { t.past } else { t.rise(fill_color(ui, tint(ui, k)), p) }
+            }),
             None => drop(c.put(x, a.y + tall - 1, &"▁".repeat(w as usize), t.rule)),
         }
         let date = time::local(from + if ui.range == DAYS { HOUR / 2 } else { DAY / 2 });
@@ -162,7 +168,7 @@ fn week(ui: &Ui, c: &mut Canvas, a: Area, k: usize) -> i32 {
         for hour in 0..24 {
             let (x, ts) = (a.x + label + hour as i32 * each, at(day, hour));
             let v = of(ts);
-            let color = if ts == ui.at() { t.strong } else { v.map_or(t.panel, |v| plain(ui, v, high)) };
+            let color = if ts == ui.at() { t.strong } else { v.map_or(t.panel, |v| plain(ui, k, v, high)) };
             c.fill(x, y, each, tall, color);
             if ts <= ui.clock {
                 c.hit(x, y, each, tall, Act::At(ts));
@@ -210,7 +216,7 @@ fn year(ui: &Ui, c: &mut Canvas, a: Area, k: usize) -> i32 {
         if date.day == 1 && x >= free && x + 3 <= a.x + a.w {
             free = c.put(x, a.y, when::month(date.month), t.dim) + 1;
         }
-        let color = if *ts == today { t.strong } else { values[d].map_or(t.panel, |v| plain(ui, v, high)) };
+        let color = if *ts == today { t.strong } else { values[d].map_or(t.panel, |v| plain(ui, k, v, high)) };
         c.fill(x, y, cell, 1, color);
         if *ts <= ui.clock {
             let same_hour = hour_of(time::at(date.year, date.month, date.day, time::local(ui.at()).hour) + HOUR - 1);
@@ -250,7 +256,12 @@ fn parts(ui: &Ui, c: &mut Canvas, a: Area, k: usize) {
     let rows: Vec<Vec<Option<f64>>> = shown().map(|(app, _)| over_time(usage, app, k)).collect();
     let high = highest(rows.iter().flatten().flatten().copied());
     for (row, y) in rows.iter().zip(a.y + 1..) {
-        strip(ui, c, a.x, y, w, row, high);
+        strip(ui, c, Area { y, w, ..a }, k, row, high);
+        let app = &ui.list[from + (y - a.y - 1) as usize].0;
+        for (i, ts) in usage.time.marks.iter().enumerate().filter(|m| *m.1 <= ui.clock) {
+            let (x, end) = (place(i as i32), place(i as i32 + 1));
+            c.hit(x, y, (end - x).max(1), 1, Act::Moment(app.clone(), *ts));
+        }
         if ui.range == WEEK {
             // A gap between the days.
             for day in 1..7 {
@@ -258,6 +269,7 @@ fn parts(ui: &Ui, c: &mut Canvas, a: Area, k: usize) {
             }
         }
     }
+    edges(c, a.down(1), ui.list.len(), from, ui.cursor);
 }
 
 /// What an app used in each part of the time. Memory counts only while it ran.

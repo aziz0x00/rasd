@@ -3,9 +3,15 @@
 use super::*;
 use crate::net::counters::Peer;
 use crate::procfs;
-use crate::ui::data::{Task, Use};
+use crate::row::NET_SECS;
+use crate::time;
+use crate::ui::data::{HOUR, Task, Use};
 use crate::ui::tasks::{self, Column};
-use crate::ui::ALL;
+use crate::ui::{ALL, ENVIRONMENT, FILES, LINKS, Link, THREADS};
+use std::net::IpAddr;
+
+/// The section with what an app used.
+const USAGE: usize = 2;
 
 /// The processes, with a heading for each column. Returns the row after the last.
 fn table(ui: &Ui, c: &mut Canvas, a: Area) -> i32 {
@@ -21,11 +27,20 @@ fn table(ui: &Ui, c: &mut Canvas, a: Area) -> i32 {
         places.push((col, x, w));
         x += w + 2;
     }
+    let sieved = ui.sieve(0).is_some() || ui.mode == Mode::Filter && ui.focus != LINKS;
+    if sieved {
+        title(ui, c, Area { y: a.y - 1, ..a }, 0, "Processes", "", (ui.lines.len(), ui.all_tasks));
+    }
     for &(col, x, w) in &places {
         let on = (col == ui.task_sort && !tree).then_some(ui.task_reverse);
         // Words start at the left, so their arrow goes behind them.
         let end = if col.is_text() { x + len(col.name()) } else { x + w };
         heading(c, end, a.y, col.name(), on, Act::SortTasks(col));
+    }
+    if ui.still {
+        let x = a.x + a.w - 6;
+        c.wipe(x - 1, a.y, 7, 1, c.t.back);
+        c.bold(x, a.y, "Paused", t.past);
     }
     let tall = (a.tall() - 1).max(0);
     let all = ui.lines.len();
@@ -40,7 +55,7 @@ fn table(ui: &Ui, c: &mut Canvas, a: Area) -> i32 {
             c.fill(a.x - 1, y, a.w + 2, 1, picked(ui, 0));
         }
         for &(col, x, w) in &places {
-            let main = matches!(col, Column::Cpu | Column::Memory | Column::Command);
+            let main = matches!(col, Column::Cpu | Column::Memory);
             let color = if on { t.strong } else if main { t.text } else { t.dim };
             if col == Column::Command {
                 let fold = match line.kids {
@@ -52,41 +67,80 @@ fn table(ui: &Ui, c: &mut Canvas, a: Area) -> i32 {
                 let end = c.put(x, y, &cut(&format!("{}{fold}", line.lead), w - 8), t.faint);
                 let more = if line.hidden > 0 { format!(" +{}", line.hidden) } else { String::new() };
                 let room = x + w - end - len(&more);
-                let name = cut(&tasks::title(task), room);
-                // The kernel's own threads have no command.
-                let color = if task.command.is_empty() && !on { t.dim } else { color };
-                let end = if on { c.bold(end, y, &name, color) } else { c.put(end, y, &name, color) };
+                let name = tasks::title(task);
+                // The name is what one looks for, so its arguments stay behind it. The kernel's own
+                // threads have no command.
+                let (name, rest) = name.split_once(' ').unwrap_or((&name, ""));
+                let room = room.max(0);
+                let mut end = match task.command.is_empty() {
+                    true if !on => c.put(end, y, &cut(name, room), t.dim),
+                    _ if on && len(name) > room => c.slide(end, y, room, name, t.name),
+                    _ => c.bold(end, y, &cut(name, room), t.name),
+                };
+                let room = x + w - end - len(&more) - 1;
+                if !rest.is_empty() && room > 1 {
+                    // A shell runs what is in its arguments, which only its name tells.
+                    // Only what can be seen is worth the time.
+                    let seen = if on { usize::MAX } else { room as usize };
+                    let full: String = name.chars().chain([' ']).chain(rest.chars().take(seen)).collect();
+                    let ink = command_ink(ui, &full, false, true, !on);
+                    let ink = |i: usize| ink.get(i + len_of(name) + 1).copied().unwrap_or(t.dim);
+                    end = match on {
+                        true => c.slide_in(end + 1, y, room, rest, ink),
+                        false => c.write(end + 1, y, cut(rest, room).chars().enumerate().map(|(i, c)| (c, ink(i))), false),
+                    };
+                }
                 c.put(end, y, &more, t.faint);
                 continue;
             }
             let text = value(task, col, hz, total);
+            let tagged = ui.tags.contains_key(&task.pid);
+            if col == Column::Pid && tagged {
+                c.bold(a.x - 1, y, "*", t.res[0]);
+            }
             let color = match (col, task.stat.state) {
+                (Column::Pid, _) if tagged => t.res[0],
                 (Column::State, b'R') => t.res[0],
-                (Column::State, b'D') => t.past,
+                (Column::State, b'D' | b'Z') => t.past,
                 _ => color,
             };
-            let text = cut(&text, w);
-            let x = if col.is_text() { x } else { x + w - len(&text) };
-            if on { c.bold(x, y, &text, color) } else { c.put(x, y, &text, color) };
+            let x = if col.is_text() { x } else { x + (w - len(&text)).max(0) };
+            if on { c.slide(x, y, w, &text, color) } else { c.put(x, y, &cut(&text, w), color) };
         }
         c.hit(a.x - 1, y, a.w + 2, 1, Act::Task(task.pid));
         y += 1;
     }
+    for (_, x, w) in places.iter().filter(|p| match p.0 {
+        // Ports aren't among the columns, and would only be mistaken for these.
+        Column::Pid => ui.sieve(0).is_some_and(|f| f.port().is_none()),
+        Column::User | Column::Command => true,
+        _ => false,
+    }) {
+        mark(ui, c, Area { x: *x, y: a.y + 1, w: *w, end: a.y + 1 + shown }, 0);
+    }
+    edges(c, Area { y: a.y + 1, end: a.y + 1 + shown, ..a }, all, from, ui.row);
     if all == 0 {
         let text = if ui.live.tasks.is_empty() {
             LOADING
-        } else if ui.filter.is_empty() {
+        } else if ui.sieve(0).is_none() {
             "Not running"
+        } else if ui.holders.as_ref().is_some_and(|h| h.3) {
+            "Needs root"
         } else {
             "No matches"
         };
         c.put(a.x, y, text, t.dim);
         y += 1;
     } else if all as i32 > shown {
-        c.right(a.x + a.w, y, &format!("{} of {all}", ui.row + 1), t.faint);
+        c.right(a.x + a.w, y, &format!("{}/{all}", ui.row + 1), t.faint);
         y += 1;
     }
-    y
+    // What is below stays where it is while the list gets shorter.
+    if sieved { a.end.max(y) } else { y }
+}
+
+fn len_of(text: &str) -> usize {
+    text.chars().count()
 }
 
 fn value(task: &Task, col: Column, hz: u64, total: f64) -> String {
@@ -101,7 +155,7 @@ fn value(task: &Task, col: Column, hz: u64, total: f64) -> String {
         Column::Shared => held(task.shared),
         Column::Swap => held(task.swap),
         Column::Disk => rate(task.disk[0] + task.disk[1]),
-        Column::State => tasks::state(task.stat.state).1.into(),
+        Column::State => format!("{} {}", task.stat.state as char, tasks::state(task.stat.state).1),
         Column::Cpu => pct(task.cpu),
         Column::Share => pct(task.mem * 100.0 / total),
         Column::Time => tasks::clock(task.stat.time, hz),
@@ -148,10 +202,10 @@ pub fn all(ui: &Ui, c: &mut Canvas, mut a: Area) {
             for (i, (core, v)) in m.cores.iter().enumerate() {
                 let (x, y) = (a.x + i as i32 % across * each, a.y + i as i32 / across);
                 let is_stuck = ui.live.stuck.iter().any(|s| s.0 == *core);
-                let color = if is_stuck { t.past } else { t.res[0] };
+                let ink = |p| if is_stuck { t.past } else { t.rise(t.res[0], p) };
                 let number = (core + 1).to_string();
                 c.right(x + 3, y, &number, t.dim);
-                c.bar(x + 4, y, each - 12, *v, color, t.rule);
+                c.bar(x + 4, y, each - 12, *v, ink, t.rule);
                 c.right(x + each - 3, y, &format!("{:.0}%", v * 100.0), t.text);
             }
             a = a.down(rows + 1);
@@ -214,18 +268,24 @@ pub fn app(ui: &Ui, c: &mut Canvas, mut a: Area, app: &App) {
         let secs = r.secs.max(1) as f64;
         Some([u[0], u[1], u[2] / secs, u[NET] / secs])
     });
+    // At a moment in the past, its hour takes the place of the present.
+    let live = match ui.past {
+        Some(ts) => ui.history.around.app(app, ts).map(|u| [u[0], u[1], u[2] / HOUR as f64, u[NET] / HOUR as f64]),
+        None => live,
+    };
+    let first = ui.past.map_or("now".into(), when::clock);
     let wide = a.w >= 96;
     let map = 53;
     let left = if wide { a.w - map - 5 } else { a.w };
     let (now_x, peak_x, total_x) = (a.x + 26, a.x + 38, a.x + 50);
-    for (x, title) in [(now_x, "now"), (peak_x, "peak"), (total_x, "total")] {
+    for (x, title) in [(now_x, &*first), (peak_x, "peak"), (total_x, "total")] {
         c.right(x, a.y, title, t.dim);
     }
-    let swap: f64 = all.iter().map(|t| t.swap).sum();
+    let swap: f64 = if ui.past.is_none() { all.iter().map(|t| t.swap).sum() } else { 0.0 };
     let threads = live.map_or(0.0, |l| l[0]) / 100.0 * ui.cpus();
     let rows: [(&str, usize, [String; 3], String); 4] = [
         ("CPU", 0, [live.map_or(String::new(), |l| whole(l[0])), pct(u.cpu_peak), time_of(u.threads)],
-            if threads >= 0.1 { format!("{threads:.1} of {:.0} cores", ui.cpus()) } else { String::new() }),
+            if threads >= 0.1 { format!("{threads:.1}/{:.0} cores", ui.cpus()) } else { String::new() }),
         ("Memory", 1, [live.map_or(String::new(), |l| held(l[1])), held(u.mem_peak), String::new()],
             if swap >= 1.0 { format!("{} in swap", held(swap)) } else { String::new() }),
         ("Disk", 2, [live.map_or(String::new(), |l| rate(l[2])), String::new(), moved(u.read + u.written)],
@@ -244,10 +304,10 @@ pub fn app(ui: &Ui, c: &mut Canvas, mut a: Area, app: &App) {
         let y = a.y + 1 + i as i32;
         let on = *k == metric;
         if on {
-            if ui.focus == 1 {
+            if ui.focus == USAGE {
                 c.fill(a.x - 1, y, left.min(a.w) + 1, 1, t.pick);
             }
-            c.put(a.x - 2, y, "▸", if ui.focus == 1 { t.res[0] } else { t.dim });
+            c.put(a.x - 2, y, "▸", if ui.focus == USAGE { t.res[0] } else { t.dim });
             c.bold(a.x, y, name, t.strong);
         } else {
             c.put(a.x, y, name, t.dim);
@@ -263,26 +323,27 @@ pub fn app(ui: &Ui, c: &mut Canvas, mut a: Area, app: &App) {
         }
         c.hit(a.x - 2, y, left.min(a.w) + 2, 1, Act::Sort(*k));
         if on {
-            c.hit(a.x - 2, y, left.min(a.w) + 2, 1, Act::Focus(1));
+            c.hit(a.x - 2, y, left.min(a.w) + 2, 1, Act::Focus(USAGE));
         }
     }
     if wide && a.tall() >= 20 {
-        c.lit = ui.focus == 1;
+        c.lit = ui.focus == USAGE;
         week(ui, c, Area { x: a.x + a.w - map, w: map, ..a }, u, metric);
         c.lit = false;
-        a = a.down(10);
-    } else {
-        a = a.down(6);
     }
-    let peers = ui.history.talks.by_app.get(app).map_or(&[][..], |p| p);
+    a = a.down(usage_rows(a));
     // The processes get what the connections leave, and at least half.
-    let below = (peers.len() as i32).max(1) + 2;
-    let need = ui.lines.len() as i32 + 2;
+    let below = (ui.all_links.len() as i32).max(1) + 2;
+    let need = ui.all_tasks as i32 + 2;
     let below = below.min((a.tall() / 2).max(a.tall() - need));
     let room = if a.tall() >= 9 { a.end - below } else { a.end };
     let end = table(ui, c, Area { end: room, ..a });
     if a.tall() >= 9 {
-        connections(ui, c, Area { y: end + 1, ..a }, peers);
+        c.lit = ui.focus == LINKS;
+        let n = if ui.links.is_empty() { String::new() } else { ui.links.len().to_string() };
+        title(ui, c, Area { y: end + 1, ..a }, LINKS, "Connections", &n, (ui.links.len(), ui.all_links.len()));
+        c.lit = false;
+        connections(ui, c, Area { y: end + 2, ..a });
     }
 }
 
@@ -321,53 +382,197 @@ fn week(ui: &Ui, c: &mut Canvas, a: Area, u: &Use, k: usize) {
         let y = a.y + 1 + day as i32;
         c.put(a.x, y, when::weekday(day as i64), t.dim);
         for hour in 0..24 {
-            let color = of(day * 24 + hour).map_or(t.panel, |v| warmth(ui, v, high));
+            let color = of(day * 24 + hour).map_or(t.panel, |v| warmth(ui, k, v, high));
             c.fill(a.x + 5 + hour as i32 * 2, y, 2, 1, color);
         }
+    }
+    if let Some(ts) = ui.past.filter(|_| ui.range == super::DAYS) {
+        let at = time::local(ts + HOUR / 2);
+        c.fill(a.x + 5 + at.hour as i32 * 2, a.y + 1 + at.weekday as i32, 2, 1, t.strong);
     }
     for hour in (0..24).step_by(6) {
         c.put(a.x + 5 + hour * 2, a.y + 8, &format!("{hour:02}"), t.dim);
     }
 }
 
-/// Who an app talked to in the stretch being shown.
-fn connections(ui: &Ui, c: &mut Canvas, a: Area, peers: &[(Peer, [u64; 2])]) {
+/// Whether the connections fit on the page of an app.
+pub fn has_room(size: (i32, i32)) -> bool {
+    let a = Area { x: 2, y: 3, w: size.0 - 4, end: size.1 - 3 }.down(2);
+    a.down(usage_rows(a)).tall() >= 9
+}
+
+fn usage_rows(a: Area) -> i32 {
+    if a.w >= 96 && a.tall() >= 20 { 10 } else { 6 }
+}
+
+fn fact_rows(a: Area) -> i32 {
+    if a.w >= 72 { 8 } else { 15 }
+}
+
+/// Who an app talked to in the stretch being shown, or a process since that is counted.
+fn connections(ui: &Ui, c: &mut Canvas, a: Area) {
     let t = ui.theme;
-    if a.tall() < 2 {
+    if a.tall() < 1 {
         return;
     }
     let (sent, received) = (a.x + a.w.min(78), a.x + a.w.min(78) - 13);
-    c.section(a.x, a.y, a.w, "Connections", &if peers.is_empty() { String::new() } else { peers.len().to_string() });
-    if peers.is_empty() {
-        let text = match ui.usage() {
-            _ if ui.history.is_listening() => LOADING,
-            u if u.net_share() == 0.0 => "Not measured",
+    if ui.links.is_empty() {
+        let live = ui.live.now.as_ref().is_some_and(|r| r.sys[NET_SECS] > 0);
+        let text = match ui.app() {
+            _ if !ui.all_links.is_empty() => "No matches",
+            Some(_) if ui.history.is_listening() => LOADING,
+            Some(_) if ui.usage().net_share() == 0.0 => "Not measured",
+            None if !live => "Not measured",
             _ => "None",
         };
-        c.put(a.x, a.y + 1, text, t.dim);
+        c.put(a.x, a.y, text, t.dim);
         return;
     }
-    let tall = (a.tall() - 1) as usize;
-    let shown = if peers.len() > tall { tall - 1 } else { peers.len() };
-    for ((p, b), y) in peers.iter().zip(a.y + 1..a.y + 1 + shown as i32) {
-        let (address, kind) = parts(p);
+    // Next to each other if there is room, and otherwise the name instead of the address.
+    let names = &ui.history.names;
+    if a.w >= 104 && ui.links.iter().any(|l| names.of(l.peer.addr).is_some()) {
+        let sent = a.x + a.w.min(124);
+        return links(ui, c, a, |c, l, y, on| {
+            let ((address, kind), name) = (parts(&l.peer), names.of(l.peer.addr).unwrap_or_default());
+            let (kind_x, w) = (sent - 40, sent - 42 - a.x - 19);
+            if on {
+                c.slide(a.x, y, 17, &address, if name.is_empty() { t.name } else { t.strong });
+                c.slide(a.x + 19, y, w, name, t.name);
+            } else {
+                c.put(a.x, y, &cut(&address, 17), if name.is_empty() { t.name } else { t.dim });
+                c.bold(a.x + 19, y, &cut(name, w), t.name);
+            }
+            c.put(kind_x, y, &cut(&kind, 15), t.dim);
+            traffic(c, y, [sent - 13, sent], l.bytes);
+        });
+    }
+    links(ui, c, a, |c, l, y, on| {
+        let (address, kind) = parts(&l.peer);
+        let address = names.of(l.peer.addr).map_or(address, str::to_string);
         // An address of the new kind can take 39 columns.
-        let end = c.put(a.x, y, &cut(&address, (received - a.x - 24).max(16)), t.text);
+        let w = (received - a.x - 24).max(16);
+        let end = if on { c.slide(a.x, y, w, &address, t.name) } else { c.put(a.x, y, &cut(&address, w), t.name) };
         let kind_x = (a.x + 18).max(end + 2);
         c.put(kind_x, y, &cut(&kind, received - 10 - kind_x), t.dim);
-        for (x, v, what) in [(received, b[0], "in"), (sent, b[1], "out")] {
-            if v > 0 {
-                c.right(x - 4, y, &bytes(v), t.text);
-                c.put(x - 3, y, what, t.faint);
-            }
+        traffic(c, y, [received, sent], l.bytes);
+    });
+}
+
+/// The rows of a list of connections, around the selected one.
+pub fn links(ui: &Ui, c: &mut Canvas, a: Area, row: impl Fn(&mut Canvas, &Link, i32, bool)) {
+    let focus = if matches!(ui.open.last(), Some(Open::Address(_))) { 0 } else { LINKS };
+    let from = scrolled(ui.links.len(), a.tall(), ui.link);
+    for ((i, l), y) in ui.links.iter().enumerate().skip(from).zip(a.y..a.end) {
+        let on = i == ui.link && ui.focus == focus;
+        if on {
+            c.fill(a.x - 1, y, a.w + 1, 1, c.t.pick);
         }
+        c.hit(a.x - 1, y, a.w + 1, 1, Act::Link(i));
+        row(c, l, y, on);
     }
-    if peers.len() > shown {
-        c.put(a.x, a.y + 1 + shown as i32, &format!("+{}", peers.len() - shown), t.faint);
+    // Not the bytes, as nothing looks for those.
+    mark(ui, c, Area { w: (a.w - 26).max(0), ..a }, focus);
+    edges(c, a, ui.links.len(), from, if ui.focus == focus { ui.link } else { usize::MAX });
+    c.scrollbar(a.x + a.w, a.y, a.tall(), ui.links.len() as i32, from as i32);
+}
+
+pub fn traffic(c: &mut Canvas, y: i32, places: [i32; 2], amounts: [u64; 2]) {
+    for ((x, v), what) in places.into_iter().zip(amounts).zip(["in", "out"]) {
+        if v > 0 {
+            c.right(x - 4, y, &bytes(v), c.t.text);
+            c.put(x - 3, y, what, c.t.faint);
+        }
     }
 }
 
-fn parts(p: &Peer) -> (String, String) {
+/// Everything that is known about an address.
+pub fn address(ui: &Ui, c: &mut Canvas, mut a: Area, addr: IpAddr) {
+    let t = ui.theme;
+    let end = c.bold(a.x, a.y, &cut(&addr.to_string(), a.w), t.strong) + 2;
+    c.put(end, a.y, &cut(place(addr), a.x + a.w - end), t.dim);
+    a = a.down(2);
+    let sum = |i: usize| ui.all_links.iter().fold(0u64, |s, l| s.saturating_add(l.bytes[i]));
+    let hour = |ts: Option<i64>| ts.map_or(String::new(), |ts| format!("{} {}", when::day(ts), when::clock(ts)));
+    let alerts = ui.alerts.all.iter().filter(|f| f.fact("Address").is_some_and(|text| mentions(text, addr))).count();
+    let names: Vec<&str> = ui.history.names.all_of(addr).collect();
+    let facts = [
+        (if names.len() > 1 { "Names" } else { "Name" }, if names.is_empty() { "unknown".into() } else { names.join("  ") }),
+        ("Received", bytes(sum(0))),
+        ("Sent", bytes(sum(1))),
+        ("First", hour(ui.all_links.iter().filter_map(|l| Some(l.seen?.0)).min())),
+        ("Last", hour(ui.all_links.iter().filter_map(|l| Some(l.seen?.1)).max())),
+        ("Alerts", if alerts > 0 { alerts.to_string() } else { "none".into() }),
+    ];
+    for ((name, value), y) in facts.iter().zip(a.y..a.end) {
+        c.put(a.x, y, name, t.dim);
+        c.bold(a.x + 10, y, &cut(value, a.w - 10), if *name == "Alerts" && alerts > 0 { t.warn } else { t.strong });
+    }
+    a = a.down(facts.len() as i32 + 1);
+    if a.tall() < 2 {
+        return;
+    }
+    c.lit = true;
+    title(ui, c, a, 0, "Apps", "", (ui.links.len(), ui.all_links.len()));
+    c.lit = false;
+    a = a.down(1);
+    if ui.links.is_empty() {
+        let none = if ui.history.contacts(addr).is_none() { LOADING } else { "None" };
+        c.put(a.x, a.y, if ui.all_links.is_empty() { none } else { "No matches" }, t.dim);
+        return;
+    }
+    let sent = a.x + a.w.min(78);
+    let names = (a.w - 52).clamp(8, 26);
+    links(ui, c, a, |c, l, y, on| {
+        let (name, _) = split_name(&l.app);
+        if on { c.slide(a.x, y, names, name, t.name) } else { c.bold(a.x, y, &cut(name, names), t.name) };
+        let (x, (_, kind)) = (a.x + names + 2, parts(&l.peer));
+        c.put(x, y, &cut(format!("{kind} {}", service(l.peer.port)).trim(), sent - 23 - x), t.dim);
+        traffic(c, y, [sent - 13, sent], l.bytes);
+        if a.w >= 98 {
+            c.put(sent + 3, y, &hour(l.seen.map(|s| s.1)), t.dim);
+        }
+    });
+}
+
+/// Whether a text has this address in it, and not only one that starts the same.
+fn mentions(text: &str, addr: IpAddr) -> bool {
+    text.split([' ', ',', ']', '[']).any(|w| {
+        w.parse() == Ok(addr) || w.parse().is_ok_and(|s: std::net::SocketAddr| s.ip() == addr)
+    })
+}
+
+/// Where an address is, as far as it tells by itself.
+fn place(addr: IpAddr) -> &'static str {
+    let local = match addr {
+        IpAddr::V4(a) => a.is_private() || a.is_link_local(),
+        IpAddr::V6(a) => a.is_unique_local() || a.is_unicast_link_local(),
+    };
+    match () {
+        _ if addr.is_loopback() => "this computer",
+        _ if addr.is_multicast() || addr == IpAddr::from([255; 4]) => "broadcast",
+        _ if local => "local network",
+        _ => "internet",
+    }
+}
+
+/// What a port is usually for.
+fn service(port: u16) -> &'static str {
+    match port {
+        22 => "ssh",
+        25 | 465 | 587 => "mail",
+        53 => "dns",
+        80 => "http",
+        123 => "time",
+        443 => "https",
+        853 => "dns over tls",
+        993 => "imap",
+        3478 => "stun",
+        5228 => "google push",
+        _ => "",
+    }
+}
+
+pub fn parts(p: &Peer) -> (String, String) {
     let kind = if p.udp { "udp" } else { "tcp" };
     if *p == crate::net::log::OTHERS {
         ("everyone else".into(), String::new())
@@ -403,10 +608,10 @@ pub fn one(ui: &Ui, c: &mut Canvas, mut a: Area, pid: i32, start: u64, name: &st
     let started = ui.clock - (ui.live.machine.up - start as f64 / hz as f64).max(0.0) as i64;
     let parent = ui.live.find(task.parent).map_or(String::new(), |p| p.1);
     let speed = |v: f64| if v.is_nan() { "n/a".into() } else { bytes(v as u64) + "/s" };
-    let threads = task.cpu / 100.0 * ui.cpus();
+    let cores = task.cpu / 100.0 * ui.cpus();
     let size = |v: f64| kib(v as u64);
     let left = [
-        ("CPU", whole(task.cpu), format!("{threads:.2} of {:.0} cores", ui.cpus())),
+        ("CPU", whole(task.cpu), format!("{cores:.2}/{:.0} cores", ui.cpus())),
         ("Memory", size(task.mem), whole(task.mem * 100.0 / total)),
         ("Swap", size(task.swap), String::new()),
         ("Shared", size(task.shared), String::new()),
@@ -415,7 +620,7 @@ pub fn one(ui: &Ui, c: &mut Canvas, mut a: Area, pid: i32, start: u64, name: &st
         ("Written", speed(task.disk[1]), String::new()),
     ];
     let right = [
-        ("State", tasks::state(s.state).1.to_string(), String::new()),
+        ("State", (s.state as char).to_string(), tasks::state(s.state).2.to_string()),
         ("User", task.user.to_string(), String::new()),
         ("Parent", if task.parent > 0 { task.parent.to_string() } else { "none".into() }, parent),
         ("Priority", s.priority.to_string(), String::new()),
@@ -427,6 +632,9 @@ pub fn one(ui: &Ui, c: &mut Canvas, mut a: Area, pid: i32, start: u64, name: &st
     let list = |c: &mut Canvas, x: i32, y: i32, w: i32, all: &[(&str, String, String)]| {
         for ((name, value, note), y) in all.iter().zip(y..a.end) {
             c.put(x, y, name, t.dim);
+            if *name == "Parent" {
+                c.hit(x, y, w, 1, Act::Process(task.parent));
+            }
             let end = c.bold(x + 10, y, &cut(value, w - 10), t.strong);
             c.put(end + 2, y, &cut(note, x + w - end - 2), t.faint);
         }
@@ -453,9 +661,9 @@ pub fn one(ui: &Ui, c: &mut Canvas, mut a: Area, pid: i32, start: u64, name: &st
             let some = values.get(from..(end.ceil().max(0.0) as usize).min(values.len()))?;
             (!some.is_empty()).then(|| some.iter().sum::<f64>() / some.len() as f64 / top)
         };
-        c.graph(x, a.y + 1, graph_w, 6, at, fill_color(ui, t.res[0]));
+        c.graph(x, a.y + 1, graph_w, 6, at, |p| t.rise(fill_color(ui, t.res[0]), p));
     }
-    a = a.down(if a.w >= 72 { 8 } else { 15 });
+    a = a.down(fact_rows(a));
     if a.tall() < 3 {
         return;
     }
@@ -463,27 +671,187 @@ pub fn one(ui: &Ui, c: &mut Canvas, mut a: Area, pid: i32, start: u64, name: &st
     let command = if task.command.is_empty() { "None: a part of the kernel" } else { &task.command };
     let lines = over::wrap(command, a.w);
     let most = (a.tall() / 3).max(1) as usize;
-    for (i, line) in lines.iter().take(most).enumerate() {
-        let more = i + 1 == most && lines.len() > most;
-        let line = if more { cut(&format!("{line}{}", " ".repeat(a.w as usize)), a.w) } else { line.clone() };
-        c.put(a.x, a.y + 1 + i as i32, &line, t.text);
+    let ink = command_ink(ui, command, false, !task.command.is_empty(), false);
+    command_lines(c, a.x, a.y + 1, command, &ink, &lines[..lines.len().min(most)]);
+    if lines.len() > most {
+        c.put(a.x + a.w - 1, a.y + most as i32, "…", t.text);
     }
     a = a.down(lines.len().min(most) as i32 + 2);
     if a.tall() < 2 {
         return;
     }
-    c.section(a.x, a.y, a.w, "Threads", &ui.live.threads.len().to_string());
-    let tall = a.tall() - 1;
-    let from = scrolled(ui.live.threads.len(), tall, ui.scroll);
-    for ((i, (tid, name, cpu)), y) in ui.live.threads.iter().enumerate().skip(from).zip(a.y + 1..a.end) {
-        let on = i == ui.scroll;
-        if on {
-            c.fill(a.x - 1, y, a.w + 2, 1, t.pick);
+    // The family stands next to what belongs to the process, or is one of several to choose from.
+    let side = a.w >= 96;
+    let shown = if side || ui.focus > 0 { ui.tab() } else { 0 };
+    let mut right = a;
+    if side {
+        let (left, other) = a.split(a.w * 62 / 100);
+        right = other;
+        let kids = ui.family.iter().filter(|l| ui.live.tasks[l.task].parent == pid).count();
+        c.lit = ui.focus == 0;
+        let below = if kids > 0 { format!("{kids} below") } else { String::new() };
+        title(ui, c, left, 0, "Tree", &below, (ui.family.len(), ui.all_family));
+        c.lit = false;
+        c.hit(left.x, left.y, 4, 1, Act::Focus(0));
+        family(ui, c, left.down(1), pid);
+    }
+    let count = |n: Option<usize>| n.map(|n| n.to_string()).unwrap_or_default();
+    let inside = ui.inside.as_ref();
+    let all = [
+        ("Tree", String::new()),
+        ("Connections", count(Some(ui.all_links.len()))),
+        ("Threads", count(Some(ui.live.threads.len()))),
+        ("Files", count(inside.and_then(|i| i.count))),
+        ("Environment", count(inside.and_then(|i| i.names.as_ref().ok()).map(Vec::len))),
+    ];
+    let all_names = all.each_ref().map(|a| a.0);
+    let mut x = right.x;
+    let all: Vec<_> = all.into_iter().enumerate().skip(side as usize).collect();
+    let full: i32 = all.iter().map(|(_, (name, n))| len(name) + len(n) + 3).sum();
+    for (i, (name, n)) in &all {
+        let on = *i == shown;
+        let color = if on && ui.focus == *i { t.res[0] } else if on { t.strong } else { t.dim };
+        let start = x;
+        x = if on { c.bold(x, right.y, name, color) } else { c.put(x, right.y, name, color) };
+        if full <= right.w && !n.is_empty() {
+            x = c.put(x + 1, right.y, n, t.faint);
         }
+        c.hit(start - 1, right.y, x - start + 2, 1, Act::Focus(*i));
+        x += 2;
+    }
+    c.put(x - 1, right.y, &"─".repeat((right.x + right.w - x + 1).max(0) as usize), t.rule);
+    if ui.sieve(shown).is_some() || ui.mode == Mode::Filter && ui.focus == shown {
+        let n = match shown {
+            0 => (ui.family.len(), ui.all_family),
+            LINKS => (ui.links.len(), ui.all_links.len()),
+            FILES => (ui.file_rows().len(), ui.files().len()),
+            ENVIRONMENT => (ui.var_rows().len(), ui.vars().len()),
+            _ => (ui.thread_rows().len(), ui.live.threads.len()),
+        };
+        c.lit = ui.focus == shown;
+        title(ui, c, right, shown, all_names[shown], "", n);
+        c.lit = false;
+    }
+    right = right.down(1);
+    match shown {
+        0 => family(ui, c, right, pid),
+        LINKS => connections(ui, c, right),
+        FILES => files(ui, c, right),
+        ENVIRONMENT => environment(ui, c, right),
+        _ => threads(ui, c, right),
+    }
+}
+
+/// Rows of a list with the selected one marked, each drawn by `row`.
+fn rows(ui: &Ui, c: &mut Canvas, a: Area, shown: &[usize], at: usize, section: usize, row: impl Fn(&mut Canvas, usize, i32, bool)) {
+    if shown.is_empty() {
+        c.put(a.x, a.y, if ui.sieve(section).is_some() { "No matches" } else { "None" }, ui.theme.dim);
+        return;
+    }
+    let (all, place) = (shown.len(), shown.iter().position(|i| *i == at).unwrap_or(0));
+    let from = scrolled(all, a.tall(), place);
+    for (&i, y) in shown[from..].iter().zip(a.y..a.end) {
+        let on = i == at && ui.focus == section;
+        if on {
+            c.fill(a.x - 1, y, a.w + 2, 1, ui.theme.pick);
+        }
+        row(c, i, y, on);
+    }
+    mark(ui, c, a, section);
+    edges(c, a, all, from, if ui.focus == section { place } else { usize::MAX });
+}
+
+fn family(ui: &Ui, c: &mut Canvas, a: Area, pid: i32) {
+    let t = ui.theme;
+    let of = |i: usize| &ui.live.tasks[ui.family[i].task];
+    let at = (0..ui.family.len()).position(|i| Some(of(i).pid) == ui.kin()).unwrap_or(0);
+    rows(ui, c, a, &(0..ui.family.len()).collect::<Vec<_>>(), at, 0, |c, i, y, on| {
+        let (line, task) = (&ui.family[i], of(i));
+        // A long line of parents must leave room for names.
+        let deep = (len(&line.lead) - a.w / 2).max(0) as usize;
+        let lead: String = line.lead.chars().skip(deep).collect();
+        let x = c.put(a.x, y, &lead, t.faint);
+        let x = if lead.is_empty() { x } else { x + 1 };
+        let more = if line.hidden > 0 { format!(" +{}", line.hidden) } else { String::new() };
+        let number = task.pid.to_string();
+        let room = (a.x + a.w - x - len(&number) - len(&more) - 9).max(1);
+        // The open process itself.
+        let own = task.pid == pid;
+        let color = if own { t.strong } else { t.name };
+        let end = match () {
+            _ if on => c.slide(x, y, room, &task.name, color),
+            _ if own => c.bold(x, y, &cut(&task.name, room), color),
+            _ => c.put(x, y, &cut(&task.name, room), color),
+        };
+        let end = c.put(end + 1, y, &number, if own { t.text } else { t.dim });
+        c.put(end, y, &more, t.faint);
+        c.right(a.x + a.w, y, &pct(task.cpu), t.text);
+        c.hit(a.x - 1, y, a.w + 2, 1, Act::Kin(task.pid));
+    });
+}
+
+fn threads(ui: &Ui, c: &mut Canvas, a: Area) {
+    let t = ui.theme;
+    rows(ui, c, a, &ui.thread_rows(), ui.scroll, THREADS, |c, i, y, on| {
+        let (tid, name, cpu) = &ui.live.threads[i];
         c.right(a.x + 8, y, &tid.to_string(), t.dim);
         c.put(a.x + 11, y, &cut(name, 18), if on { t.strong } else { t.text });
         c.right(a.x + 37, y, &pct(*cpu), t.text);
+    });
+}
+
+fn files(ui: &Ui, c: &mut Canvas, a: Area) {
+    let t = ui.theme;
+    if let Some(Err(why)) = ui.inside.as_ref().map(|i| &i.files) {
+        c.put(a.x, a.y, why, t.dim);
+        return;
     }
+    let all = ui.files();
+    rows(ui, c, a, &ui.file_rows(), ui.file_row(), FILES, |c, i, y, on| {
+        let f = &all[i];
+        if let Some(fd) = f.fd {
+            c.right(a.x + 4, y, &fd.to_string(), t.dim);
+        }
+        c.put(a.x + 6, y, f.mode, t.dim);
+        c.put(a.x + 9, y, f.kind, if f.kind == "deleted" { t.past } else { t.dim });
+        let (x, w) = (a.x + 18, a.w - 18);
+        let color = if f.open.is_some() { t.res[1] } else { t.dim };
+        if on {
+            c.slide(x, y, w, &f.path, color);
+        } else {
+            // The end of a path says more than its start.
+            let over = len(&f.path) - w;
+            let end: String = f.path.chars().skip((over + 1).max(0) as usize).collect();
+            c.put(x, y, &if over > 0 { format!("…{end}") } else { f.path.clone() }, color);
+        }
+        c.hit(a.x - 1, y, a.w + 2, 1, Act::Held(f.fd));
+    });
+}
+
+fn environment(ui: &Ui, c: &mut Canvas, a: Area) {
+    let t = ui.theme;
+    let Some(inside) = &ui.inside else { return };
+    let (all, why) = match &inside.names {
+        Ok(all) => (&all[..], "None"),
+        Err(why) => (&[][..], *why),
+    };
+    if all.is_empty() {
+        c.put(a.x, a.y, why, t.dim);
+        return;
+    }
+    let names = all.iter().map(|n| len(n)).max().unwrap_or(0).min(a.w / 2);
+    rows(ui, c, a, &ui.var_rows(), ui.var, ENVIRONMENT, |c, i, y, on| {
+        let (x, w) = (a.x + names + 2, a.w - names - 2);
+        let name = cut(&all[i], names);
+        if on { c.bold(a.x, y, &name, t.res[0]) } else { c.put(a.x, y, &name, t.res[0]) };
+        // Values can be passwords, so only the one that was asked for is on the screen.
+        match &inside.shown {
+            Some((at, value)) if *at == i && value.is_empty() => c.put(x, y, "empty", t.dim),
+            Some((at, value)) if *at == i => c.slide(x, y, w, value, t.strong),
+            _ => c.put(x, y, "***", t.faint),
+        };
+        c.hit(a.x - 1, y, a.w + 2, 1, Act::Var(i));
+    });
 }
 
 /// Seconds that each column of the graph of a process stands for.

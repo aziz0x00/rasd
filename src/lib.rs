@@ -11,12 +11,14 @@ pub mod net;
 pub mod procfs;
 pub mod row;
 pub mod sample;
+pub mod sensors;
 pub mod sources;
 pub mod store;
 pub mod time;
 pub mod ui;
 pub mod units;
 pub mod vet;
+pub mod ways;
 
 /// Writes a line to standard error. Unlike `eprintln!`, it doesn't panic when nobody can take
 /// it, such as when the disk behind it is full.

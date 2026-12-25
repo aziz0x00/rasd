@@ -1,18 +1,24 @@
 //! Draws the pages. Nothing here changes anything: a frame only depends on the state.
 
 mod alerts;
+mod cause;
+mod file;
 mod history;
 mod home;
 mod over;
 mod process;
+mod ways;
 
-pub use home::LOW;
+pub use home::{LOW, has_map};
 pub use over::help_hidden;
+
+pub use process::{has_room, parts};
 
 use super::canvas::{Canvas, cut, len};
 use super::data::{NET, spread};
 use super::term::Key;
 use super::theme::{Rgb, mix};
+use super::shell::{self, Part};
 use super::{Act, BY_SWAP, DAYS, METRICS, Mode, Open, RANGES, Ui, VIEWS, View, when};
 use crate::row::App;
 use crate::units::{bytes, kib};
@@ -46,6 +52,7 @@ impl Area {
 pub fn draw(ui: &Ui) -> Canvas {
     let (w, h) = ui.size;
     let mut c = Canvas::new(w, h, ui.theme);
+    c.since = ui.config.motion.then(|| ui.spot.1.elapsed().as_secs_f64());
     if w < 44 || h < 12 {
         c.put(0, 0, &cut("Window too small", w), ui.theme.text);
         return c;
@@ -55,15 +62,25 @@ pub fn draw(ui: &Ui) -> Canvas {
     match (ui.open.last(), ui.view) {
         (Some(Open::App(app)), _) => process::app(ui, &mut c, area, app),
         (Some(Open::Process(pid, start, name)), _) => process::one(ui, &mut c, area, *pid, *start, name),
+        (Some(Open::Address(addr)), _) => process::address(ui, &mut c, area, *addr),
+        (Some(Open::File(_)), _) => file::draw(ui, &mut c, area),
+        (Some(Open::Cause(_)), _) => cause::draw(ui, &mut c, area),
         (_, View::Home) => home::draw(ui, &mut c, area),
         (_, View::Processes) => process::all(ui, &mut c, area),
         (_, View::History) => history::draw(ui, &mut c, area),
+        (_, View::Ways) => ways::draw(ui, &mut c, area),
         (_, View::Alerts) => alerts::draw(ui, &mut c, area),
     }
     c.lit = false;
     footer(ui, &mut c, h - 2);
     c.lift();
+    c.settle();
+    if ui.mode != Mode::Page && ui.mode != Mode::Filter {
+        // Nothing moves behind a box.
+        c.next = None;
+    }
     over::draw(ui, &mut c);
+    c.settle();
     c
 }
 
@@ -124,7 +141,7 @@ fn busy(secs: f64) -> String {
 }
 
 /// `docker` and `service` for `service:docker`, and no kind for a plain app.
-fn split_name(app: &str) -> (&str, &str) {
+pub fn split_name(app: &str) -> (&str, &str) {
     match app.split_once(':') {
         Some((kind @ ("container" | "service"), name)) if !name.is_empty() => (name, kind),
         _ => (app, ""),
@@ -157,7 +174,7 @@ fn header(ui: &Ui, c: &mut Canvas) {
             c.put(x + 1, 1, &format!("{} {name}", i + 1), color)
         };
         c.bold(end + !name.is_empty() as i32, 1, &new, if serious { t.warn } else { t.strong });
-        c.hit(x, 0, w, 3, Act::View(i));
+        c.hit(x, 0, w, 3, Act::Press(Key::Char((b'1' + i as u8) as char)));
         x += w + 1;
     }
     let time = history::title(ui);
@@ -169,33 +186,33 @@ fn header(ui: &Ui, c: &mut Canvas) {
 fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
     let t = ui.theme;
     if ui.mode == Mode::Filter {
-        c.bold(2, y, "/", t.res[0]);
-        let what = if ui.in_apps() { "name" } else { "name, user, PID" };
-        field(ui, c, 4, y, c.w - 32, what);
-        c.right(c.w - 2, y, "enter apply   esc clear", t.faint);
+        hints(c, c.w - 2, y, &[("enter", "keep"), ("esc", "clear")]);
         return;
     }
     let mut from = 2;
+    if ui.in_tasks() && !ui.tags.is_empty() {
+        from = c.bold(from, y, &format!("{} tagged", ui.tags.len()), t.res[0]) + 3;
+    }
     if let Some((text, _)) = &ui.toast {
-        from = c.put(2, y, &cut(text, c.w - 4), t.past) + 3;
+        from = c.put(from, y, &cut(text, c.w - 2 - from), t.past) + 3;
     } else if !ui.history.recording {
-        from = c.put(2, y, "Not recording", t.warn) + 3;
-    } else if !ui.filter.is_empty() {
-        from = c.put(2, y, &cut(&format!("/{}", ui.filter), c.w / 3), t.res[0]) + 3;
+        from = c.put(from, y, "Not recording", t.warn) + 3;
     }
     let mut keys: Vec<(&str, &str, Key)> = Vec::new();
     let mut key = |name, what, press| keys.push((name, what, press));
     let section = ui.sections() > 1;
     if !ui.filter.is_empty() {
         key("esc", "clear", Key::Esc);
-    } else if !ui.open.is_empty() || ui.focus > 0 || ui.wider.is_some() || ui.past.is_some() {
+    } else if ui.in_tasks() && !ui.tags.is_empty() {
+        key("esc", "untag", Key::Esc);
+    } else if !ui.open.is_empty() || ui.focus > 0 || ui.wider.is_some() || ui.past.is_some() || ui.origin.is_some() {
         key("esc", "back", Key::Esc);
     }
     let period = ["day", "week", "month", "year", ""][ui.range];
     match (ui.open.last(), ui.view) {
         (Some(Open::App(_)), _) => {
             key("j k", "move", Key::Char('j'));
-            if ui.focus == 0 {
+            if ui.focus < 2 {
                 key("enter", "open", Key::Enter);
             }
             key("tab", "section", Key::Tab);
@@ -204,14 +221,48 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
                 key("[ ]", period, Key::Char('['));
             }
             if ui.focus == 0 {
-                key("x", "end", Key::Char('x'));
+                key("space", "tag", Key::Char(' '));
+                key("x", "signal", Key::Char('x'));
+                key("n", "priority", Key::Char('n'));
+                key("p", if ui.still { "resume" } else { "pause" }, Key::Char('p'));
+            }
+        }
+        (Some(Open::Address(_) | Open::Cause(_)), _) => {
+            key("j k", "move", Key::Char('j'));
+            key("enter", "open", Key::Enter);
+        }
+        (Some(Open::File(_)), _) => {
+            key("j k", "move", Key::Char('j'));
+            if ui.file.as_ref().is_some_and(|f| f.folder && !f.lines.is_empty()) {
+                key("enter", "open", Key::Enter);
             }
         }
         (Some(Open::Process(..)), _) => {
             key("j k", "move", Key::Char('j'));
-            if ui.endable().is_some() {
-                key("x", "end", Key::Char('x'));
+            let shown = ui.inside.as_ref().is_some_and(|i| i.shown.is_some());
+            let what = match ui.focus {
+                0 => (ui.kin() != ui.process()).then_some("open"),
+                super::FILES => ui.files().get(ui.file_row()).and_then(|f| f.open.as_ref()).map(|_| "open"),
+                super::ENVIRONMENT if ui.vars().is_empty() => None,
+                super::ENVIRONMENT => Some(if shown { "hide" } else { "show" }),
+                _ => (ui.in_links() && !ui.links.is_empty()).then_some("open"),
+            };
+            if let Some(what) = what {
+                key("enter", what, Key::Enter);
             }
+            if ui.focus > 0 {
+                key("h l", "switch", Key::Char('l'));
+            }
+            key("tab", "section", Key::Tab);
+            if !ui.chosen().is_empty() {
+                key("x", "signal", Key::Char('x'));
+                key("n", "priority", Key::Char('n'));
+            }
+        }
+        (_, View::Home) if ui.in_map() => {
+            key("hjkl", "hour", Key::Char('l'));
+            key("enter", "open", Key::Enter);
+            key("tab", "section", Key::Tab);
         }
         (_, View::Home) if ui.focus > 0 => {
             key("j k", "move", Key::Char('j'));
@@ -228,9 +279,14 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
             }
             if ui.view == View::Processes {
                 key("t", if tree { "list" } else { "tree" }, Key::Char('t'));
-                key("x", "end", Key::Char('x'));
+                key("space", "tag", Key::Char(' '));
+                key("x", "signal", Key::Char('x'));
+                key("/", "filter", Key::Char('/'));
+                key("n", "priority", Key::Char('n'));
+                key("p", if ui.still { "resume" } else { "pause" }, Key::Char('p'));
+            } else {
+                key("/", "filter", Key::Char('/'));
             }
-            key("/", "filter", Key::Char('/'));
         }
         (_, View::History) => {
             if ui.focus > 0 {
@@ -251,6 +307,11 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
                 key("[ ]", period, Key::Char('['));
             }
         }
+        (_, View::Ways) => {
+            key("j k", "move", Key::Char('j'));
+            key("enter", "open", Key::Enter);
+            key("tab", "section", Key::Tab);
+        }
         (_, View::Alerts) => {
             if ui.alert_rows() > 0 {
                 key("j k", "move", Key::Char('j'));
@@ -260,7 +321,7 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
                 key("x", if ui.alerts.all[i].cleared { "restore" } else { "clear" }, Key::Char('x'));
             }
             if ui.alerts.open() > 0 {
-                key("X", "clear all", Key::Char('X'));
+                key("X", if ui.filter.is_empty() { "clear all" } else { "clear these" }, Key::Char('X'));
             }
         }
     }
@@ -279,6 +340,73 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
         c.hit(x - 1, y - 1, len(key) + len(what) + 3, 3, Act::Press(press));
         x = c.bold(x, y, key, t.text) + 1;
         x = c.put(x, y, what, t.dim) + 3;
+    }
+}
+
+/// Keys with what they do, up to column `x`.
+fn hints(c: &mut Canvas, x: i32, y: i32, keys: &[(&str, &str)]) {
+    let t = c.t;
+    let mut x = x - keys.iter().map(|k| len(k.0) + len(k.1) + 4).sum::<i32>() + 3;
+    for (key, what) in keys {
+        x = c.bold(x, y, key, t.strong) + 1;
+        x = c.put(x, y, what, t.dim) + 3;
+    }
+}
+
+/// What can be typed after `/` for a section.
+fn hint(ui: &Ui, section: usize) -> &'static str {
+    match (ui.open.last(), ui.view) {
+        (Some(Open::App(_)), _) if section == super::LINKS => "name, address, :port",
+        (Some(Open::App(_)), _) | (None, View::Processes) => "name, PID, @user, :port",
+        (Some(Open::Process(..)), _) => match section {
+            super::LINKS => "name, address, :port",
+            super::THREADS => "name, ID",
+            super::FILES => "path, kind",
+            super::ENVIRONMENT => "name",
+            _ => "name, PID",
+        },
+        (Some(Open::Address(_)), _) => "app, :port",
+        (Some(Open::File(_)), _) => "text",
+        (_, View::Ways) if section == 0 => ":port, app, address, reach",
+        (_, View::Ways) => "app, name, address, :port",
+        (_, View::Alerts) => "name, reason, command",
+        _ => "name",
+    }
+}
+
+/// The line over a list. With a filter, that takes the place of the note, next to how many rows
+/// it leaves. Returns whether there is one.
+fn title(ui: &Ui, c: &mut Canvas, a: Area, section: usize, name: &str, note: &str, (shown, all): (usize, usize)) -> bool {
+    let t = ui.theme;
+    let typing = ui.mode == Mode::Filter && ui.sifted().is_some_and(|s| s.0 == section);
+    if !typing && ui.sieve(section).is_none() {
+        c.section(a.x, a.y, a.w, name, note);
+        return false;
+    }
+    c.wipe(a.x, a.y, a.w, 1, t.back);
+    let count = format!("{shown} of {all}");
+    let x = c.bold(a.x, a.y, name, if c.lit || typing { t.res[0] } else { t.strong }) + 2;
+    let x = c.bold(x, a.y, "/", t.res[0]) + 1;
+    let room = (a.x + a.w - x - len(&count) - 2).max(3);
+    let end = if typing {
+        let skip = (len(&ui.input) - room + 1).max(0) as usize;
+        let end = c.bold(x, a.y, &ui.input.chars().skip(skip).collect::<String>(), t.strong);
+        c.put(end, a.y, "█", t.res[0]);
+        let hint = if ui.input.is_empty() { cut(hint(ui, section), room - 2) } else { String::new() };
+        if hint.is_empty() { end + 1 } else { c.put(end + 2, a.y, &hint, t.faint) }
+    } else {
+        c.bold(x, a.y, &cut(&ui.filter, room), t.strong)
+    };
+    c.put(end + 1, a.y, &"─".repeat((a.x + a.w - len(&count) - end - 2).max(0) as usize), t.rule);
+    c.right(a.x + a.w, a.y, &count, if shown == 0 { t.past } else { t.dim });
+    true
+}
+
+/// Marks in the rows of a list what its filter looks for, between two columns.
+fn mark(ui: &Ui, c: &mut Canvas, a: Area, section: usize) {
+    if let Some(f) = ui.sieve(section) {
+        let color = mix(ui.theme.back, ui.theme.res[0], 0.35);
+        c.mark(a.x, a.y, a.w, a.tall(), &f.marks(), color);
     }
 }
 
@@ -323,6 +451,18 @@ fn scrolled(all: usize, tall: i32, at: usize) -> usize {
     (at as i32 - tall / 2).min(all as i32 - tall).max(0) as usize
 }
 
+/// Fades the ends of a list that goes on there, but never the selected row. `a` is where its rows
+/// are.
+fn edges(c: &mut Canvas, a: Area, all: usize, from: usize, at: usize) {
+    let (above, below, picked) = (from > 0, (all.saturating_sub(from) as i32) > a.tall(), a.y + at as i32 - from as i32);
+    for (on, y, left) in [(above, a.y, 0.35), (above, a.y + 1, 0.7), (below, a.end - 1, 0.35), (below, a.end - 2, 0.7)] {
+        // In a short list, one row at each end is enough.
+        if on && y != picked && (a.tall() >= 8 || left < 0.5 && a.tall() > 2) {
+            (a.x - 1..a.x + a.w + 1).for_each(|x| c.soften(x, y, left, true));
+        }
+    }
+}
+
 /// What to say when there is nothing to show.
 fn nothing(ui: &Ui, c: &mut Canvas, x: i32, y: i32, w: i32) {
     let text = if !ui.filter.is_empty() {
@@ -361,8 +501,8 @@ fn apps(ui: &Ui, c: &mut Canvas, a: Area, focus: usize) {
     let last = a.x + a.w - 1;
     let shown = if ui.sort == BY_SWAP { 1 } else { ui.sort };
     let columns: Vec<(usize, i32)> = match a.w {
-        62.. => vec![(0, last - 34), (1, last - 23), (2, last - 11), (NET, last)],
-        50..62 => vec![(0, last - 23), (1, last - 12), (shown.max(2), last)],
+        57.. => vec![(0, last - 34), (1, last - 23), (2, last - 11), (NET, last)],
+        50..57 => vec![(0, last - 23), (1, last - 12), (shown.max(2), last)],
         _ => vec![(0, last - 11), (shown.max(1), last)],
     };
     let names = columns[0].1 - 7 - a.x;
@@ -373,6 +513,7 @@ fn apps(ui: &Ui, c: &mut Canvas, a: Area, focus: usize) {
     if ui.list.is_empty() {
         return nothing(ui, c, a.x, a.y + 1, a.w);
     }
+    let area = a;
     let bad = (ui.view == View::Home).then(|| ui.culprit(ui.meter)).flatten();
     let bad = bad.filter(|_| ui.level(ui.meter) > super::Level::Fine).map(|b| b.0.clone());
     let tall = a.tall() - 1;
@@ -384,9 +525,8 @@ fn apps(ui: &Ui, c: &mut Canvas, a: Area, focus: usize) {
             c.fill(a.x - 1, y, a.w + 1, 1, picked(ui, focus));
         }
         let (name, kind) = split_name(app);
-        let name = cut(name, names);
-        let end = if on { c.bold(a.x, y, &name, t.strong) } else { c.put(a.x, y, &name, t.text) };
-        if names - len(&name) > len(kind) {
+        let end = if on { c.slide(a.x, y, names, name, t.name) } else { c.bold(a.x, y, &cut(name, names), t.name) };
+        if names - (end - a.x) > len(kind) {
             c.put(end + 1, y, kind, t.faint);
         }
         for &(k, x) in &columns {
@@ -402,6 +542,7 @@ fn apps(ui: &Ui, c: &mut Canvas, a: Area, focus: usize) {
                 _ if guilty && ui.level(ui.meter) == super::Level::Bad => t.warn,
                 _ if guilty => t.past,
                 _ if text == "n/a" => t.faint,
+                _ if ui.sort == BY_SWAP && k == 1 => t.strong,
                 _ if on || k == shown => t.strong,
                 _ => t.dim,
             };
@@ -409,23 +550,71 @@ fn apps(ui: &Ui, c: &mut Canvas, a: Area, focus: usize) {
         }
         c.hit(a.x - 1, y, a.w + 1, 1, Act::Select(app.clone()));
     }
+    edges(c, a.down(1), ui.list.len(), from, ui.cursor);
+    mark(ui, c, Area { y: area.y + 1, w: names, ..area }, focus);
+}
+
+/// The colors of the parts of a command. In a list they are fainter, so that names stand out.
+fn command_ink(ui: &Ui, text: &str, script: bool, program: bool, faint: bool) -> Vec<Rgb> {
+    let t = ui.theme;
+    let ink = |part| match part {
+        Part::Plain => t.text,
+        Part::Folder => t.faint,
+        Part::Program => t.name,
+        Part::Flag => t.res[0],
+        Part::Path => t.res[1],
+        Part::Url => t.res[NET],
+        Part::Quoted => t.res[2],
+        Part::Joint => t.strong,
+    };
+    let soft = |color| if faint { mix(color, t.dim, 0.5) } else { color };
+    shell::parts(text, script, program).into_iter().map(|p| soft(ink(p))).collect()
+}
+
+/// A command over several lines, of which `lines` are what [`over::wrap`] made of `text`.
+fn command_lines(c: &mut Canvas, x: i32, y: i32, text: &str, ink: &[Rgb], lines: &[String]) {
+    let all: Vec<char> = text.chars().collect();
+    let mut at = 0;
+    for (line, y) in lines.iter().zip(y..) {
+        let colored = line.chars().map(|c| {
+            // Only spaces are left out where a line ends.
+            while all.get(at).is_some_and(|a| *a != c && *a == ' ') {
+                at += 1;
+            }
+            at += 1;
+            (c, ink.get(at - 1).copied().unwrap_or_default())
+        });
+        c.write(x, y, colored.collect::<Vec<_>>().into_iter(), false);
+    }
 }
 
 /// Behind values in a heat map. It is easier on the eye than the full color, and small values stay
 /// visible next to a large one.
-fn warmth(ui: &Ui, v: f64, high: f64) -> Rgb {
+fn warmth(ui: &Ui, k: usize, v: f64, high: f64) -> Rgb {
     let t = ui.theme;
-    t.heat(Some((v / high.max(1e-9)).max(0.0).sqrt()), mix(t.back, t.res[0], 0.9))
+    t.heat(Some((v / high.max(1e-9)).max(0.0).sqrt()), mix(t.back, tint(ui, k), 0.9))
 }
 
-/// One row of a heat map: values from left to right, over `w` columns.
-fn strip(ui: &Ui, c: &mut Canvas, x: i32, y: i32, w: i32, values: &[Option<f64>], high: f64) {
-    for (i, v) in spread(values, w.max(0) as usize).into_iter().enumerate() {
+/// The color of processor, memory, disk or network.
+fn tint(ui: &Ui, k: usize) -> Rgb {
+    ui.theme.res[if k == BY_SWAP { 1 } else { k }]
+}
+
+/// One row of a heat map: values from left to right, over the width of `a`.
+fn strip(ui: &Ui, c: &mut Canvas, a: Area, k: usize, values: &[Option<f64>], high: f64) {
+    for (i, v) in spread(values, a.w.max(0) as usize).into_iter().enumerate() {
         if let Some(v) = v {
-            c.fill(x + i as i32, y, 1, 1, warmth(ui, v, high));
+            c.fill(a.x + i as i32, a.y, 1, 1, warmth(ui, k, v, high));
         }
     }
 }
+
+/// Between which shares of all there is a value gets close to its limit. A disk gets a last warning
+/// late, as most are full.
+const MEM_HIGH: (f64, f64) = (0.8, 0.97);
+const DISK_HIGH: (f64, f64) = (0.85, 0.98);
+/// Degrees. Most processors slow down between 95 and 105.
+const HOT: (f64, f64) = (75.0, 95.0);
 
 /// How dark a graph is filled, so that it doesn't outshine the numbers.
 fn fill_color(ui: &Ui, color: Rgb) -> Rgb {

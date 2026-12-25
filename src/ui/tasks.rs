@@ -1,9 +1,10 @@
-//! Lists of processes: their columns, the tree, and ending one.
+//! Lists of processes: their columns, the tree, and what can be done to one.
 
 use super::data::Task;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Column {
@@ -72,7 +73,8 @@ impl Column {
             Priority => 3,
             Nice => 4,
             Disk => 10,
-            State | Cpu | Share => 5,
+            State => 8,
+            Cpu | Share => 5,
             Time => 9,
             Command => 7,
         }
@@ -100,7 +102,7 @@ impl Column {
             User => a.user.cmp(&b.user),
             Priority => a.stat.priority.cmp(&b.stat.priority),
             Nice => a.stat.nice.cmp(&b.stat.nice),
-            State => state(a.stat.state).0.cmp(&state(b.stat.state).0),
+            State => (state(a.stat.state).0, a.stat.state).cmp(&(state(b.stat.state).0, b.stat.state)),
             Command => title(a).to_lowercase().cmp(&title(b).to_lowercase()),
             // Of two that are idle, the one that used more before.
             _ => number(b).total_cmp(&number(a)).then(b.stat.time.cmp(&a.stat.time)),
@@ -108,15 +110,20 @@ impl Column {
     }
 }
 
-/// A word for a state, with the ones that matter most first.
-pub fn state(letter: u8) -> (u8, &'static str) {
+/// The kernel's name for the letter of a state, a short one for the list, and where it is sorted:
+/// the ones that matter most come first. A letter that is new to this has no name.
+pub fn state(letter: u8) -> (u8, &'static str, &'static str) {
     match letter {
-        b'R' => (0, "run"),
-        b'D' => (1, "disk"),
-        b'Z' | b'X' => (2, "ended"),
-        b'T' | b't' => (3, "pause"),
-        b'S' => (4, "sleep"),
-        _ => (5, "idle"),
+        b'R' => (0, "run", "running"),
+        b'D' => (1, "disk", "disk sleep"),
+        b'Z' => (2, "zombie", "zombie"),
+        b'X' => (3, "dead", "dead"),
+        b'T' => (4, "stop", "stopped"),
+        b't' => (5, "trace", "tracing stop"),
+        b'S' => (7, "sleep", "sleeping"),
+        b'P' => (8, "parked", "parked"),
+        b'I' => (9, "idle", "idle"),
+        _ => (6, "", ""),
     }
 }
 
@@ -195,28 +202,97 @@ pub fn tree(tasks: &[Task], folded: &HashSet<i32>) -> Vec<Line> {
     lines
 }
 
-pub const SIGNALS: [(&str, libc::c_int, &str); 4] = [
-    ("End", libc::SIGTERM, "asks it to close"),
-    ("Kill", libc::SIGKILL, "stops it at once"),
-    ("Pause", libc::SIGSTOP, "until continued"),
-    ("Continue", libc::SIGCONT, "after a pause"),
+/// A process below those that led to it, with what it started itself. Of the others, only how
+/// many there are is told.
+pub fn family(tasks: &[Task], pid: i32) -> Vec<Line> {
+    let place: HashMap<i32, usize> = tasks.iter().enumerate().map(|(i, t)| (t.pid, i)).collect();
+    let mut below: HashMap<i32, Vec<usize>> = HashMap::new();
+    for (i, t) in tasks.iter().enumerate().filter(|(_, t)| t.parent != t.pid) {
+        below.entry(t.parent).or_default().push(i);
+    }
+    // In a container, the numbers may go in circles.
+    let mut above: Vec<usize> = Vec::new();
+    let mut next = place.get(&pid);
+    while let Some(i) = next.filter(|i| !above.contains(i)) {
+        above.push(*i);
+        next = place.get(&tasks[*i].parent);
+    }
+    above.reverse();
+    let lead = |deep: usize, branch: &str| if deep == 0 { String::new() } else { "  ".repeat(deep - 1) + branch };
+    let mut lines: Vec<Line> = Vec::new();
+    for (deep, i) in above.iter().enumerate() {
+        lines.push(Line { lead: lead(deep, "└─"), ..Line::plain(*i) });
+    }
+    let mut kids: Vec<usize> = below.get(&pid).cloned().unwrap_or_default();
+    kids.retain(|k| !above.contains(k));
+    kids.sort_by_key(|k| tasks[*k].pid);
+    for (n, k) in kids.iter().enumerate() {
+        let (mut all, mut seen) = (vec![*k], HashSet::from([pid]));
+        while let Some(i) = all.pop() {
+            if seen.insert(tasks[i].pid) {
+                all.extend(below.get(&tasks[i].pid).into_iter().flatten());
+            }
+        }
+        let branch = if n + 1 == kids.len() { "└─" } else { "├─" };
+        lines.push(Line { lead: lead(above.len(), branch), hidden: seen.len() - 2, ..Line::plain(*k) });
+    }
+    lines
+}
+
+/// Every signal but the real-time ones, by number, with what it does unless the program handles it.
+pub const SIGNALS: [(&str, libc::c_int, &str); 31] = [
+    ("SIGHUP", libc::SIGHUP, "terminate"),
+    ("SIGINT", libc::SIGINT, "terminate"),
+    ("SIGQUIT", libc::SIGQUIT, "core dump"),
+    ("SIGILL", libc::SIGILL, "core dump"),
+    ("SIGTRAP", libc::SIGTRAP, "core dump"),
+    ("SIGABRT", libc::SIGABRT, "core dump"),
+    ("SIGBUS", libc::SIGBUS, "core dump"),
+    ("SIGFPE", libc::SIGFPE, "core dump"),
+    ("SIGKILL", libc::SIGKILL, "terminate, uncatchable"),
+    ("SIGUSR1", libc::SIGUSR1, "terminate"),
+    ("SIGSEGV", libc::SIGSEGV, "core dump"),
+    ("SIGUSR2", libc::SIGUSR2, "terminate"),
+    ("SIGPIPE", libc::SIGPIPE, "terminate"),
+    ("SIGALRM", libc::SIGALRM, "terminate"),
+    ("SIGTERM", libc::SIGTERM, "terminate"),
+    ("SIGSTKFLT", libc::SIGSTKFLT, "terminate"),
+    ("SIGCHLD", libc::SIGCHLD, "ignore"),
+    ("SIGCONT", libc::SIGCONT, "continue"),
+    ("SIGSTOP", libc::SIGSTOP, "stop, uncatchable"),
+    ("SIGTSTP", libc::SIGTSTP, "stop"),
+    ("SIGTTIN", libc::SIGTTIN, "stop"),
+    ("SIGTTOU", libc::SIGTTOU, "stop"),
+    ("SIGURG", libc::SIGURG, "ignore"),
+    ("SIGXCPU", libc::SIGXCPU, "core dump"),
+    ("SIGXFSZ", libc::SIGXFSZ, "core dump"),
+    ("SIGVTALRM", libc::SIGVTALRM, "terminate"),
+    ("SIGPROF", libc::SIGPROF, "terminate"),
+    ("SIGWINCH", libc::SIGWINCH, "ignore"),
+    ("SIGIO", libc::SIGIO, "terminate"),
+    ("SIGPWR", libc::SIGPWR, "terminate"),
+    ("SIGSYS", libc::SIGSYS, "core dump"),
 ];
 
-/// Sends a signal to this very process, and never to another one that got its number since.
-pub fn send(pid: i32, start: u64, signal: libc::c_int) -> io::Result<()> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    let gone = || io::Error::other("already ended");
-    let check = |result: libc::c_long| {
-        if result >= 0 {
-            return Ok(result);
-        }
-        let e = io::Error::last_os_error();
-        Err(match e.raw_os_error() {
-            Some(libc::ESRCH) => gone(),
-            Some(libc::EPERM) => io::Error::other("not allowed"),
-            _ => e,
-        })
-    };
+fn gone() -> io::Error {
+    io::Error::other("already ended")
+}
+
+fn check(result: libc::c_long) -> io::Result<libc::c_long> {
+    if result >= 0 {
+        return Ok(result);
+    }
+    let e = io::Error::last_os_error();
+    Err(match e.raw_os_error() {
+        Some(libc::ESRCH) => gone(),
+        Some(libc::EPERM) => io::Error::other("not allowed"),
+        Some(libc::EACCES) => io::Error::other("needs root"),
+        _ => e,
+    })
+}
+
+/// Takes hold of this very process, and never of another one that got its number since.
+fn grasp(pid: i32, start: u64) -> io::Result<OwnedFd> {
     // SAFETY: the call takes no pointers, and the new descriptor is owned right away.
     let process = unsafe {
         OwnedFd::from_raw_fd(check(libc::syscall(libc::SYS_pidfd_open, pid, 0))? as libc::c_int)
@@ -229,9 +305,34 @@ pub fn send(pid: i32, start: u64, signal: libc::c_int) -> io::Result<()> {
     if cfg!(test) && pid as u32 != TESTED.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(io::Error::other("not in a test"));
     }
+    Ok(process)
+}
+
+/// Sends a signal to a process that started then.
+pub fn send(pid: i32, start: u64, signal: libc::c_int) -> io::Result<()> {
+    let process = grasp(pid, start)?;
     let none = std::ptr::null::<libc::siginfo_t>();
     // SAFETY: the descriptor is open, and the call accepts a null pointer.
     check(unsafe { libc::syscall(libc::SYS_pidfd_send_signal, process.as_raw_fd(), signal, none, 0) })?;
+    Ok(())
+}
+
+/// Gives a process another nice value. Linux keeps one for each thread, so those that had the
+/// same one as the first get it too.
+pub fn renice(pid: i32, start: u64, nice: i32) -> io::Result<()> {
+    let _process = grasp(pid, start)?;
+    let mut proc = crate::procfs::Proc::open()?;
+    let of = |proc: &mut crate::procfs::Proc, tid| proc.thread_nice(pid, tid);
+    let old = of(&mut proc, pid).ok_or_else(gone)?;
+    // SAFETY: the call takes no pointers.
+    let set = |tid: i32| check(unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, nice) } as libc::c_long);
+    set(pid)?;
+    for (tid, ..) in proc.threads(pid).into_iter().filter(|t| t.0 != pid) {
+        if of(&mut proc, tid) == Some(old) {
+            // One that ended in between needs nothing.
+            let _ = set(tid);
+        }
+    }
     Ok(())
 }
 
@@ -241,6 +342,22 @@ static TESTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn states_are_those_of_the_kernel() {
+        // The letters and names of `task_state_array` in fs/proc/array.c.
+        let kernel = [
+            (b'R', "running"), (b'S', "sleeping"), (b'D', "disk sleep"), (b'T', "stopped"), (b't', "tracing stop"),
+            (b'X', "dead"), (b'Z', "zombie"), (b'P', "parked"), (b'I', "idle"),
+        ];
+        let mut places: Vec<u8> = kernel.map(|(letter, name)| {
+            assert_eq!(state(letter).2, name);
+            state(letter).0
+        }).into();
+        places.sort();
+        places.dedup();
+        assert_eq!((places.len(), state(b'?').2), (9, ""));
+    }
     use crate::procfs::{Proc, Stat};
 
     fn task(pid: i32, parent: i32, command: &str) -> Task {
@@ -260,6 +377,21 @@ mod tests {
         };
         assert_eq!(show(&[]), ["1 +0", "├─5 +0", "│ ├─8 +0", "│ │ └─12 +0", "│ └─9 +0", "└─7 +0", "30 +0", "40 +0"]);
         assert_eq!(show(&[5]), ["1 +0", "├─5 +3", "└─7 +0", "30 +0", "40 +0"]);
+    }
+
+    #[test]
+    fn finds_the_family() {
+        let tasks: Vec<Task> =
+            [(1, 0), (5, 1), (9, 5), (7, 1), (8, 5), (12, 8), (13, 12), (40, 41), (41, 40)].map(|(p, q)| task(p, q, "")).into();
+        let show = |pid| {
+            let lines = family(&tasks, pid);
+            lines.iter().map(|l| format!("{}{} +{}", l.lead, tasks[l.task].pid, l.hidden)).collect::<Vec<_>>()
+        };
+        assert_eq!(show(5), ["1 +0", "└─5 +0", "  ├─8 +2", "  └─9 +0"]);
+        assert_eq!(show(1), ["1 +0", "├─5 +4", "└─7 +0"]);
+        assert_eq!(show(13), ["1 +0", "└─5 +0", "  └─8 +0", "    └─12 +0", "      └─13 +0"]);
+        // In circles, and one that isn't there.
+        assert_eq!((show(40).len(), show(99).len()), (2, 0));
     }
 
     #[test]
@@ -291,6 +423,9 @@ mod tests {
         TESTED.store(pid as u32, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(send(pid, start + 1, libc::SIGTERM).unwrap_err().to_string(), "already ended");
         assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(renice(pid, start + 1, 7).unwrap_err().to_string(), "already ended");
+        renice(pid, start, 7).unwrap();
+        assert_eq!(Proc::open().unwrap().thread_nice(pid, pid), Some(7));
         send(pid, start, libc::SIGTERM).unwrap();
         assert!(!child.wait().unwrap().success());
         assert_eq!(send(pid, start, libc::SIGTERM).unwrap_err().to_string(), "already ended");

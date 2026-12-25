@@ -3,8 +3,9 @@
 
 use crate::disks::{self, Hang, Hangs, Space};
 use crate::machine::{Machine, Machinist};
-use crate::net::counters::Peer;
+use crate::net::counters::{Peer, Talk};
 use crate::net::log::OTHERS;
+use crate::net::names::Names;
 use crate::procfs::{self, Stat};
 use crate::row::*;
 use crate::sample::Sampler;
@@ -13,6 +14,7 @@ use crate::time;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -69,12 +71,24 @@ pub struct Task {
 }
 
 /// What is read about processes only while a page shows it.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Wanted {
     pub tasks: bool,
+    /// Only the processes of this app.
+    pub only: Option<App>,
     pub swap: bool,
     /// The process whose threads are shown.
     pub threads: Option<i32>,
+    /// Whose connections are shown.
+    pub talks: Option<Side>,
+}
+
+/// One side of connections: a process here, or an address elsewhere.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Process(i32),
+    Address(IpAddr),
+    All,
 }
 
 /// What changes rarely about a process: when it started, its name, user and command, and until
@@ -115,6 +129,8 @@ pub struct Live {
     /// When the present one was taken.
     taken: f64,
     wanted: Wanted,
+    /// Whether the processes stay as they are.
+    still: bool,
     pub tasks: Vec<Task>,
     about: HashMap<i32, About>,
     users: HashMap<u32, Rc<str>>,
@@ -125,6 +141,8 @@ pub struct Live {
     /// Id, name and processor use of the threads of one process.
     pub threads: Vec<(i32, String, f64)>,
     thread_ticks: (f64, HashMap<i32, u64>),
+    /// The connections of what was asked for, since they are counted.
+    pub talks: Vec<Talk>,
 }
 
 pub const TRAIL: usize = 300;
@@ -167,6 +185,7 @@ impl Live {
             spaces: Vec::new(),
             looking,
             wanted: Wanted::default(),
+            still: false,
             tasks: Vec::new(),
             about: HashMap::new(),
             users: users(&std::fs::read_to_string("/etc/passwd").unwrap_or_default()),
@@ -174,6 +193,7 @@ impl Live {
             swaps: HashMap::new(),
             threads: Vec::new(),
             thread_ticks: Default::default(),
+            talks: Vec::new(),
         }
     }
 
@@ -196,6 +216,13 @@ impl Live {
     pub fn find(&self, pid: i32) -> Option<(u64, String, App)> {
         let mut all = self.sampler.iter().flat_map(|s| s.processes());
         all.find(|p| p.pid == pid).map(|p| (p.stat.start, p.name.into(), p.app.into()))
+    }
+
+    /// The process that runs this program, the newest if there are several.
+    pub fn running(&self, path: &str) -> Option<i32> {
+        let all = self.sampler.iter().flat_map(|s| s.processes());
+        let same = |pid: i32| std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|e| e.as_os_str() == path);
+        all.filter(|p| same(p.pid)).max_by_key(|p| p.stat.start).map(|p| p.pid)
     }
 
     pub fn processes(&self) -> usize {
@@ -240,10 +267,23 @@ impl Live {
         }
     }
 
+    /// Keeps the processes as they are, or brings them up to date again.
+    pub fn hold(&mut self, still: bool) {
+        if std::mem::replace(&mut self.still, still) && !still {
+            self.list();
+        }
+    }
+
+    /// When the numbers were read.
+    pub fn taken(&self) -> f64 {
+        self.taken
+    }
+
     /// Percent of the whole computer for clock ticks since `then`.
     fn percent(&self, ticks: u64, then: f64) -> f64 {
         let cpus = self.now.as_ref().map_or(1, |r| r.sys[CPUS].max(1)) as f64;
-        ticks as f64 * 100.0 / procfs::ticks_per_second() as f64 / (self.taken - then).max(0.01) / cpus
+        // Right after the start, the time in between is shorter than a clock tick.
+        (ticks as f64 * 100.0 / procfs::ticks_per_second() as f64 / (self.taken - then).max(0.01) / cpus).min(100.0)
     }
 
     /// Adds to the trail of each process what it used since the last look.
@@ -277,14 +317,18 @@ impl Live {
     /// Reads about processes what a page wants to show.
     fn list(&mut self) {
         let Some(mut sampler) = self.sampler.take() else { return };
-        self.tasks.clear();
-        self.swaps.clear();
-        if self.wanted.tasks || self.wanted.swap {
+        let still = self.still && self.wanted.tasks && !self.tasks.is_empty();
+        if !still {
+            self.tasks.clear();
+            self.swaps.clear();
+        }
+        if !still && (self.wanted.tasks || self.wanted.swap) {
             let empty = (self.taken, HashMap::new());
             let (then, before) = self.looks.front().unwrap_or(&empty);
             let secs = (self.taken - then).max(0.01);
             let mut tasks: Vec<Task> = Vec::new();
-            for p in sampler.processes() {
+            let only = self.wanted.only.as_ref();
+            for p in sampler.processes().filter(|p| only.is_none_or(|a| self.wanted.swap || **a == *p.app)) {
                 let (_, had, io) = before.get(&p.pid).filter(|b| b.0 == p.stat.start).copied().unwrap_or_default();
                 let disk = match (p.io, io) {
                     (Some(new), Some(old)) => [0, 1].map(|i| new[i].saturating_sub(old[i]) as f64 / secs),
@@ -338,6 +382,18 @@ impl Live {
             };
             self.threads = threads.iter().map(|t| (t.0, t.1.clone(), used(t))).collect();
             self.threads.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+        }
+        self.talks.clear();
+        if let Some(side) = self.wanted.talks {
+            // Brings the totals up to date.
+            sampler.talks();
+            self.talks = match side {
+                Side::Process(pid) => sampler.peers(pid),
+                Side::All => sampler.net().total_talks(),
+                Side::Address(addr) => {
+                    sampler.net().total_talks().into_iter().filter(|t| t.peer.addr == addr).collect()
+                }
+            };
         }
         self.sampler = Some(sampler);
     }
@@ -487,6 +543,21 @@ pub struct History {
     job: Option<Usage>,
     pub talks: Talks,
     talks_job: Option<Talks>,
+    known: Known,
+    known_job: Option<Known>,
+    pub names: Names,
+}
+
+/// Received and sent bytes, and the first and last hour of it.
+pub type Contact = ([u64; 2], i64, i64);
+
+/// Which apps talked to an address, as far back as that is kept.
+#[derive(Default)]
+struct Known {
+    key: Option<(IpAddr, i64)>,
+    /// The days that are left to read.
+    todo: Vec<i64>,
+    apps: HashMap<(App, Peer), Contact>,
 }
 
 /// Who the apps talked to in a stretch of time.
@@ -499,10 +570,10 @@ pub struct Talks {
     pub by_app: HashMap<App, Vec<(Peer, [u64; 2])>>,
 }
 
-/// Full rows of the day before the hour being looked at.
+/// Full rows of the days before the hour being looked at.
 #[derive(Default)]
 pub struct Around {
-    key: (i64, u64),
+    key: (i64, i64, u64),
     pub rows: Vec<Row>,
     apps: HashMap<App, Vec<(i64, Uses)>>,
 }
@@ -540,6 +611,9 @@ impl History {
             job: None,
             talks: Talks::default(),
             talks_job: None,
+            known: Known::default(),
+            known_job: None,
+            names: Names::default(),
             store,
         };
         h.read_newest();
@@ -563,6 +637,8 @@ impl History {
         let new_hour = minute.div_euclid(60) != self.refreshed.div_euclid(60);
         self.refreshed = minute;
         self.recording = self.store.is_recording();
+        // Without them, there are still the addresses.
+        let _ = self.names.refresh(self.store.dir());
         if new_hour && self.version > 0 {
             self.todo.extend(hour_files(&self.store).pop());
             self.read_newest();
@@ -628,14 +704,14 @@ impl History {
         rows
     }
 
-    /// Loads the day before `hour`.
-    pub fn look_at(&mut self, hour: i64) {
+    /// Loads the `days` before `hour`.
+    pub fn look_at(&mut self, hour: i64, days: i64) {
         // Older months being read don't change what is near, but any refresh may.
-        let key = (hour, self.refreshed as u64);
+        let key = (hour, days, self.refreshed as u64);
         if self.around.key == key {
             return;
         }
-        let rows = self.rows(hour - DAY, hour + HOUR);
+        let rows = self.rows(hour - days * DAY, hour + HOUR);
         let mut apps: HashMap<App, Vec<(i64, Uses)>> = HashMap::new();
         for r in &rows {
             for (app, cols) in &r.apps {
@@ -693,6 +769,39 @@ impl History {
         self.talks_job.is_some()
     }
 
+    /// Starts looking up who talked to an address.
+    pub fn ask(&mut self, addr: IpAddr) {
+        let key = Some((addr, self.refreshed / 10));
+        if self.known.key == key || self.known_job.as_ref().is_some_and(|k| k.key == key) {
+            return;
+        }
+        let now = self.refreshed * 60;
+        let today = now - now.rem_euclid(DAY);
+        let todo = (0..=TALKS_DAYS + 1).rev().map(|d| today - d * DAY).collect();
+        self.known_job = Some(Known { key, todo, ..Known::default() });
+    }
+
+    /// The apps that talked to an address, or nothing while that isn't known yet.
+    pub fn contacts(&self, addr: IpAddr) -> Option<&HashMap<(App, Peer), Contact>> {
+        self.known.key.is_some_and(|k| k.0 == addr).then_some(&self.known.apps)
+    }
+
+    /// Reads one more day about an address.
+    fn learn(&mut self, mut job: Known) {
+        let (Some(day), Some((addr, _))) = (job.todo.pop(), job.key) else {
+            self.known = job;
+            return;
+        };
+        for (ts, talks) in self.store.talks(day, day + DAY).unwrap_or_default() {
+            for t in talks.into_iter().filter(|t| t.peer.addr == addr) {
+                let (sum, first, last) = job.apps.entry((t.app, t.peer)).or_insert(([0; 2], ts, ts));
+                *sum = [0, 1].map(|i| sum[i].saturating_add(t.bytes[i]));
+                (*first, *last) = ((*first).min(ts), (*last).max(ts));
+            }
+        }
+        self.known_job = Some(job);
+    }
+
     /// Reads one more day of talks.
     fn hear(&mut self, mut job: Talks) {
         if let Some(day) = job.todo.pop() {
@@ -729,6 +838,8 @@ impl History {
                 }
             } else if let Some(job) = self.talks_job.take() {
                 self.hear(job);
+            } else if let Some(job) = self.known_job.take() {
+                self.learn(job);
             } else if !self.todo.is_empty() {
                 self.read_newest();
             } else {

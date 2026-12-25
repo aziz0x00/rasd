@@ -35,7 +35,7 @@ pub fn part(used: u64, total: u64) -> String {
     let all = kib(total);
     let Some((number, unit)) = all.split_once(' ') else { return all };
     let each = (total as f64 / number.parse::<f64>().unwrap_or(1.0).max(1e-9)).max(1e-9);
-    format!("{:.1} of {number} {unit}", used as f64 / each)
+    format!("{:.1}/{number} {unit}", used as f64 / each)
 }
 
 /// The other end of a conversation, in words.
@@ -67,7 +67,7 @@ mod tests {
             assert_eq!(kb(n), want, "{n}");
         }
         assert_eq!((bytes(0), bytes(999), bytes(1000)), ("0 B".into(), "999 B".into(), "1.0 KB".into()));
-        assert_eq!((part(11_848_908, 16_043_212), part(0, 0)), ("11.3 of 15.3 GB".into(), "0.0 of 0 B".into()));
+        assert_eq!((part(11_848_908, 16_043_212), part(0, 0)), ("11.3/15.3 GB".into(), "0.0/0 B".into()));
         assert_eq!(kib(u64::MAX), "16777216.0 TB");
     }
 }

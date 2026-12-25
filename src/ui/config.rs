@@ -13,7 +13,7 @@ pub struct Config {
 }
 
 /// What the settings are called.
-pub const NAMES: [(&str, &str); 2] = [("theme", "colors"), ("motion", "short fades")];
+pub const NAMES: [(&str, &str); 2] = [("theme", "colors"), ("motion", "fades and moving text")];
 /// Settings of an older version, which don't do anything any more.
 const RETIRED: [&str; 4] = ["meters", "heat", "panels", "timeline"];
 

@@ -131,7 +131,8 @@ pub fn ask(socket: &Path, path: &str, patience: Duration) -> io::Result<Option<S
     let mut s = connect(socket)?;
     s.set_write_timeout(Some(patience))?;
     // Version 1.0 makes Docker close the connection after its answer.
-    write!(s, "GET {path} HTTP/1.0\r\n\r\n")?;
+    // All at once, as an answer to the first part would end it early.
+    s.write_all(format!("GET {path} HTTP/1.0\r\n\r\n").as_bytes())?;
     let mut answer = Vec::new();
     let mut part = [0; 4096];
     while answer.len() < MAX_ANSWER {

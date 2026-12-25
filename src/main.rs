@@ -3,11 +3,12 @@
 use rasd::app::Via;
 use rasd::net::counters::{Peer, Talk};
 use rasd::net::log;
+use rasd::net::names::Names;
 use rasd::{codec, guard};
 use rasd::row::*;
 use rasd::sample::Sampler;
 use rasd::store::{HOURS, MINUTES, Store, TALKS, TIERS, default_dir};
-use rasd::units::{bytes, kib, peer, percent};
+use rasd::units::{bytes, kib, part, peer, percent};
 use rasd::{time, ui};
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
@@ -24,6 +25,7 @@ Usage: rasd [command]
   at <date> [hour[:min]] What each app used then, such as: rasd at 2025-11-14 21
   net [date [hour]]      Who each app talks to, now or in that hour
   apps                   Which app each process was given to, and why
+  exposed                What can be reached from outside: ports, tunnels, Bluetooth, USB
   alerts                 What the guard found, and what it is able to check
   sources                Where other people's code comes from, and what is seen of it
   status                 What is recorded, and how much space it takes
@@ -42,6 +44,7 @@ fn main() {
         ["net"] => net_now(&mut out),
         ["net", when @ ..] => net_at(&mut out, &when.join(" ")),
         ["apps"] => apps(&mut out),
+        ["exposed"] => exposed(&mut out),
         ["alerts"] => alerts(&mut out),
         ["sources"] => sources(&mut out),
         ["status"] => status(&mut out),
@@ -110,8 +113,8 @@ fn show(out: &mut String, row: &Row, past: bool) {
     let s = &row.sys;
     let threads = s[CPUS].max(1);
     *out += &format!(
-        "CPU {}   Memory {} of {}   Swap {}\n",
-        percent((s[CPU] / threads).min(10_000)), kib(s[MEM]), kib(s[MEM_TOTAL]), kib(s[SWAP]),
+        "CPU {}   Memory {}   Swap {}\n",
+        percent((s[CPU] / threads).min(10_000)), part(s[MEM], s[MEM_TOTAL]), kib(s[SWAP]),
     );
     *out += &format!(
         "Disk {} read, {} written   Network {} in, {} out\n",
@@ -162,9 +165,11 @@ fn net_now(out: &mut String) -> Done {
     sleep(Duration::from_secs(1));
     let row = sampler.sample(time::now())?;
     sampler.talks();
+    let mut names = Names::default();
+    names.refresh(store()?.dir())?;
     let now = row.apps.iter().map(|(app, c)| (app.clone(), [c[NET_RX], c[NET_TX]])).collect();
     *out += &format!("In the last second, and in total since {}\n", time::format(since));
-    show_net(out, Some(&now), &sampler.net().total_apps(), sampler.net().total_talks());
+    show_net(out, &names, Some(&now), &sampler.net().total_apps(), sampler.net().total_talks());
     Ok(())
 }
 
@@ -172,6 +177,8 @@ fn net_at(out: &mut String, when: &str) -> Done {
     let ts = time::parse(when).ok_or("write the time as 2025-11-14 21")?;
     let start = ts - ts.rem_euclid(HOURS.step);
     let store = store()?;
+    let mut names = Names::default();
+    names.refresh(store.dir())?;
     let row = store.at(&HOURS, ts)?.filter(|r| r.sys[NET_SECS] > 0);
     let row = row.ok_or_else(|| format!("no network use per app was recorded in the hour of {when}"))?;
     let talks = store.talks(start, start + HOURS.step)?.pop().map(|h| h.1).unwrap_or_default();
@@ -184,13 +191,14 @@ fn net_at(out: &mut String, when: &str) -> Done {
         *out += "Who the apps talked to is not known for this hour. It is deleted after 90 days.\n";
     }
     let apps = row.apps.iter().map(|(app, c)| (app.clone(), [c[NET_RX], c[NET_TX]])).collect();
-    show_net(out, None, &apps, talks);
+    show_net(out, &names, None, &apps, talks);
     Ok(())
 }
 
 /// Lists apps by how much they used the network, each with the peers it used it with most.
 fn show_net(
     out: &mut String,
+    names: &Names,
     now: Option<&HashMap<App, [u64; 2]>>,
     total: &HashMap<App, [u64; 2]>,
     talks: Vec<Talk>,
@@ -224,7 +232,8 @@ fn show_net(
         let shown = if peers.len() > PEERS + 1 { PEERS } else { peers.len() };
         let blank = if now.is_some() { " ".repeat(22) } else { String::new() };
         for (p, b) in &peers[..shown] {
-            *out += &format!("  {:<50}{blank}{:>11}{:>11}\n", peer(p), bytes(b[0]), bytes(b[1]));
+            let name = names.of(p.addr).map_or(String::new(), |n| format!(", {n}"));
+            *out += &format!("  {:<50}{blank}{:>11}{:>11}\n", peer(p) + &name, bytes(b[0]), bytes(b[1]));
         }
         if peers.len() > shown {
             let sum = |i: usize| peers[shown..].iter().map(|p| p.1[i]).fold(0, u64::saturating_add);
@@ -255,6 +264,95 @@ fn apps(out: &mut String) -> Done {
             };
             *out += &format!("  {:>8}  {:<24}{:<18}{}\n", p.pid, p.name, via, p.cgroup.escape_debug());
         }
+    }
+    Ok(())
+}
+
+/// Shows every way in, whether or not the guard runs.
+fn exposed(out: &mut String) -> Done {
+    use rasd::ways::{bluetooth, network, ports, tunnels, usb};
+    let open = ports::open()?;
+    let mut owners = ports::Owners::default();
+    owners.refresh(&open);
+    *out += &format!("{:<11}{:<24}{:<26}FROM\n", "PORT", "APP", "ADDRESS");
+    // One that listens on both IPv4 and IPv6 is there twice.
+    let mut lines: Vec<String> = Vec::new();
+    for p in &open {
+        let from = match p.reach {
+            ports::Reach::Network => "network",
+            ports::Reach::Discovery => "network, group messages only",
+            ports::Reach::Temporary => "network, temporary",
+            ports::Reach::Local => "this computer",
+        };
+        let port = format!("{} {}", if p.tcp { "tcp" } else { "udp" }, p.port);
+        let addr = if p.addr.is_unspecified() { "any".to_string() } else { p.addr.to_string() };
+        let line = format!("{port:<11}{:<24}{addr:<26}{from}\n", owners.of(p).name);
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    out.extend(lines);
+    *out += "Whether a firewall is in the way can't be known without root.\n\nTunnels\n";
+    let tunnels = tunnels::open();
+    for t in &tunnels {
+        let from = if t.public { "the internet" } else { "another computer" };
+        *out += &format!("  {:<24}from {from} to {}\n", t.program, t.to.as_deref().unwrap_or("this computer"));
+    }
+    if tunnels.is_empty() {
+        *out += "  none known\n";
+    }
+    *out += "\nBluetooth\n";
+    let mut adapters = 0;
+    for name in bluetooth::links() {
+        let Some(number) = name.strip_prefix("hci").and_then(|n| n.parse().ok()) else { continue };
+        adapters += 1;
+        let state = match bluetooth::adapter(number) {
+            Ok(a) if a.visible => "on, visible to every device nearby",
+            Ok(a) if a.on => "on, not visible",
+            Ok(_) => "off",
+            Err(_) => "no answer",
+        };
+        *out += &format!("  {name:<24}{state}\n");
+    }
+    if adapters == 0 {
+        *out += "  no adapter\n";
+    }
+    if bluetooth::has_service() {
+        for d in bluetooth::devices().unwrap_or_default().1 {
+            let state = [(d.paired, "paired"), (d.connected, "connected")].iter().filter(|s| s.0).map(|s| s.1).collect::<Vec<_>>();
+            *out += &format!("  {:<24}{}, {}\n", guard::plain(&d.name), state.join(", "), d.address);
+        }
+    }
+    *out += "\nNetwork\n";
+    let net = network::now();
+    if let Some(w) = net.wifi {
+        let lock = match w.lock {
+            network::Lock::Open => "no encryption",
+            network::Lock::Wep => "WEP, which is broken",
+            network::Lock::Good => "encrypted",
+        };
+        *out += &format!("  {:<24}{}, {lock}\n", "Wi-Fi", guard::plain(&w.name));
+    }
+    if let Some(g) = net.gateway {
+        *out += &format!("  {:<24}{}, {}\n", "gateway", g.addr, g.mac);
+    }
+    let dns: Vec<String> = net.dns.iter().map(|a| a.to_string()).collect();
+    *out += &format!("  {:<24}{}\n\nUSB\n", "DNS", if dns.is_empty() { "none".into() } else { dns.join(", ") });
+    let sys = std::path::Path::new("/sys");
+    let mut devices: Vec<_> =
+        usb::places(sys).iter().filter_map(|p| Some((usb::read(sys, &p.0)?, usb::built_in(&p.0)))).collect();
+    devices.sort_by_key(|d| d.1.map_or(1, |built_in| 2 * built_in as u8));
+    for (d, built_in) in &devices {
+        let place = match built_in {
+            Some(true) => "built in",
+            Some(false) => "plugged in",
+            None => "unknown whether built in",
+        };
+        let powers = d.powers().iter().map(|p| format!(", {p}")).collect::<String>();
+        *out += &format!("  {:<11}{:<42} {place}{powers}\n", d.id, guard::plain(&d.name));
+    }
+    if devices.iter().all(|d| d.1 == Some(true)) {
+        *out += "  nothing plugged in\n";
     }
     Ok(())
 }

@@ -4,14 +4,16 @@
 use super::*;
 use crate::ui::config;
 use crate::ui::tasks::SIGNALS;
+use crate::ui::{NICE, inside};
 
-const KEYS: [(&str, &[(&str, &str)]); 6] = [
+const KEYS: [(&str, &[(&str, &str)]); 7] = [
     ("Everywhere", &[
-        ("1 2 3 4", "page"),
+        ("1 to 5", "page, again: back"),
         ("tab", "next section"),
         ("h j k l", "move"),
         ("enter", "in"),
         ("esc", "out"),
+        ("^o ^i", "back, forth"),
         (":", "go to anything"),
         (",", "settings"),
         ("q", "quit"),
@@ -25,7 +27,16 @@ const KEYS: [(&str, &[(&str, &str)]); 6] = [
         ("^d ^u", "half page"),
         ("/", "filter"),
     ]),
-    ("Processes", &[("t", "tree"), ("h l", "fold, unfold"), ("x", "end")]),
+    ("Processes", &[
+        ("space", "tag"),
+        ("x", "signal"),
+        ("n", "priority"),
+        ("p", "pause"),
+        ("t", "tree"),
+        ("h l", "fold, unfold"),
+        ("/ @", "one user"),
+    ]),
+    ("Process", &[("tab", "tree, or the rest"), ("h l", "switch the rest")]),
     ("Alerts", &[("x", "clear"), ("X", "clear all")]),
 ];
 /// How many of them go into the first of two columns.
@@ -78,6 +89,26 @@ pub fn help_hidden(size: (i32, i32)) -> usize {
     (help_size(size).1 - (size.1 - 2 - 4)).max(0) as usize
 }
 
+/// Which processes a box is about. The names of several get a line of their own.
+fn about(ui: &Ui, c: &mut Canvas, a: Area) {
+    let t = c.t;
+    if let [(pid, _, name)] = &ui.targets[..] {
+        let end = c.bold(a.x, a.y, &cut(name, a.w - 32), t.strong);
+        c.put(end + 1, a.y, &pid.to_string(), t.dim);
+        return;
+    }
+    c.bold(a.x, a.y, &format!("{} processes", ui.targets.len()), t.strong);
+    let mut names: Vec<(&str, usize)> = Vec::new();
+    for (_, _, name) in &ui.targets {
+        match names.iter_mut().find(|n| n.0 == name) {
+            Some(n) => n.1 += 1,
+            None => names.push((name, 1)),
+        }
+    }
+    let names: Vec<String> = names.iter().map(|(n, k)| if *k > 1 { format!("{n} ×{k}") } else { n.to_string() }).collect();
+    c.put(a.x, a.y + 1, &cut(&names.join(", "), a.w), t.name);
+}
+
 /// A row in a box that something can be chosen from.
 fn choice(ui: &Ui, c: &mut Canvas, a: Area, i: usize, name: &str) {
     let (t, y) = (c.t, a.y + 2 + i as i32);
@@ -103,7 +134,8 @@ pub fn draw(ui: &Ui, c: &mut Canvas) {
             let a = window(c, if two { 72 } else { 44 }, tall + 4);
             let hidden = help_hidden(ui.size);
             c.bold(a.x, a.y, "Keys", t.strong);
-            c.right(a.x + a.w, a.y, if hidden > 0 { "j k scroll   esc close" } else { "esc close" }, t.faint);
+            let keys = [("j k", "scroll"), ("esc", "close")];
+            hints(c, a.x + a.w, a.y, &keys[(hidden == 0) as usize..]);
             let top = a.y + 2;
             let start = top - ui.pick.min(hidden) as i32;
             let (mut x, mut y) = (a.x, start);
@@ -136,6 +168,7 @@ pub fn draw(ui: &Ui, c: &mut Canvas) {
                 c.put(a.x, a.y + 2, "No matches", t.dim);
             }
             let from = scrolled(places.len(), tall, ui.pick);
+            edges(c, Area { y: a.y + 2, end: a.y + 2 + tall, ..a }, places.len(), from, ui.pick);
             for (i, (name, kind, act)) in places.into_iter().enumerate().skip(from).take(tall as usize) {
                 let y = a.y + 2 + (i - from) as i32;
                 let (name, kind) = match split_name(&name) {
@@ -148,22 +181,63 @@ pub fn draw(ui: &Ui, c: &mut Canvas) {
             }
         }
         Mode::End => {
-            let Some((pid, _, name)) = &ui.ending else { return };
-            let a = window(c, 46, SIGNALS.len() as i32 + 4);
-            let end = c.bold(a.x, a.y, &cut(name, a.w - 22), t.strong);
-            c.put(end + 1, a.y, &pid.to_string(), t.dim);
-            for (i, (name, _, what)) in SIGNALS.iter().enumerate() {
-                choice(ui, c, a, i, name);
-                c.put(a.x + 11, a.y + 2 + i as i32, what, t.dim);
-                c.hit(a.x - 1, a.y + 2 + i as i32, a.w + 2, 1, Act::Signal(i));
+            let tall = (c.h - 6).clamp(1, SIGNALS.len() as i32);
+            let a = window(c, 50, tall + 4);
+            about(ui, c, a);
+            let from = scrolled(SIGNALS.len(), tall, ui.pick);
+            for (i, (name, number, what)) in SIGNALS.iter().enumerate().skip(from).take(tall as usize) {
+                let row = Area { y: a.y - from as i32, ..a };
+                let y = row.y + 2 + i as i32;
+                choice(ui, c, row, i, &format!("{number:>2}  {name}"));
+                // A program can't clean up after these, as it never hears of them.
+                let uncatchable = matches!(*number, libc::SIGKILL | libc::SIGSTOP);
+                if uncatchable {
+                    c.bold(a.x + 4, y, name, t.warn);
+                }
+                c.put(a.x + 16, y, what, if uncatchable { t.warn } else { t.dim });
+                c.hit(a.x - 1, y, a.w + 2, 1, Act::Signal(i));
             }
-            c.right(a.x + a.w, a.y, "enter   esc cancel", t.faint);
+            edges(c, Area { y: a.y + 2, end: a.y + 2 + tall, ..a }, SIGNALS.len(), from, ui.pick);
+            hints(c, a.x + a.w, a.y, &[("enter", "send"), ("esc", "cancel")]);
+        }
+        Mode::Nice => {
+            let a = window(c, 50, 10);
+            about(ui, c, a);
+            hints(c, a.x + a.w, a.y, &[("enter", "set"), ("esc", "cancel")]);
+            let nice = NICE.start + ui.pick as i32;
+            let now: Vec<i32> = ui.nices().collect();
+            let (least, most) = (now.iter().copied().min().unwrap_or(0), now.iter().copied().max().unwrap_or(0));
+            // A lower value is a higher priority, so it is up.
+            let (x, y) = (a.x + a.w / 2 - 4, a.y + 4);
+            for (y, arrow, what, key, end) in [(y - 1, "▲", "higher", Key::Up, NICE.start), (y + 1, "▼", "lower", Key::Down, NICE.end - 1)] {
+                let (color, dim) = if nice == end { (t.faint, t.faint) } else { (t.res[0], t.dim) };
+                c.bold(x, y, arrow, color);
+                c.put(x + 4, y, what, dim);
+                c.hit(x - 3, y, 14, 1, Act::Press(key));
+            }
+            c.right_bold(x + 1, y, &nice.to_string(), t.strong);
+            let now = match () {
+                _ if now.is_empty() => "ended".into(),
+                _ if least != most => format!("now {least} to {most}"),
+                _ if least == nice => "now".into(),
+                _ => format!("now {least}"),
+            };
+            c.put(x + 4, y, &now, t.dim);
+            let what = match nice {
+                ..0 => "Runs before others",
+                0 => "Normal",
+                _ => "Gives way to others",
+            };
+            let root = if inside::may_nice(least)(nice) { "" } else { ", needs root" };
+            let from = a.x + (a.w - len(what) - len(root)) / 2;
+            let end = c.put(from, a.y + 7, what, t.text);
+            c.put(end, a.y + 7, root, t.past);
         }
         Mode::Settings => {
             let values = ui.config.values();
             let a = window(c, 58, values.len() as i32 + 6);
             c.bold(a.x, a.y, "Settings", t.strong);
-            c.right(a.x + a.w, a.y, "h l change   esc close", t.faint);
+            hints(c, a.x + a.w, a.y, &[("h l", "change"), ("esc", "close")]);
             for (i, ((name, value), (_, note))) in values.iter().zip(config::NAMES).enumerate() {
                 let y = a.y + 2 + i as i32;
                 choice(ui, c, a, i, name);

@@ -64,6 +64,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         // memory. Say so once per problem.
         let now = time::now();
         let mut result = sampler.sample(now).and_then(|row| recorder.push(row));
+        recorder.hear_names();
         if time::awake() >= talks_due {
             talks_due = time::awake() + 60.0;
             result = result.and(recorder.push_talks(now, sampler.talks()));

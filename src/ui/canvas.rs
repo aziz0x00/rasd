@@ -30,7 +30,19 @@ pub struct Canvas {
     /// Whether the section being drawn has the keys, which its heading shows.
     pub lit: bool,
     hits: Vec<Hit>,
+    /// Seconds since the selection last moved, or nothing if text shouldn't move either.
+    pub since: Option<f64>,
+    /// Seconds until text that moves takes its next step.
+    pub next: Option<f64>,
+    /// The cells that fade out, how much is left of them, and whether what is behind them fades too.
+    soft: Vec<(usize, f64, bool)>,
 }
+
+/// How long moving text stays on each column, how long it rests at its start, and the gap between
+/// its end and its start.
+const STEP: f64 = 0.12;
+const REST_SECS: f64 = 1.5;
+const GAP: i32 = 4;
 
 /// The right half of a wide character.
 pub const REST: char = '\0';
@@ -40,7 +52,7 @@ const EIGHTHS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇'
 impl Canvas {
     pub fn new(w: i32, h: i32, t: Theme) -> Self {
         let blank = Cell { c: ' ', f: t.text, b: t.back, bold: false };
-        Canvas { w, h, cells: vec![blank; (w * h) as usize], t, lit: false, hits: Vec::new() }
+        Canvas { w, h, cells: vec![blank; (w * h) as usize], t, lit: false, hits: Vec::new(), since: None, next: None, soft: Vec::new() }
     }
 
     fn cell(&mut self, x: i32, y: i32) -> Option<&mut Cell> {
@@ -88,6 +100,101 @@ impl Canvas {
             }
         }
         end
+    }
+
+    /// Writes text of a selected row. What doesn't fit in `w` columns goes round in them, and its
+    /// ends fade out.
+    pub fn slide(&mut self, x: i32, y: i32, w: i32, text: &str, color: Rgb) -> i32 {
+        self.slide_in(x, y, w, text, |_| color)
+    }
+
+    /// The same with a color for each character.
+    pub fn slide_in(&mut self, x: i32, y: i32, w: i32, text: &str, ink: impl Fn(usize) -> Rgb) -> i32 {
+        let all = len(text) + GAP;
+        if len(text) <= w {
+            return self.write(x, y, text.chars().enumerate().map(|(i, c)| (c, ink(i))), true);
+        } else if w < 2 {
+            return x;
+        }
+        let mut shift = 0;
+        if let Some(since) = self.since {
+            let time = since.max(0.0) % (REST_SECS + all as f64 * STEP) - REST_SECS;
+            shift = (time.max(0.0) / STEP) as i32;
+            let next = if time < 0.0 { STEP - time } else { (shift + 1) as f64 * STEP - time };
+            self.next = Some(self.next.map_or(next, |n| n.min(next)));
+        }
+        // The columns from `shift` on. Half of a wide character is left blank.
+        let (mut at, mut out) = (-shift, Vec::new());
+        let gap = (0..GAP).map(|_| (0, ' '));
+        for (i, c) in text.chars().enumerate().chain(gap).chain(text.chars().enumerate()) {
+            let wide = cells(safe(c));
+            match at {
+                _ if at + wide > w => break,
+                0.. => out.push((c, ink(i))),
+                _ if at + wide > 0 => out.push((' ', ink(i))),
+                _ => {}
+            }
+            at += wide;
+        }
+        self.write(x, y, out.into_iter(), true);
+        let ends = [(w - 1, 0.2), (w - 2, 0.45), (w - 3, 0.75), (0, 0.3), (1, 0.65)];
+        for (i, left) in ends.into_iter().take(if shift > 0 { 5 } else { 3 }) {
+            self.soften(x + i, y, left, false);
+        }
+        x + w
+    }
+
+    /// Writes characters that each have a color.
+    pub fn write(&mut self, x: i32, y: i32, all: impl Iterator<Item = (char, Rgb)>, bold: bool) -> i32 {
+        let all: Vec<(char, Rgb)> = all.collect();
+        let mut x = x;
+        for some in all.chunk_by(|a, b| a.1 == b.1) {
+            let text: String = some.iter().map(|c| c.0).collect();
+            x = if bold { self.bold(x, y, &text, some[0].1) } else { self.put(x, y, &text, some[0].1) };
+        }
+        x
+    }
+
+    /// Puts a color behind every place in an area where one of these texts is, or only where a word
+    /// starts with it.
+    pub fn mark(&mut self, x: i32, y: i32, w: i32, h: i32, texts: &[(&str, bool)], color: Rgb) {
+        let texts: Vec<(Vec<char>, bool)> = texts.iter().map(|w| (w.0.chars().collect(), w.1)).collect();
+        for y in y..y + h {
+            let row: Vec<char> = (x..x + w)
+                .map(|x| self.cell(x, y).map_or(' ', |c| c.c.to_lowercase().next().unwrap_or(' ')))
+                .collect();
+            for (word, first) in texts.iter().filter(|w| !w.0.is_empty()) {
+                let found = row.windows(word.len()).enumerate().filter(|(_, some)| some == word);
+                for (i, _) in found.filter(|(i, _)| !first || *i == 0 || row[i - 1] == ' ') {
+                    for x in x + i as i32..x + (i + word.len()) as i32 {
+                        if let Some(cell) = self.cell(x, y) {
+                            (cell.b, cell.bold) = (color, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Marks a cell for [`Canvas::settle`].
+    pub fn soften(&mut self, x: i32, y: i32, left: f64, behind: bool) {
+        if (0..self.w).contains(&x) && (0..self.h).contains(&y) {
+            self.soft.push(((y * self.w + x) as usize, left, behind));
+        }
+    }
+
+    /// Fades what was marked for it. This comes after [`Canvas::lift`], which would undo it.
+    pub fn settle(&mut self) {
+        let back = self.t.back;
+        for (i, left, behind) in std::mem::take(&mut self.soft) {
+            let cell = &mut self.cells[i];
+            // In a box, that is what is behind everything.
+            let back = if cell.b == self.t.band { cell.b } else { back };
+            cell.f = mix(if behind { back } else { cell.b }, cell.f, left);
+            if behind {
+                cell.b = mix(back, cell.b, left);
+            }
+        }
     }
 
     /// Writes text that ends before column `x`.
@@ -166,36 +273,60 @@ impl Canvas {
         }
     }
 
-    pub fn bar(&mut self, x: i32, y: i32, w: i32, v: f64, color: Rgb, track: Rgb) {
+    /// A line up to `v` of `w`. `ink` is the color at each part of the whole, from 0 to 1.
+    pub fn bar(&mut self, x: i32, y: i32, w: i32, v: f64, ink: impl Fn(f64) -> Rgb, track: Rgb) {
         let halves = if v > 0.0 { ((v.min(1.0) * w as f64 * 2.0).round() as i32).max(1) } else { 0 };
         for i in 0..w {
-            self.put(x + i, y, "━", if i < halves / 2 { color } else { track });
+            let at = (i + 1) as f64 / w as f64;
+            self.put(x + i, y, "━", if i < halves / 2 { ink(at.min(v)) } else { track });
         }
         if halves % 2 == 1 {
             // Half a line, and the rest of the cell stays empty.
-            self.put(x + halves / 2, y, "╸", color);
+            self.put(x + halves / 2, y, "╸", ink(v));
+        }
+    }
+
+    /// A line made of parts, each with its share of `w`.
+    pub fn parts(&mut self, x: i32, y: i32, w: i32, parts: impl Iterator<Item = (f64, Rgb)>, track: Rgb) {
+        self.bar(x, y, w, 0.0, |_| track, track);
+        let (mut sum, mut at) = (0.0, 0);
+        for (v, color) in parts {
+            sum += v;
+            // Rounded as a whole, so that many small ones don't add up to too much.
+            let end = ((sum.min(1.0) * w as f64).round() as i32).max(at);
+            self.put(x + at, y, &"━".repeat((end - at) as usize), color);
+            at = end;
         }
     }
 
     /// A filled curve on a faint background, with one value from 0 to 1 for each column.
-    pub fn graph(&mut self, x: i32, y: i32, w: i32, h: i32, get: impl Fn(i32) -> Option<f64>, color: Rgb) {
+    pub fn graph(&mut self, x: i32, y: i32, w: i32, h: i32, get: impl Fn(i32) -> Option<f64>, ink: impl Fn(f64) -> Rgb) {
         self.wipe(x, y, w, h, self.t.panel);
         for i in 0..w {
             // Even next to nothing leaves a line, which tells it from a time without a record.
             if let Some(v) = get(i) {
-                self.column(x + i, y, 1, h, v.clamp(1e-3, 1.0), color);
+                self.column(x + i, y, 1, h, v.clamp(1e-3, 1.0), &ink);
             }
         }
     }
 
-    /// One upright bar, `w` wide and up to `h` tall.
-    pub fn column(&mut self, x: i32, y: i32, w: i32, h: i32, v: f64, color: Rgb) {
+    /// One upright bar, `w` wide and up to `h` tall, with a color for each height.
+    pub fn column(&mut self, x: i32, y: i32, w: i32, h: i32, v: f64, ink: impl Fn(f64) -> Rgb) {
         let tall = if v > 0.0 { ((v * h as f64 * 8.0).round() as i32).clamp(1, h * 8) } else { 0 };
         for row in 0..h {
             let part = (tall - row * 8).clamp(0, 8) as usize;
-            if part > 0 {
-                let text = String::from(EIGHTHS[part]).repeat(w as usize);
-                self.put(x, y + h - 1 - row, &text, color);
+            let y = y + h - 1 - row;
+            let color = |quarter: i32| ink(((row * 4 + quarter) as f64 / (h * 4) as f64).min(v));
+            if part == 8 {
+                // Two colors in each cell make the change from one to the next smoother.
+                self.put(x, y, &"▀".repeat(w as usize), color(3));
+                for x in x..x + w {
+                    if let Some(cell) = self.cell(x, y) {
+                        cell.b = color(1);
+                    }
+                }
+            } else if part > 0 {
+                self.put(x, y, &String::from(EIGHTHS[part]).repeat(w as usize), color(if part > 4 { 2 } else { 1 }));
             }
         }
     }
@@ -294,6 +425,26 @@ mod tests {
         let cells = at(0.0);
         // What stays doesn't flicker, and what is new comes out of the background.
         assert!(cells[0] == new.cells[0] && cells[1].c == 'c' && cells[1].f == t.back);
+    }
+
+    #[test]
+    fn slides_what_does_not_fit() {
+        let t = Theme::named("rasd", None).unwrap();
+        let at = |text: &str, since| {
+            let mut c = Canvas::new(5, 1, t);
+            c.since = since;
+            let end = c.slide(0, 0, 4, text, t.strong);
+            c.settle();
+            let row = c.cells.iter().map(|c| if c.c == REST { '_' } else { c.c }).collect::<String>();
+            (row, end, c.next.is_some(), c.cells[3].f == t.strong, c.cells[0].f == t.strong)
+        };
+        assert_eq!(at("abcd", Some(9.0)), ("abcd ".into(), 4, false, true, true));
+        assert_eq!(at("abcdef", None), ("abcd ".into(), 4, false, false, true));
+        assert_eq!(at("abcdef", Some(1.0)), ("abcd ".into(), 4, true, false, true));
+        assert_eq!(at("abcdef", Some(REST_SECS + 2.5 * STEP)), ("cdef ".into(), 4, true, false, false));
+        assert_eq!(at("abcdef", Some(REST_SECS + 9.5 * STEP)).0, " abc ");
+        assert_eq!(at("abcdef", Some(REST_SECS + 10.5 * STEP)).0, "abcd ");
+        assert_eq!(at("日本語", Some(REST_SECS + 1.5 * STEP)).0, " 本_  ");
     }
 
     #[test]

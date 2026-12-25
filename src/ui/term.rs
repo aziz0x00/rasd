@@ -31,15 +31,16 @@ pub enum Key {
 }
 
 /// Also asks terminals that reorder lines with Arabic or Hebrew in them not to, because the numbers
-/// next to a name would change places.
-const ENTER: &[u8] = b"\x1b[?1049h\x1b[8l\x1b[?25l\x1b[?1000h\x1b[?1006h";
-const LEAVE: &[u8] = b"\x1b[8h\x1b[?1006l\x1b[?1000l\x1b[0m\x1b[?25h\x1b[?1049l";
+/// next to a name would change places. The last two ask, in the ways of xterm and of kitty, to tell
+/// Ctrl-I from Tab. A terminal that can't do so ignores them.
+const ENTER: &[u8] = b"\x1b[?1049h\x1b[8l\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[>4;2m\x1b[>1u";
+const LEAVE: &[u8] = b"\x1b[<u\x1b[>4;0m\x1b[8h\x1b[?1006l\x1b[?1000l\x1b[0m\x1b[?25h\x1b[?1049l";
 /// How long an escape sequence may take to arrive in full. After that it was the Esc key.
 const ESC_WAIT: i32 = 30;
-/// Asks for the background, the text, and the colors 6, 4, 5, 3 and 1. Every terminal answers the
+/// Asks for the background, the text, and the colors 6, 4, 5, 3, 1 and 2. Every terminal answers the
 /// last question, so nothing waits for one that doesn't know the others.
-const ASK: &[u8] = b"\x1b]11;?\x1b\\\x1b]10;?\x1b\\\x1b]4;6;?\x1b\\\x1b]4;4;?\x1b\\\x1b]4;5;?\x1b\\\x1b]4;3;?\x1b\\\x1b]4;1;?\x1b\\\x1b[c";
-const ASKED: [&str; 7] = ["11", "10", "4;6", "4;4", "4;5", "4;3", "4;1"];
+const ASK: &[u8] = b"\x1b]11;?\x1b\\\x1b]10;?\x1b\\\x1b]4;6;?\x1b\\\x1b]4;4;?\x1b\\\x1b]4;5;?\x1b\\\x1b]4;3;?\x1b\\\x1b]4;1;?\x1b\\\x1b]4;2;?\x1b\\\x1b[c";
+const ASKED: [&str; 8] = ["11", "10", "4;6", "4;4", "4;5", "4;3", "4;1", "4;2"];
 /// How long the answer may take, which is long enough for a connection across the world.
 const ASK_WAIT: Duration = Duration::from_millis(400);
 
@@ -113,7 +114,8 @@ impl Term {
         let mut found = [None; ASKED.len()];
         loop {
             let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() || !ready(left.as_millis() as i32 + 1)? {
+            // When opening took longer than that, the answer is there already.
+            if !ready(left.as_millis() as i32)? {
                 break;
             }
             let mut buf = [0; 1024];
@@ -419,16 +421,22 @@ fn escape(b: &[u8]) -> Option<(Option<Key>, usize)> {
         b'[' => {
             let end = 2 + b[2..].iter().position(|c| (0x40..=0x7e).contains(c))?;
             let args = std::str::from_utf8(&b[2..end]).unwrap_or_default();
-            let key = match b[end] {
-                b'~' => match args.split(';').next().unwrap_or_default() {
+            let numbers: Vec<u32> = args.split(';').map(|n| n.split(':').next().unwrap_or("").parse().unwrap_or(0)).collect();
+            let key = match (b[end], &numbers[..]) {
+                (b'u', [code, more @ ..]) => typed(*code, more.first().copied().unwrap_or(1)),
+                (b'~', [27, held, code, ..]) => typed(*code, *held),
+                // With Alt, they go back and forth.
+                (b'D', [_, held]) if alt(*held) => Some(Key::Ctrl('o')),
+                (b'C', [_, held]) if alt(*held) => Some(Key::Ctrl('i')),
+                (b'~', _) => match args.split(';').next().unwrap_or_default() {
                     "1" | "7" => Some(Key::Home),
                     "4" | "8" => Some(Key::End),
                     "5" => Some(Key::PageUp),
                     "6" => Some(Key::PageDown),
                     _ => None,
                 },
-                b'M' => args.strip_prefix('<').and_then(mouse),
-                c => plain(c),
+                (b'M', _) => args.strip_prefix('<').and_then(mouse),
+                (c, _) => plain(c),
             };
             Some((key, end + 1))
         }
@@ -442,6 +450,34 @@ fn escape(b: &[u8]) -> Option<(Option<Key>, usize)> {
         0x1b => Some((Some(Key::Esc), 1)),
         // Alt with a key does nothing here.
         _ => Some((None, 2)),
+    }
+}
+
+/// Whether Alt is held, by the number that stands for keys like it, which starts at 1.
+fn alt(held: u32) -> bool {
+    held.saturating_sub(1) & 2 != 0
+}
+
+/// A key that arrives as the number of its character and what is held.
+fn typed(code: u32, held: u32) -> Option<Key> {
+    let (shift, ctrl) = (held.saturating_sub(1) & 1 != 0, held.saturating_sub(1) & 4 != 0);
+    let c = char::from_u32(code)?;
+    match c {
+        _ if alt(held) => None,
+        '\r' | '\n' => Some(Key::Enter),
+        '\t' => Some(if shift { Key::BackTab } else { Key::Tab }),
+        '\x1b' => Some(Key::Esc),
+        '\x7f' | '\x08' => Some(Key::Backspace),
+        _ if ctrl => match c.to_ascii_lowercase() {
+            'm' => Some(Key::Enter),
+            'h' => Some(Key::Backspace),
+            '[' => Some(Key::Esc),
+            c => c.is_ascii_lowercase().then_some(Key::Ctrl(c)),
+        },
+        // Keys without a character have numbers in a range of their own.
+        '\0'..=' ' | '\u{e000}'..='\u{f8ff}' if c != ' ' => None,
+        _ if shift => Some(Key::Char(c.to_ascii_uppercase())),
+        _ => Some(Key::Char(c)),
     }
 }
 
@@ -492,6 +528,12 @@ mod tests {
         for part in [&b"\x1b"[..], b"\x1b[", b"\x1b[1;", b"\xc3"] {
             assert_eq!(read(part), (vec![], part.to_vec()));
         }
+        // Terminals that tell all keys apart, in both ways of writing them.
+        let (keys, _) = read(b"\x1b[105;5u\x1b[27;5;105~\t\x1b[9u\x1b[9;2u\x1b[27u\x1b[99;5u\x1b[27;2;71~\x1b[103;2u\x1b[109;5u\x1b[105;69u\x1b[1;3D\x1b[1;3C\x1b[1;5C\x1b[120;3u\x1b[57441u");
+        assert_eq!(keys, [
+            Key::Ctrl('i'), Key::Ctrl('i'), Key::Tab, Key::Tab, Key::BackTab, Key::Esc, Key::Ctrl('c'), Key::Char('G'),
+            Key::Char('G'), Key::Enter, Key::Ctrl('i'), Key::Ctrl('o'), Key::Ctrl('i'), Key::Right,
+        ]);
         // Nonsense is skipped, and never gets stuck.
         assert_eq!(read(b"\xff\x00\x1b[99~\x1b[<9;9Mk").0, [Key::Char('k')]);
     }
@@ -501,7 +543,7 @@ mod tests {
         let mut buf = b"j\x1b]11;rgb:2828/2c2c/3434\x1b\\\x1b[A\x1b]10;rgb:dc/df/e4\x07\x1b]4;6;rgba:5/b/c/f\x07k\x1b[?62;22c\x1b".to_vec();
         let mut found = [None; ASKED.len()];
         assert!(answers(&mut buf, &mut found));
-        assert_eq!(found, [Some(0x282c34), Some(0xdcdfe4), Some(0x55bbcc), None, None, None, None]);
+        assert_eq!(found, [Some(0x282c34), Some(0xdcdfe4), Some(0x55bbcc), None, None, None, None, None]);
         // Keys stay, and so does what isn't complete.
         assert_eq!(buf, b"j\x1b[Ak\x1b");
         for bad in ["", "rgb:", "rgb:1/2", "rgb:12345/0/0", "rgb:x/y/z", "#ffffff"] {

@@ -175,7 +175,12 @@ impl Counters {
 
     /// The same for each app and peer, as of the last call to [`Counters::talks`].
     pub fn total_talks(&self) -> Vec<Talk> {
-        let all = self.peers.iter().filter_map(|((owner, peer), s)| {
+        self.talks_of(|_| true)
+    }
+
+    /// The same for some processes only.
+    pub fn talks_of(&self, is: impl Fn(Owner) -> bool) -> Vec<Talk> {
+        let all = self.peers.iter().filter(|((o, _), _)| is(*o)).filter_map(|((owner, peer), s)| {
             let app = self.apps.get(owner).map(|a| &a.more).or(s.more.as_ref())?;
             Some(Talk { app: app.clone(), peer: *peer, bytes: s.bytes })
         });

@@ -1,8 +1,11 @@
-//! Colors: one for each resource, and the rest mixed from the text and the background.
+//! Colors, which mean the same on every page. The first one is for what is measured and for the
+//! section that has the keys, green for names, and memory, disk and network each have one, which
+//! also tell the parts of a bar apart. Yellow marks the past and what may go wrong, and red what
+//! did. The rest is mixed from text and background.
 
 pub type Rgb = u32;
-/// Background, text, processor, memory, disk, network and warnings.
-pub type Palette = [Rgb; 7];
+/// Background, text, processor, memory, disk, the past, warnings and names.
+pub type Palette = [Rgb; 8];
 
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -20,6 +23,8 @@ pub struct Theme {
     pub dim: Rgb,
     pub faint: Rgb,
     pub strong: Rgb,
+    /// What a row is about: a program, or the other end of a connection.
+    pub name: Rgb,
     /// Processor, memory, disk and network.
     pub res: [Rgb; 4],
     /// Marks a moment in the past.
@@ -29,14 +34,14 @@ pub struct Theme {
 
 pub const NAMES: [&str; 7] = ["terminal", "rasd", "paper", "gruvbox", "catppuccin", "nord", "tokyo-night"];
 
-const RASD: Palette = [0x10191b, 0xe3ebe6, 0x53c7ba, 0x99a6f7, 0xdc92c4, 0xe2b65f, 0xff7d69];
+const RASD: Palette = [0x10191b, 0xe3ebe6, 0x53c7ba, 0x99a6f7, 0xdc92c4, 0xe2b65f, 0xff7d69, 0x9fce7c];
 
 /// Moves the colors of a terminal away from its background until shapes in them stand out.
 fn clear([back, text, colors @ ..]: Palette) -> Palette {
     let far = if light(back) > 0.5 { 0 } else { 0xffffff };
     let text = away(text, far, back, 4.5);
-    let [cpu, mem, disk, net, warn] = colors.map(|c| away(c, text, back, 3.0));
-    [back, text, cpu, mem, disk, net, warn]
+    let [cpu, mem, disk, past, warn, name] = colors.map(|c| away(c, text, back, 3.0));
+    [back, text, cpu, mem, disk, past, warn, name]
 }
 
 /// The first step from `color` to `to` that has enough contrast on `back`.
@@ -55,14 +60,14 @@ impl Theme {
         let palette = match name {
             "terminal" => own.map(clear).unwrap_or(RASD),
             "rasd" => RASD,
-            "paper" => [0xfbf7ec, 0x2c3634, 0x0f8175, 0x5262c9, 0xa8478a, 0xa06c00, 0xb5301c],
-            "gruvbox" => [0x282828, 0xebdbb2, 0x8ec07c, 0x83a598, 0xd3869b, 0xfabd2f, 0xfb4934],
-            "catppuccin" => [0x1e1e2e, 0xcdd6f4, 0x94e2d5, 0x89b4fa, 0xf5c2e7, 0xf9e2af, 0xf38ba8],
-            "nord" => [0x2e3440, 0xd8dee9, 0x88c0d0, 0x81a1c1, 0xb48ead, 0xebcb8b, 0xbf616a],
-            "tokyo-night" => [0x1a1b26, 0xc0caf5, 0x7dcfff, 0x7aa2f7, 0xbb9af7, 0xe0af68, 0xf7768e],
+            "paper" => [0xfbf7ec, 0x2c3634, 0x0f8175, 0x5262c9, 0xa8478a, 0xa06c00, 0xb5301c, 0x4a7a1e],
+            "gruvbox" => [0x282828, 0xebdbb2, 0x83a598, 0x8ec07c, 0xd3869b, 0xfabd2f, 0xfb4934, 0xb8bb26],
+            "catppuccin" => [0x1e1e2e, 0xcdd6f4, 0x74c7ec, 0x89b4fa, 0xf5c2e7, 0xf9e2af, 0xf38ba8, 0xa6e3a1],
+            "nord" => [0x2e3440, 0xd8dee9, 0x88c0d0, 0x81a1c1, 0xb48ead, 0xebcb8b, 0xbf616a, 0xa3be8c],
+            "tokyo-night" => [0x1a1b26, 0xc0caf5, 0x7dcfff, 0x7aa2f7, 0xbb9af7, 0xe0af68, 0xf7768e, 0x9ece6a],
             _ => return None,
         };
-        let [back, text, cpu, mem, disk, net, warn] = palette;
+        let [back, text, cpu, mem, disk, past, warn, names] = palette;
         let to_text = |t| mix(back, text, t);
         let far = if light(back) > 0.5 { 0 } else { 0xffffff };
         Some(Theme {
@@ -77,8 +82,10 @@ impl Theme {
             dim: to_text(0.75),
             faint: to_text(0.55),
             strong: mix(text, far, 0.5),
-            res: [cpu, mem, disk, net],
-            past: net,
+            name: away(names, far, back, 4.5),
+            // Terminals have no color left for the network, so it is between memory and disk.
+            res: [cpu, mem, disk, away(mix(mem, disk, 0.5), far, back, 3.0)],
+            past,
         })
     }
 
@@ -90,6 +97,22 @@ impl Theme {
             s if s <= 1.0 => mix(self.back, color, 0.30),
             s if s <= 2.0 => mix(self.back, color, 0.48),
             s if s <= 3.0 => mix(self.back, color, 0.70),
+            _ => color,
+        }
+    }
+
+    /// The color of a graph or a bar at a height from 0 to 1. It starts as `color` and stands out
+    /// more towards the top: brighter on a dark background, and deeper on a light one.
+    pub fn rise(&self, color: Rgb, height: f64) -> Rgb {
+        mix(color, self.strong, 0.65 * height.clamp(0.0, 1.0).powf(1.3))
+    }
+
+    /// Shades `color` through yellow to red between two values, and leaves it as it is below them.
+    pub fn hot(&self, color: Rgb, v: f64, (from, to): (f64, f64)) -> Rgb {
+        match (v - from) / (to - from) {
+            s if s >= 1.0 => self.warn,
+            s if s >= 0.5 => mix(self.past, self.warn, s * 2.0 - 1.0),
+            s if s > 0.0 => mix(color, self.past, s * 2.0),
             _ => color,
         }
     }
@@ -123,13 +146,13 @@ mod tests {
     fn stays_clear_in_any_terminal() {
         let palettes: [Palette; 6] = [
             // One Half Dark, One Half Light, Solarized Dark and Light.
-            [0x282c34, 0xdcdfe4, 0x56b6c2, 0x61afef, 0xc678dd, 0xe5c07b, 0xe06c75],
-            [0xfafafa, 0x383a42, 0x0997b3, 0x0184bc, 0xa626a4, 0xc18401, 0xe45649],
-            [0x002b36, 0x839496, 0x2aa198, 0x268bd2, 0xd33682, 0xb58900, 0xdc322f],
-            [0xfdf6e3, 0x657b83, 0x2aa198, 0x268bd2, 0xd33682, 0xb58900, 0xdc322f],
+            [0x282c34, 0xdcdfe4, 0x56b6c2, 0x61afef, 0xc678dd, 0xe5c07b, 0xe06c75, 0x98c379],
+            [0xfafafa, 0x383a42, 0x0997b3, 0x0184bc, 0xa626a4, 0xc18401, 0xe45649, 0x50a14f],
+            [0x002b36, 0x839496, 0x2aa198, 0x268bd2, 0xd33682, 0xb58900, 0xdc322f, 0x859900],
+            [0xfdf6e3, 0x657b83, 0x2aa198, 0x268bd2, 0xd33682, 0xb58900, 0xdc322f, 0x859900],
             // xterm, and white with colors that can hardly be seen.
-            [0x000000, 0xe5e5e5, 0x00cdcd, 0x0000ee, 0xcd00cd, 0xcdcd00, 0xcd0000],
-            [0xffffff, 0x000000, 0x00ffff, 0x5c5cff, 0xff00ff, 0xffff00, 0xff0000],
+            [0x000000, 0xe5e5e5, 0x00cdcd, 0x0000ee, 0xcd00cd, 0xcdcd00, 0xcd0000, 0x00cd00],
+            [0xffffff, 0x000000, 0x00ffff, 0x5c5cff, 0xff00ff, 0xffff00, 0xff0000, 0x00ff00],
         ];
         for p in palettes {
             let t = Theme::named("terminal", Some(p)).unwrap();
@@ -148,6 +171,9 @@ mod tests {
                 assert!(shown.windows(2).all(|s| apart(s) >= 30), "{shown:06x?}");
             }
         }
+        let t = Theme::named("terminal", Some(palettes[0])).unwrap();
+        let shades = [0.5, 0.8, 0.9, 1.0, 2.0, f64::NAN].map(|v| t.hot(t.res[0], v, (0.8, 1.0)));
+        assert_eq!(shades, [t.res[0], t.res[0], t.past, t.warn, t.warn, t.res[0]]);
         // Without an answer, the background is not known either.
         assert!(!Theme::named("terminal", None).unwrap().own);
     }

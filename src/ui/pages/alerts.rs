@@ -1,4 +1,4 @@
-//! What the guard found, and what it looks at.
+//! What the guard found.
 
 use super::*;
 
@@ -6,34 +6,40 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
     let t = ui.theme;
     let alerts = &ui.alerts;
     let watching = ui.history.recording && !alerts.checks.is_empty();
-    // The checks stand next to the alerts, or below them, so that an empty list isn't taken for a
-    // clean system.
+    // What is known about one stands next to the list, or below it.
     let side = a.w >= 100;
-    let rows = ui.alert_rows();
+    let list = ui.alert_list();
+    let rows = list.len();
     let (mut left, mut right) = if side { a.split(44.max(a.w * 38 / 100)) } else { (a, a) };
     if !side {
         left.end = a.y + (rows as i32 + 2).clamp(3, a.tall() / 2);
         right.y = left.end;
     }
-    let (new, _) = alerts.news();
-    c.section(left.x, left.y, left.w, "Alerts", &if new > 0 { format!("{new} new") } else { String::new() });
+    // Column heads, as on the page of processes. A name of an alert is no title for a section.
+    let names = ((left.w - 23) * 2 / 5).clamp(8, 26);
+    if ui.sieve(0).is_some() || ui.mode == Mode::Filter {
+        let n = list.iter().flatten().filter(|i| !alerts.all[**i].cleared).count();
+        title(ui, c, Area { y: left.y - 1, ..left }, 0, "Alerts", "", (n, alerts.open()));
+    }
+    c.put(left.x + 2, left.y, "time", t.dim);
+    c.put(left.x + 20, left.y, "name", t.dim);
+    c.put(left.x + 22 + names, left.y, "reason", t.dim);
     left = left.down(1);
     if rows == 0 {
-        c.put(left.x, left.y, "None", t.dim);
+        c.put(left.x, left.y, if ui.sieve(0).is_some() { "No matches" } else { "None" }, t.dim);
     }
     let tall = left.tall() - !side as i32;
     let from = scrolled(rows, tall, ui.alert);
-    let names = ((left.w - 23) * 2 / 5).clamp(8, 26);
     for (row, y) in (from..rows).zip(left.y..left.y + tall) {
         let on = row == ui.alert;
         if on {
             c.fill(left.x - 1, y, left.w + 1, 1, t.pick);
         }
         c.hit(left.x - 1, y, left.w + 1, 1, Act::Alert(row));
-        let Some(i) = ui.alert_at(row) else {
-            let n = alerts.all.len() - alerts.open();
+        let Some(i) = list[row] else {
+            let n = if ui.sieve(0).is_some() { String::new() } else { format!("{} ", alerts.all.len() - alerts.open()) };
             c.put(left.x, y, if ui.cleared { "▾" } else { "▸" }, t.faint);
-            c.put(left.x + 2, y, &format!("{n} cleared"), if on { t.strong } else { t.dim });
+            c.put(left.x + 2, y, &format!("{n}cleared"), if on { t.strong } else { t.dim });
             continue;
         };
         let f = &alerts.all[i];
@@ -45,23 +51,39 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
         let x = x.max(left.x + 18) + 2;
         let color = match () {
             _ if f.serious && !f.cleared => t.warn,
-            _ if on || is_new => t.strong,
-            _ if f.cleared => t.dim,
-            _ => t.text,
+            _ if f.cleared && !on => t.dim,
+            _ => t.name,
         };
-        let name = cut(&f.name, names);
-        if on || is_new { c.bold(x, y, &name, color) } else { c.put(x, y, &name, color) };
+        match () {
+            _ if on => c.slide(x, y, names, &f.name, color),
+            _ if !f.cleared => c.bold(x, y, &cut(&f.name, names), color),
+            _ => c.put(x, y, &cut(&f.name, names), color),
+        };
         let x = x + names + 2;
         let color = if f.serious && !f.cleared { t.warn } else if on || is_new { t.text } else { t.dim };
-        c.put(x, y, &cut(&f.reason, left.x + left.w - x), color);
+        let w = left.x + left.w - x;
+        if on { c.slide(x, y, w, &f.reason, color) } else { c.put(x, y, &cut(&f.reason, w), color) };
     }
+    mark(ui, c, Area { x: left.x + 20, w: left.w - 20, end: left.y + tall, ..left }, 0);
+    edges(c, Area { end: left.y + tall, ..left }, rows, from, ui.alert);
     c.scrollbar(left.x + left.w, left.y, tall, rows as i32, from as i32);
 
     let label = 15;
     if let Some(f) = ui.alert_at(ui.alert).and_then(|i| alerts.all.get(i)) {
-        c.section(right.x, right.y, right.w, &cut(&f.name, right.w / 2), &when::full(f.ts));
+        c.bold(right.x, right.y, &cut(&f.name, right.w), if f.serious && !f.cleared { t.warn } else { t.strong });
         right = right.down(1);
-        for (name, value) in &f.facts {
+        let cause = f.cause_text().map(|c| ("Cause", c));
+        let time = [Some(("Time", when::full(f.ts))), cause];
+        let gone = if matches!(f.place(), Some(Err(_))) { vec![("State", "deleted".to_string())] } else { Vec::new() };
+        for (name, value) in time.iter().flatten().chain(&f.facts).chain(&gone) {
+            if *name == "Command" && right.tall() > 0 {
+                let mut lines = over::wrap(value, right.w - label);
+                lines.truncate(right.tall() as usize);
+                c.put(right.x, right.y, name, t.dim);
+                command_lines(c, right.x + label, right.y, value, &command_ink(ui, value, true, true, false), &lines);
+                right = right.down(lines.len() as i32);
+                continue;
+            }
             for (i, line) in over::wrap(value, right.w - label).into_iter().enumerate() {
                 if right.tall() > 0 {
                     c.put(right.x, right.y, if i == 0 { name } else { "" }, t.dim);
@@ -72,27 +94,21 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
         }
         right = right.down(1);
     }
-    if right.tall() < 2 {
+    // Silence must not be taken for a clean system, so what doesn't work is said, and only that.
+    let off = ("Checks".to_string(), if ui.history.recording { "off" } else { "off: not recording" }.to_string());
+    let stopped: Vec<_> = if watching { alerts.stopped().collect() } else { vec![&off] };
+    if stopped.is_empty() || right.tall() < 2 {
         return;
     }
-    c.section(right.x, right.y, right.w, "Checks", "");
+    c.bold(right.x, right.y, "Stopped", t.strong);
     right = right.down(1);
-    if !watching {
-        c.put(right.x, right.y, if ui.history.recording { "Off" } else { "Off: not recording" }, t.warn);
-        return;
-    }
-    for (i, (check, reach)) in alerts.checks.iter().enumerate() {
-        let short = if len(check) < label { check } else { check.split(' ').next().unwrap_or(check) };
-        let lines = over::wrap(reach, right.w - label);
-        if right.tall() < lines.len() as i32 {
-            c.put(right.x, right.end - 1, &format!("+{}", alerts.checks.len() - i), t.faint);
-            return;
-        }
-        c.put(right.x, right.y, short, t.dim);
-        for line in lines {
-            c.put(right.x + label, right.y, &line, t.text);
-            right = right.down(1);
+    for (check, why) in stopped {
+        for (i, line) in over::wrap(why, right.w - label).into_iter().enumerate() {
+            if right.tall() > 0 {
+                c.put(right.x, right.y, if i == 0 { check } else { "" }, t.dim);
+                c.put(right.x + label, right.y, &line, t.warn);
+                right = right.down(1);
+            }
         }
     }
 }
-

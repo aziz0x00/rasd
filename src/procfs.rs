@@ -159,6 +159,11 @@ impl Proc {
             .collect()
     }
 
+    pub fn thread_nice(&mut self, pid: i32, tid: i32) -> Option<i32> {
+        let text = self.read(&format!("{pid}/task/{tid}/stat")).ok()?;
+        parse_stat(text, &mut Vec::new()).map(|s| s.0.nice)
+    }
+
     pub fn cgroup(&mut self, pid: i32) -> Option<String> {
         let text = String::from_utf8_lossy(self.read(&format!("{pid}/cgroup")).ok()?);
         parse_cgroup(&text).map(String::from)

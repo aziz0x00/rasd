@@ -2,11 +2,11 @@
 
 use super::data::midnight;
 use crate::disks;
-use crate::guard::{self, Finding};
+use crate::guard::{self, Cause, Finding};
 use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// One line of the list.
@@ -20,6 +20,8 @@ pub struct Alert {
     /// Something that ordinary use never does.
     pub serious: bool,
     pub cleared: bool,
+    /// The process behind it, if that was known.
+    pub cause: Option<Cause>,
     /// The findings behind it.
     keys: Vec<String>,
 }
@@ -34,17 +36,83 @@ pub struct Alerts {
     pub seen: i64,
     cleared: HashSet<String>,
     /// When the files behind these were last changed.
-    changed: Option<[Option<SystemTime>; 3]>,
+    changed: Option<[Option<SystemTime>; 4]>,
 }
 
 /// Holds what was seen and cleared, next to the findings.
 const STATE: &str = "seen";
 
+impl Alert {
+    pub fn fact(&self, name: &str) -> Option<&str> {
+        self.facts.iter().find(|f| f.0 == name).map(|f| &*f.1)
+    }
+
+    pub fn key(&self) -> &str {
+        &self.keys[0]
+    }
+
+    /// The process behind it in a few words. Nothing for what no process does.
+    pub fn cause_text(&self) -> Option<String> {
+        if let Some(c) = &self.cause {
+            return Some(format!("{} {}, {}", c.name, c.pid, if c.runs() { "running" } else { "ended" }));
+        }
+        let missing = match self.key().split('\t').nth(1)? {
+            // From before causes were saved, or too short to be read.
+            "Programs" | "Connections" | "Open ports" | "Hidden processes" | "Piped scripts" => "not saved",
+            "Startup" | "Installs" | "Packages" | "Projects" | "AI tools" | "Extensions" | "Kernel modules" | "Containers" => "not known",
+            _ => return None,
+        };
+        Some(missing.into())
+    }
+
+    /// The files and folders that it is about, the closest one first.
+    fn places(&self) -> Vec<PathBuf> {
+        let full = |text: &str| match text.strip_prefix("~/") {
+            Some(rest) => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest),
+            None => PathBuf::from(text),
+        };
+        let folder = self.fact("Directory").map(full);
+        let file = self.fact("File").map(full).map(|f| folder.as_ref().map_or(f.clone(), |d| d.join(f)));
+        let installed = self.fact("Package").filter(|_| folder.is_none()).and_then(installed);
+        let module = self.fact("Module").map(|m| Path::new("/sys/module").join(m.replace('-', "_")));
+        let all = [file, self.fact("Program").map(full), folder, installed, module];
+        all.into_iter().flatten().filter(|p| p.is_absolute()).collect()
+    }
+
+    /// The closest of them that is still there, or else the one that is gone.
+    pub fn place(&self) -> Option<Result<PathBuf, PathBuf>> {
+        let places = self.places();
+        let there = places.iter().find(|p| p.symlink_metadata().is_ok());
+        there.map(|p| Ok(p.clone())).or(places.first().map(|p| Err(p.clone())))
+    }
+}
+
+/// What pacman keeps about a package: the script that ran at its install, or else the folder.
+fn installed(package: &str) -> Option<PathBuf> {
+    let same = |name: &str| name.rsplitn(3, '-').nth(2) == Some(package);
+    let mut all = fs::read_dir("/var/lib/pacman/local").ok()?.flatten();
+    let dir = all.find(|e| same(&e.file_name().to_string_lossy()))?.path();
+    Some(dir.join("install")).filter(|f| f.exists()).or(Some(dir))
+}
+
+/// What a check says when it stopped, and not when this computer has nothing to check.
+const STOPPED: [&str; 4] = ["restart needed", "not checked", "max_user_watches reached", "needs rasd-setup"];
+
 impl Alerts {
+    /// The checks that don't work right now, though they could.
+    pub fn stopped(&self) -> impl Iterator<Item = &(String, String)> {
+        self.checks.iter().filter(|c| STOPPED.iter().any(|s| c.1.contains(s)))
+    }
+
+    #[cfg(test)]
+    pub fn changed_for_test(&mut self) {
+        self.changed = None;
+    }
+
     /// Reads the files again if they changed.
     pub fn refresh(&mut self, dir: &Path, now: i64) {
         let time = |name| fs::metadata(dir.join("guard").join(name)).and_then(|m| m.modified()).ok();
-        let changed = Some(["findings", "status", STATE].map(time));
+        let changed = Some(["findings", "status", guard::CAUSES, STATE].map(time));
         if self.changed == changed {
             return;
         }
@@ -60,14 +128,16 @@ impl Alerts {
             }
         }
         self.all.clear();
+        let mut causes = guard::causes(dir);
         for f in guard::findings(dir).unwrap_or_default() {
-            self.add(&f);
+            let cause = causes.remove(&line(&f));
+            self.add(&f, cause);
         }
         self.sort();
     }
 
-    fn add(&mut self, f: &Finding) {
-        let mut alert = read(f);
+    fn add(&mut self, f: &Finding, cause: Option<Cause>) {
+        let mut alert = Alert { cause, ..read(f) };
         alert.cleared = self.cleared.contains(&alert.keys[0]);
         // A disk that hangs again and again is one alert each day.
         if f.check == disks::CHECK {
@@ -122,8 +192,10 @@ impl Alerts {
         self.save(dir)
     }
 
-    pub fn clear_all(&mut self, dir: &Path) -> io::Result<()> {
-        self.all.iter_mut().for_each(|a| a.cleared = true);
+    pub fn clear_these(&mut self, dir: &Path, these: &[usize]) -> io::Result<()> {
+        for i in these {
+            self.all[*i].cleared = true;
+        }
         self.sort();
         self.save(dir)
     }
@@ -138,6 +210,11 @@ impl Alerts {
     }
 }
 
+/// The line that a finding is written as, which stands for it.
+fn line(f: &Finding) -> String {
+    format!("{}\t{}\t{}", f.ts, f.check, f.text)
+}
+
 /// Turns the sentence that the guard wrote into a name, a reason and facts.
 fn read(f: &Finding) -> Alert {
     let mut a = Alert {
@@ -147,7 +224,8 @@ fn read(f: &Finding) -> Alert {
         facts: Vec::new(),
         serious: false,
         cleared: false,
-        keys: vec![format!("{}\t{}\t{}", f.ts, f.check, f.text)],
+        cause: None,
+        keys: vec![line(f)],
     };
     if understand(f, &mut a).is_none() {
         a.facts = vec![("Text", f.text.clone())];
@@ -266,7 +344,7 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
             let (project, image) = from.split_once("from ")?;
             set(image.rsplit('/').next()?.into(), "controls the computer", false);
             a.facts.push(("Image", image.into()));
-            a.facts.extend(project.trim().strip_prefix("of ").map(|p| ("Project", p.to_string())));
+            a.facts.extend(project.trim().strip_prefix("of ").map(|p| ("Compose", p.to_string())));
             a.facts.push(("Detail", powers.into()));
         }
         "Piped scripts" => {
@@ -287,7 +365,7 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
                 let (reason, serious) = sign(rest);
                 let name = match rest.strip_prefix("the install script of ") {
                     Some(package) => {
-                        a.facts.push(("Project", first.into()));
+                        a.facts.push(("Directory", first.into()));
                         package.split(' ').take(2).collect::<Vec<_>>().join(" ")
                     }
                     None => first.trim_start_matches("Rust crate ").trim_start_matches("Ruby gem ").into(),
@@ -305,23 +383,37 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
                 r => sign(r),
             };
             set(last(project), reason, serious);
-            a.facts.push(("Project", project.into()));
-            a.facts.push(("Detail", rest.into()));
+            a.facts.push(("Directory", project.into()));
+            let command = rest.split_once('`').and_then(|r| Some(r.1.rsplit_once('`')?.0));
+            let hook = rest.strip_prefix("git hook ").and_then(|r| r.split(' ').next());
+            let (file, trigger) = match rest {
+                r if r.starts_with("opening it in VS Code") => (".vscode/tasks.json".into(), "opened in VS Code"),
+                r if r.starts_with("git runs `") => (".git/config".into(), "any git command"),
+                r if r.starts_with("git setting ") => (".git/config".into(), ""),
+                _ => (hook.map_or(".envrc".into(), |h| format!(".git/hooks/{h}")), ""),
+            };
+            a.facts.push(("File", file));
+            match command.filter(|_| !trigger.is_empty()) {
+                Some(command) => a.facts.extend([("Command", command.into()), ("Trigger", trigger.into())]),
+                None => a.facts.push(("Detail", rest.into())),
+            }
         }
         "AI tools" => {
             if let Some((who, rest)) = text.split_once(" now starts `") {
                 let (command, place) = rest.rsplit_once("`, ")?;
                 let (project, tool) = who.split_once(": ").unwrap_or(("", who));
                 set(tool.into(), "new command", false);
+                a.facts.extend((!project.is_empty()).then(|| ("Directory", project.to_string())));
+                let file = place.trim_start_matches("set in ").trim_start_matches("added to ");
+                a.facts.push(("File", file.trim_end_matches(" without a commit").into()));
                 a.facts.push(("Command", command.into()));
-                a.facts.push(("Place", place.into()));
-                a.facts.extend((!project.is_empty()).then(|| ("Project", project.to_string())));
+                a.facts.extend(place.ends_with(" without a commit").then(|| ("Commit", "none".to_string())));
             } else {
                 let (project, rest) = text.split_once(": ")?;
                 let (script, why) = rest.split_once(", which a tool starts by itself, ")?;
                 let (reason, serious) = sign(why);
                 set(last(script), reason, serious);
-                a.facts.push(("Project", project.into()));
+                a.facts.push(("Directory", project.into()));
                 a.facts.push(("File", script.into()));
                 a.facts.push(("Detail", why.into()));
             }
@@ -348,6 +440,60 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
                 a.facts.push(("App", app.into()));
                 a.facts.push(("Detail", what.trim_start().into()));
             }
+        }
+        "Open ports" => {
+            if let Some((name, rest)) = text.split_once(" opened a tunnel from ") {
+                let (from, to) = rest.split_once(" to ")?;
+                set(name.into(), "tunnel opened", false);
+                a.facts.push(("From", from.into()));
+                a.facts.push(("Target", to.into()));
+            } else {
+                let (name, rest) = text.split_once(" opened ")?;
+                let (port, rest) = rest.split_once(" to the network")?;
+                let (at, path) = match rest.split_once(": /") {
+                    Some((at, path)) => (at, Some(format!("/{path}"))),
+                    None => (rest, None),
+                };
+                set(name.into(), "port opened", false);
+                a.facts.push(("Port", port.replace(" port", "")));
+                a.facts.extend(at.strip_prefix(" at ").map(|l| ("Listens", l.to_string())));
+                a.facts.extend(path.map(|p| ("Program", p)));
+            }
+        }
+        "Bluetooth" => match text.strip_prefix("New paired ") {
+            Some(rest) => {
+                let (what, rest) = rest.split_once(": ")?;
+                let (name, mac) = rest.strip_suffix(')')?.rsplit_once(" (")?;
+                set(name.into(), if what == "keyboard" { "keyboard paired" } else { "device paired" }, false);
+                a.facts.push(("MAC", mac.into()));
+            }
+            None => set("Bluetooth".into(), "discoverable", false),
+        },
+        "Network" => {
+            // The name of a Wi-Fi network can be anything, so the end of the text is what counts.
+            let (name, rest) = text.rsplit_once(": ")?;
+            let (reason, serious) = [
+                ("Wi-Fi with no", "no encryption", false),
+                ("Wi-Fi with WEP", "WEP", false),
+                ("new DNS server", "new DNS server", false),
+                ("new gateway", "new gateway", false),
+                ("gateway ", "gateway replaced", true),
+            ]
+            .into_iter()
+            .find_map(|r| rest.starts_with(r.0).then_some((r.1, r.2)))?;
+            set(name.into(), reason, serious);
+            match rest.strip_prefix("new DNS server ") {
+                Some(server) => a.facts.push(("Server", server.into())),
+                None => a.facts.push(("Detail", rest.into())),
+            }
+        }
+        "USB devices" => {
+            let (what, rest) = text.strip_prefix("New device")?.split_once(": ")?;
+            let (name, id) = rest.strip_suffix(')')?.rsplit_once(" (")?;
+            let powers = what.strip_prefix(" as ").unwrap_or("");
+            set(name.into(), if powers.contains("keyboard") { "new keyboard" } else { "new device" }, false);
+            a.facts.push(("ID", id.into()));
+            a.facts.extend((!powers.is_empty()).then(|| ("Acts as", powers.to_string())));
         }
         disks::CHECK => {
             let (name, rest) = text.split_once(" gave no answer for ")?;
@@ -403,10 +549,38 @@ mod tests {
             ("Extensions", "VS Code extension a.b 1.0 now brings another one along: c.d", "a.b 1.0", "brings another one", false),
             ("Extensions", "Brave has a new extension that isn't from its store: Notes (abc)", "Notes (abc)", "not from the store", false),
             ("Extensions", "Brave extension Notes (abc) may now do more: tabs", "Notes (abc)", "new powers", false),
+            ("Open ports", "a.py opened TCP port 8000 to the network at 10.0.0.2: /usr/bin/python3", "a.py", "port opened", false),
+            ("Open ports", "cloudflared opened a tunnel from the internet to localhost:80", "cloudflared", "tunnel opened", false),
+            ("Bluetooth", "New paired keyboard: K (380) (AA:BB)", "K (380)", "keyboard paired", false),
+            ("Bluetooth", "This computer has been visible to every device nearby for 5 minutes", "Bluetooth", "discoverable", false),
+            ("Network", "a: b: gateway 10.0.0.1 moved from aa:1 to bb:2 while connected", "a: b", "gateway replaced", true),
+            ("Network", "cafe: Wi-Fi with no encryption", "cafe", "no encryption", false),
+            ("USB devices", "New device as keyboard, storage: Stick (1:2)", "Stick", "new keyboard", false),
             ("Programs", "Too many findings of this kind.", "Programs", "Too many findings of this kind.", false),
         ] {
             assert_eq!(of(check, text), (name.into(), reason.into(), serious), "{text}");
         }
+    }
+
+    #[test]
+    fn leads_to_files() {
+        let dir = std::env::temp_dir().join(format!("rasd-place-{}", std::process::id()));
+        let of = |check: &str, text: String| read(&Finding { ts: 5, check: check.into(), text });
+        let task = of("Projects", format!("{}: opening it in VS Code starts `node a.js`", dir.display()));
+        assert_eq!((task.fact("Command"), task.fact("Detail")), (Some("node a.js"), None));
+        let file = dir.join(".vscode/tasks.json");
+        assert_eq!(task.place(), Some(Err(file.clone())));
+        fs::create_dir_all(dir.join(".vscode")).unwrap();
+        assert_eq!(task.place(), Some(Ok(dir.clone())));
+        fs::write(&file, "{}").unwrap();
+        assert_eq!(task.place(), Some(Ok(file)));
+        let tool = of("AI tools", format!("{}: Cursor now starts `x`, added to .cursor/mcp.json without a commit", dir.display()));
+        assert_eq!(tool.place(), Some(Ok(dir.clone())));
+        assert_eq!(tool.fact("File"), Some(".cursor/mcp.json"));
+        let hook = of("Projects", format!("{}: git hook pre-commit runs what it downloads: curl", dir.display()));
+        assert_eq!(hook.fact("File"), Some(".git/hooks/pre-commit"));
+        assert_eq!(of("Disks", "sda gave no answer for 12 s".into()).place(), None);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -431,7 +605,7 @@ mod tests {
         assert_eq!((a.open(), a.all[1].cleared, &*a.all[1].name), (1, true, "nvme0n1"));
         a.clear(&dir, 1).unwrap();
         assert_eq!(read(now).open(), 2);
-        a.clear_all(&dir).unwrap();
+        a.clear_these(&dir, &(0..a.all.len()).collect::<Vec<_>>()).unwrap();
         // It hangs once more, which nobody has seen yet.
         let all = fs::read_to_string(dir.join("guard/findings")).unwrap() + &hang(now);
         fs::write(dir.join("guard/findings"), all).unwrap();

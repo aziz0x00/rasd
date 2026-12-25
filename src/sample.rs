@@ -211,6 +211,13 @@ impl Sampler {
         self.net.talks()
     }
 
+    /// Who one process talked to since counting began, or since it is known, as of the last call to
+    /// [`Sampler::talks`].
+    pub fn peers(&self, pid: i32) -> Vec<Talk> {
+        let start = self.procs.get(&pid).map(|p| p.stat.start);
+        self.net.talks_of(|o| o.pid == pid && Some(o.start / (1_000_000_000 / self.hz)) == start)
+    }
+
     /// Gives network use to apps. Returns whether it was counted since the last call.
     fn count_net(&mut self, used: impl FnMut(&App, [u64; 2])) -> bool {
         let Sampler { net, procs, names, containers, tick, hz, .. } = self;

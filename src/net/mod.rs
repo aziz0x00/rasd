@@ -3,6 +3,7 @@
 pub mod counters;
 pub(crate) mod kernel;
 pub mod log;
+pub mod names;
 
 use std::path::{Path, PathBuf};
 

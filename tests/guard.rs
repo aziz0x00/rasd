@@ -242,9 +242,21 @@ fn catches_programs_in_odd_places() {
     s.wait_for("vanisher deleted its own file as it started");
     s.wait_for("late was started from a hidden folder");
     assert!(s.found("updated").is_empty());
+    // Who it was is kept, and when it ended.
+    let ended = |name: &str| {
+        let all = guard::causes(&s.dir).into_iter().find(|(f, _)| f.contains(name));
+        all.map(|(_, c)| (c.pid, c.parents.first().map(|p| p.pid), c.ended.is_some()))
+    };
+    let (pid, me) = (children[0].id() as i32, std::process::id() as i32);
+    assert_eq!(ended("payload was"), Some((pid, Some(me), false)));
     for c in &mut children {
         let _ = c.kill();
         let _ = c.wait();
+    }
+    let end = Instant::now() + Duration::from_secs(5);
+    while ended("payload was") != Some((pid, Some(me), true)) {
+        assert!(Instant::now() < end, "its end wasn't noted");
+        sleep(Duration::from_millis(50));
     }
     let _ = fs::remove_dir_all(temporary.parent().unwrap());
 }

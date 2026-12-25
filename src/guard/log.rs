@@ -4,6 +4,7 @@
 //! the user's rights could edit them. Every finding is therefore also written to standard error,
 //! which systemd keeps in a journal that only root can change.
 
+use super::cause::{self, Cause};
 use super::Finding;
 use crate::say;
 use std::collections::{BTreeMap, HashMap};
@@ -155,6 +156,15 @@ impl Log {
         Ok(room)
     }
 
+    /// Keeps the process that a finding is about.
+    pub fn add_cause(&self, f: &Finding, cause: &Cause) -> io::Result<()> {
+        append(&self.dir, cause::FILE, &cause.line(&format!("{}\t{}\t{}", f.ts, plain(&f.check), plain(&f.text))))
+    }
+
+    pub fn add_end(&self, cause: &Cause, ts: i64) -> io::Result<()> {
+        append(&self.dir, cause::FILE, &cause.end_line(ts))
+    }
+
     /// Says how far a check reaches right now. People see this next to the findings, so that
     /// silence is never taken for more than it is.
     pub fn status(&mut self, check: &str, text: String) {
@@ -171,12 +181,16 @@ impl Log {
 
 fn write(dir: &Path, ts: i64, check: &str, text: &str) -> io::Result<()> {
     say(&format!("<4>{check}: {text}"));
-    let path = dir.join("findings");
+    append(dir, "findings", &format!("{ts}\t{check}\t{text}\n"))
+}
+
+fn append(dir: &Path, name: &str, line: &str) -> io::Result<()> {
+    let path = dir.join(name);
     if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_SIZE) {
-        fs::rename(&path, dir.join("findings.old"))?;
+        fs::rename(&path, dir.join(format!("{name}.old")))?;
     }
     let mut file = OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
-    file.write_all(format!("{ts}\t{check}\t{text}\n").as_bytes())
+    file.write_all(line.as_bytes())
 }
 
 /// Writes down something that was found outside of the guard. `dir` is the directory of the history.
