@@ -2,6 +2,7 @@
 //! and what is plugged in. Everything here only reads, and works without root.
 
 pub mod bluetooth;
+pub mod logins;
 mod netlink;
 pub mod network;
 pub mod ports;

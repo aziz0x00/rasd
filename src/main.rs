@@ -29,6 +29,7 @@ Usage: rasd [command]
   exposed                What can be reached from outside: ports, tunnels, Bluetooth, USB
   audit                  Weak spots and odd things that are here already. Only reads
   alerts                 What the guard found, and what it is able to check
+  alerts quiet           What it noticed that means little by itself
   sources                Where other people's code comes from, and what is seen of it
   status                 What is recorded, and how much space it takes
   --version              Which version this is
@@ -53,6 +54,7 @@ fn main() {
         ["exposed"] => exposed(&mut out),
         ["audit", rest @ ..] => rasd::audit::command(rest),
         ["alerts"] => alerts(&mut out),
+        ["alerts", "quiet"] => quiet(&mut out),
         ["sources"] => sources(&mut out),
         ["status"] => status(&mut out),
         [] if io::stdin().is_terminal() && io::stdout().is_terminal() => {
@@ -363,17 +365,36 @@ fn exposed(out: &mut String) -> Done {
     Ok(())
 }
 
-fn alerts(out: &mut String) -> Done {
-    let dir = default_dir().ok_or("no home directory; set RASD_DIR")?;
-    let found = guard::findings(&dir)?;
+fn list(out: &mut String, found: &[guard::Finding], file: &str) {
     for f in found.iter().skip(found.len().saturating_sub(50)) {
         *out += &format!("{}  {:<18}{}\n", time::format(f.ts), f.check, f.text);
     }
     if found.len() > 50 {
-        *out += &format!("({} older ones are in {}/guard/findings)\n", found.len() - 50, dir.display());
+        *out += &format!("({} older ones are in {file})\n", found.len() - 50);
     }
+}
+
+fn quiet(out: &mut String) -> Done {
+    let dir = default_dir().ok_or("no home directory; set RASD_DIR")?;
+    let noted = guard::quiet(&dir)?;
+    list(out, &noted, &format!("{}/guard/quiet", dir.display()));
+    *out += match noted.is_empty() {
+        true => "Nothing noted yet.\n",
+        false => "\nAttacks do these things, but so does ordinary work. That is why none of them was an alert.\n",
+    };
+    Ok(())
+}
+
+fn alerts(out: &mut String) -> Done {
+    let dir = default_dir().ok_or("no home directory; set RASD_DIR")?;
+    let found = guard::findings(&dir)?;
+    list(out, &found, &format!("{}/guard/findings", dir.display()));
     if found.is_empty() {
         *out += "Nothing found by the checks below. That doesn't prove the system is clean.\n";
+    }
+    let noted = guard::quiet(&dir)?.len();
+    if noted > 0 {
+        *out += &format!("\n{noted} weaker signs were only noted. To see them: rasd alerts quiet\n");
     }
     if guard::unscanned(&dir) {
         *out += "What was here before Rasd counts as known. To see it: rasd audit\n";

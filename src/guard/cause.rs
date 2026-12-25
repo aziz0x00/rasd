@@ -31,6 +31,10 @@ pub struct Suspect {
     pub uid: Option<u32>,
     pub path: Option<String>,
     pub parent: Option<(i32, String)>,
+    /// Whether it was compiled here, by whoever started it.
+    pub built: bool,
+    /// The program in an odd place that it is, or that started it.
+    pub from: Option<String>,
 }
 
 impl Suspect {
@@ -40,7 +44,7 @@ impl Suspect {
 
     pub fn noted(s: &Start, path: Option<String>) -> Self {
         let start = Some(s.start / (1_000_000_000 / ticks_per_second().max(1)));
-        Suspect { pid: s.pid, start, uid: Some(s.uid), path, parent: Some((s.parent, s.parent_name.clone())) }
+        Suspect { pid: s.pid, start, uid: Some(s.uid), path, parent: Some((s.parent, s.parent_name.clone())), built: false, from: None }
     }
 }
 
@@ -242,7 +246,7 @@ mod tests {
 
         // It is gone, but the kernel noted it.
         let path = Some("/tmp/x/tool".to_string());
-        let gone = Suspect { pid, start: Some(cause.start), uid: Some(7), path, parent: Some((me, "me".into())) };
+        let gone = Suspect { pid, start: Some(cause.start), uid: Some(7), path, parent: Some((me, "me".into())), built: false, from: None };
         let left = Cause::read(&gone).unwrap();
         assert_eq!((&*left.name, left.uid, left.parents[0].pid), ("tool", Some(7), me));
         assert!(left.ended.is_some() && left.app.is_some());

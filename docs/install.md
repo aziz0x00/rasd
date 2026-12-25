@@ -28,7 +28,7 @@ sudo install -m 755 ~/.cargo/bin/rasd-setup /usr/local/bin/
 sudo cp contrib/rasd-setup@.service /etc/systemd/system/
 sudo systemctl enable --now rasd-setup@$USER
 
-# Names of connections
+# Names of connections. Needs systemd-resolved, and polkit 0.106 or later.
 sed "s/USER/$USER/" contrib/49-rasd.rules | sudo tee /etc/polkit-1/rules.d/49-rasd.rules >/dev/null
 ```
 

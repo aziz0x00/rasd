@@ -23,21 +23,25 @@ pub struct Wifi {
     pub lock: Lock,
 }
 
+/// A device that passes on what is sent to the internet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Gateway {
     pub device: String,
-    pub addr: Ipv4Addr,
+    pub addr: IpAddr,
     /// Which device answers for that address.
     pub mac: String,
-    /// How often this computer was disconnected or connected, to tell one connection from the next.
+    /// The network card, and how often it was disconnected or connected, to tell one connection
+    /// from the next.
     pub changes: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Network {
     pub wifi: Option<Wifi>,
-    /// Only over IPv4.
+    /// The one that is used first, over IPv4 if there is one.
     pub gateway: Option<Gateway>,
+    /// Others of the same network card, as for IPv6 or for a part of the internet.
+    pub others: Vec<Gateway>,
     pub dns: Vec<IpAddr>,
 }
 
@@ -50,41 +54,207 @@ impl Network {
             _ => None,
         }
     }
+
+    pub fn gateways(&self) -> impl Iterator<Item = &Gateway> {
+        self.gateway.iter().chain(&self.others)
+    }
+}
+
+/// Another computer nearby that this one had to do with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Neighbor {
+    pub card: u32,
+    pub addr: IpAddr,
+    /// Missing if nobody answers for the address.
+    pub mac: Option<String>,
+}
+
+#[cfg(test)]
+impl Neighbor {
+    pub fn for_test(addr: &str, mac: &str) -> Self {
+        Neighbor { card: 1, addr: addr.parse().unwrap(), mac: Some(mac.into()) }
+    }
 }
 
 pub fn now() -> Network {
-    let gateway = gateway();
+    look().0
+}
+
+/// The network, and the computers in it that the kernel knows of.
+pub fn look() -> (Network, Vec<Neighbor>) {
+    let near = neighbors().unwrap_or_default();
+    let mut gateways = gateways(&near);
+    let gateway = (!gateways.is_empty()).then(|| gateways.remove(0));
+    gateways.retain(|g| gateway.as_ref().is_some_and(|first| first.device == g.device));
     let wifi = gateway.as_ref().and_then(|g| wifi(&g.device).ok().flatten());
-    Network { dns: dns(), wifi, gateway }
+    (Network { dns: dns(), wifi, gateway, others: gateways }, near)
 }
 
-fn gateway() -> Option<Gateway> {
-    let real = |device: &str| Path::new("/sys/class/net").join(device).join("device").exists();
-    let (device, addr) = default_route(&fs::read_to_string("/proc/net/route").ok()?, real)?;
-    let mac = neighbor(&fs::read_to_string("/proc/net/arp").ok()?, addr, &device)?;
-    let changes = text(format!("/sys/class/net/{device}/carrier_changes"));
-    Some(Gateway { device, addr, mac, changes })
+/// Whether what goes out through this device leaves through a real network card, and not through a
+/// VPN or to a container. A bridge or a bond counts if a real card is part of it.
+fn is_real(device: &str) -> bool {
+    let dir = Path::new("/sys/class/net").join(device);
+    let parts = || fs::read_dir(&dir).into_iter().flatten().flatten();
+    dir.join("device").exists()
+        || parts().any(|e| e.file_name().to_str().and_then(|n| n.strip_prefix("lower_")).is_some_and(|d| d != device && is_real(d)))
 }
 
-/// The preferred way out through a real network card, and not through a VPN.
-fn default_route(table: &str, real: impl Fn(&str) -> bool) -> Option<(String, Ipv4Addr)> {
-    let routes = table.lines().skip(1).filter_map(|l| {
+/// A way out to the internet, or to a part of it.
+#[derive(Debug, PartialEq, Eq)]
+struct Route {
+    metric: u32,
+    device: String,
+    via: IpAddr,
+}
+
+/// Every device that something for the internet is sent to, the most used one first.
+fn gateways(near: &[Neighbor]) -> Vec<Gateway> {
+    let read = |path| fs::read_to_string(path).unwrap_or_default();
+    let mut routes = routes_4(&read("/proc/net/route"));
+    routes.sort_by_key(|r| r.metric);
+    let mut routes_6 = routes_6(&read("/proc/net/ipv6_route"));
+    routes_6.sort_by_key(|r| r.metric);
+    routes.append(&mut routes_6);
+    let mut out: Vec<Gateway> = Vec::new();
+    for r in routes.into_iter().filter(|r| is_real(&r.device)) {
+        let dir = Path::new("/sys/class/net").join(&r.device);
+        let card = text(dir.join("ifindex"));
+        let at = near.iter().find(|n| n.addr == r.via && n.card.to_string() == card);
+        let Some(mac) = at.and_then(|n| n.mac.clone()) else { continue };
+        if !out.iter().any(|g| g.device == r.device && g.addr == r.via) {
+            let changes = format!("{card} {}", text(dir.join("carrier_changes")));
+            out.push(Gateway { device: r.device, addr: r.via, mac, changes });
+        }
+    }
+    out
+}
+
+/// Whether a route leads to the internet, and not only to other networks of the same owner.
+/// `bits` is the size of the part of the address that has to match.
+pub fn is_far(to: IpAddr, bits: u32) -> bool {
+    match to {
+        // No private network is this large.
+        IpAddr::V4(_) if bits < 8 => true,
+        IpAddr::V4(a) => {
+            let shared = a.octets()[0] == 100 && a.octets()[1] & 0xc0 == 64;
+            !(a.is_private() || a.is_loopback() || a.is_link_local() || a.is_multicast() || shared)
+        }
+        IpAddr::V6(a) => bits < 3 || a.segments()[0] & 0xe000 == 0x2000,
+    }
+}
+
+fn routes_4(table: &str) -> Vec<Route> {
+    let read = |l: &str| {
         let f: Vec<&str> = l.split_whitespace().collect();
-        let gateway = u32::from_str_radix(f.get(2)?, 16).ok()?;
-        let metric: u32 = f.get(6)?.parse().ok()?;
-        let is_default = f[1] == "00000000" && f.get(7) == Some(&"00000000") && gateway != 0;
-        (is_default && real(f[0])).then(|| (metric, f[0].to_string(), Ipv4Addr::from(gateway.to_ne_bytes())))
-    });
-    routes.min_by_key(|r| r.0).map(|r| (r.1, r.2))
+        let number = |i: usize| u32::from_str_radix(f.get(i)?, 16).ok();
+        let addr = |i| Some(IpAddr::from(Ipv4Addr::from(number(i)?.to_ne_bytes())));
+        let via = addr(2).filter(|a| !a.is_unspecified())?;
+        let metric = f.get(6)?.parse().ok()?;
+        is_far(addr(1)?, number(7)?.count_ones()).then(|| Route { metric, device: f[0].into(), via })
+    };
+    table.lines().skip(1).filter_map(read).collect()
 }
 
-fn neighbor(table: &str, addr: Ipv4Addr, device: &str) -> Option<String> {
-    let addr = addr.to_string();
-    table.lines().skip(1).find_map(|l| {
+fn routes_6(table: &str) -> Vec<Route> {
+    const REJECT: u32 = 0x200;
+    let read = |l: &str| {
         let f: Vec<&str> = l.split_whitespace().collect();
-        let known = f.len() >= 6 && f[0] == addr && f[5] == device && f[3] != "00:00:00:00:00:00";
-        known.then(|| f[3].to_string())
-    })
+        let number = |i: usize| u32::from_str_radix(f.get(i)?, 16).ok();
+        let addr = |i: usize| Some(IpAddr::from(Ipv6Addr::from(u128::from_str_radix(f.get(i)?, 16).ok()?)));
+        let via = addr(4).filter(|a| !a.is_unspecified())?;
+        let far = is_far(addr(0)?, number(1)?) && number(8)? & REJECT == 0;
+        far.then_some(Route { metric: number(5)?, device: f.get(9)?.to_string(), via })
+    };
+    table.lines().filter_map(read).collect()
+}
+
+fn neighbors() -> io::Result<Vec<Neighbor>> {
+    const GET_NEIGHBORS: u16 = 30;
+    let mut out = Vec::new();
+    let ask = [0; 12];
+    Netlink::open(libc::NETLINK_ROUTE)?.ask(GET_NEIGHBORS, true, &ask, |b| out.extend(neighbor(b)))?;
+    Ok(out)
+}
+
+fn neighbor(b: &[u8]) -> Option<Neighbor> {
+    /// Asked for without an answer, now or before.
+    const MISSING: u16 = 0x01 | 0x20;
+    /// Those that never had to be asked for, such as groups of devices.
+    const FIXED: u16 = 0x40;
+    const ADDRESS: u16 = 1;
+    const MAC: u16 = 2;
+    let state = u16_at(b, 8)?;
+    let get = |kind| attrs(b.get(12..)?).find(|a| a.0 == kind).map(|a| a.1);
+    let addr = address(get(ADDRESS)?)?;
+    let mac = get(MAC).filter(|m| m.len() == 6 && state & MISSING == 0);
+    let mac = mac.map(|m| m.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":"));
+    (state & FIXED == 0).then_some(Neighbor { card: u32_at(b, 4)?, addr, mac })
+}
+
+fn address(b: &[u8]) -> Option<IpAddr> {
+    match b.len() {
+        4 => Some(<[u8; 4]>::try_from(b).ok()?.into()),
+        16 => Some(<[u8; 16]>::try_from(b).ok()?.into()),
+        _ => None,
+    }
+}
+
+/// Whether what is sent to this address goes through a VPN or stays on this computer.
+pub fn is_inside(addr: IpAddr) -> bool {
+    device_to(addr).ok().flatten().is_some_and(|d| !is_real(&d))
+}
+
+/// The device that the kernel would send something through.
+fn device_to(addr: IpAddr) -> io::Result<Option<String>> {
+    const GET_ROUTE: u16 = 26;
+    const TO: u16 = 1;
+    const DEVICE: u16 = 4;
+    let (family, bytes) = match addr {
+        IpAddr::V4(a) => (libc::AF_INET, a.octets().to_vec()),
+        IpAddr::V6(a) => (libc::AF_INET6, a.octets().to_vec()),
+    };
+    let mut ask = vec![0; 12];
+    ask[..2].copy_from_slice(&[family as u8, 8 * bytes.len() as u8]);
+    ask.extend(attr(TO, &bytes));
+    let mut card = None;
+    Netlink::open(libc::NETLINK_ROUTE)?.ask(GET_ROUTE, false, &ask, |b| {
+        card = attrs(b.get(12..).unwrap_or_default()).find(|a| a.0 == DEVICE).and_then(|a| u32_at(a.1, 0));
+    })?;
+    let Some(card) = card.map(|c| c.to_string()) else { return Ok(None) };
+    let mut all = fs::read_dir("/sys/class/net")?.flatten().filter_map(|e| e.file_name().into_string().ok());
+    Ok(all.find(|d| text(format!("/sys/class/net/{d}/ifindex")) == card))
+}
+
+/// How many connections this computer has refused since it started, without those that programs on
+/// it made or gave up themselves. It can also go down.
+pub fn refused() -> Option<i64> {
+    let sum = |path, group, names: &[&str]| {
+        let table = fs::read_to_string(path).ok()?;
+        let mut lines = table.lines().filter_map(|l| l.strip_prefix(group));
+        let (all, values) = (lines.next()?, lines.next()?);
+        let counts = all.split(' ').zip(values.split(' ')).filter(|c| names.contains(&c.0));
+        Some(counts.filter_map(|c| c.1.parse::<i64>().ok()).sum::<i64>())
+    };
+    let all = sum("/proc/net/snmp", "Tcp:", &["OutRsts"])?;
+    // A program that is refused by its own computer counts on both sides.
+    let own = sum("/proc/net/snmp", "Tcp:", &["AttemptFails"])?;
+    let ended = ["TCPAbortOnData", "TCPAbortOnClose", "TCPAbortOnMemory", "TCPAbortOnTimeout", "TCPAbortOnLinger"];
+    Some(all - own - sum("/proc/net/netstat", "TcpExt:", &ended)?)
+}
+
+/// How often this computer was told to send something through another device instead.
+pub fn redirects() -> u64 {
+    let count = |path, name: &str| -> Option<u64> {
+        let table = fs::read_to_string(path).ok()?;
+        table.lines().find_map(|l| l.strip_prefix(name))?.trim().parse().ok()
+    };
+    let four = || {
+        let table = fs::read_to_string("/proc/net/snmp").ok()?;
+        let mut lines = table.lines().filter_map(|l| l.strip_prefix("Icmp: "));
+        let at = lines.next()?.split(' ').position(|n| n == "InRedirects")?;
+        lines.next()?.split(' ').nth(at)?.parse::<u64>().ok()
+    };
+    four().unwrap_or(0) + count("/proc/net/snmp6", "Icmp6InRedirects").unwrap_or(0)
 }
 
 /// The servers that this computer asks for names, and not the helper on it that passes them on.
@@ -173,21 +343,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_the_router() {
+    fn finds_ways_out() {
         let table = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
-            tun0\t00000000\t0100000A\t0003\t0\t0\t50\t00000000\n\
-            wlan0\t00000000\t0164A8C0\t0003\t0\t0\t600\t00000000\n\
             eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\n\
+            eth0\t00000000\t4201A8C0\t0003\t0\t0\t0\t00000080\n\
+            eth0\t0000000A\t0201A8C0\t0003\t0\t0\t0\t000000FF\n\
             eth0\t0001A8C0\t00000000\t0001\t0\t0\t10\t00FFFFFF\n";
+        let route = |metric, via: &str| Route { metric, device: "eth0".into(), via: via.parse().unwrap() };
         // The kernel writes these numbers in the computer's own order.
         if cfg!(target_endian = "little") {
-            assert_eq!(default_route(table, |d| d != "tun0"), Some(("eth0".into(), Ipv4Addr::new(192, 168, 1, 1))));
+            assert_eq!(routes_4(table), [route(100, "192.168.1.1"), route(0, "192.168.1.66")]);
         }
-        let table = "IP address HW type Flags HW address Mask Device\n\
-            192.168.1.1 0x1 0x2 aa:bb:cc:dd:ee:ff * wlan0\n192.168.1.1 0x1 0x2 11:bb:cc:dd:ee:ff * eth0\n\
-            192.168.1.2 0x1 0x0 00:00:00:00:00:00 * eth0\n";
-        let of = |last| neighbor(table, Ipv4Addr::new(192, 168, 1, last), "eth0");
-        assert_eq!((of(1).as_deref(), of(2)), (Some("11:bb:cc:dd:ee:ff"), None));
+        let line = |to: &str, bits: &str, via: &str| {
+            let hex = |a: &str| format!("{:032x}", u128::from(a.parse::<Ipv6Addr>().unwrap()));
+            format!("{} {bits} {} 00 {} 00000400 00000001 00000000 00000003     eth0\n", hex(to), hex("::"), hex(via))
+        };
+        let table = [line("::", "00", "fe80::1"), line("2001:db8::", "40", "::"), line("fd00::", "40", "fe80::2")].concat();
+        assert_eq!(routes_6(&table), [route(1024, "fe80::1")]);
+    }
+
+    #[test]
+    fn reads_neighbors() {
+        let entry = |state: u16, mac: &[u8]| {
+            let head = [&[2, 0, 0, 0][..], &3u32.to_ne_bytes(), &state.to_ne_bytes(), &[0, 1]].concat();
+            neighbor(&[head, attr(1, &[10, 0, 0, 1]), attr(2, mac)].concat())
+        };
+        let of = |mac: Option<&str>| Some(Neighbor { card: 3, addr: "10.0.0.1".parse().unwrap(), mac: mac.map(String::from) });
+        assert_eq!(entry(2, &[0xaa, 1, 2, 3, 4, 5]), of(Some("aa:01:02:03:04:05")));
+        assert_eq!((entry(0x20, &[0; 6]), entry(0x40, &[0; 6])), (of(None), None));
+        assert_eq!(neighbor(&[1, 2, 3]), None);
     }
 
     #[test]

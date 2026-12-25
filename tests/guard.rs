@@ -303,14 +303,13 @@ fn sees_programs_too_short_to_catch() {
     let kernel = s.dir.join("kernel");
     assert_eq!(rasd::kernel::start(&kernel, 0).unwrap(), Vec::<String>::new());
     s.start();
-    let program = s.dir.join("home/.xcache/short");
-    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    let program = s.dir.join("home/.short");
     fs::copy("/bin/true", &program).unwrap();
     for _ in 0..20 {
         // It only has to start. What it does then doesn't matter.
         Command::new(&program).status().unwrap();
     }
-    s.wait_for("short was started from a hidden folder");
+    s.wait_for(".short is a hidden file");
     let status = guard::status(&s.dir).unwrap();
     assert!(status.iter().any(|(c, r)| c == "Programs" && r.starts_with("all users")), "{status:?}");
     s.end();
@@ -329,11 +328,17 @@ fn tells_of_what_arrives() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let user = fs::metadata(&s.dir).map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap();
     s.write(&format!("vet/{user}"), &format!("{now}\tstopped bash before it ran the script from https://a.example/x: test\n"));
-    let mut child = Command::new("sleep").arg("20").current_dir(s.dir.join("home/p")).spawn().unwrap();
+    // A program that works in the project makes the guard look at it, but also the user's own one.
+    let child = (!is_watched()).then(|| Command::new("sleep").arg("20").current_dir(s.dir.join("home/p")).spawn().unwrap());
     s.wait_for("stopped bash before it ran the script from https://a.example/x");
-    s.wait_for("p: opening it in VS Code starts `node setup.js`");
-    child.kill().unwrap();
-    child.wait().unwrap();
+    match child {
+        Some(mut child) => {
+            s.wait_for("p: opening it in VS Code starts `node setup.js`");
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        None => eprintln!("the project was skipped, because the running recorder would warn. Stop it to test that"),
+    }
     // The home folder is looked at every ten seconds.
     sleep(Duration::from_secs(5));
     s.wait_for("Claude Code now starts `not-real x`");

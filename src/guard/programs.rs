@@ -1,6 +1,7 @@
 //! Looks at programs as they start, at processes that are hidden, and at kernel modules.
 
 use super::Guard;
+use super::built::Family;
 use super::startup::Owned;
 use super::starts::Start;
 use std::collections::{HashMap, HashSet};
@@ -31,6 +32,10 @@ const USUAL_HIDDEN: &[&str] = &[
 
 const TEMPORARY: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/"];
 
+const TEMPORARY_FOLDER: &str = "was started from a folder for temporary files";
+const HIDDEN_FOLDER: &str = "was started from a hidden folder";
+const DELETED: &str = "deleted its own file as it started";
+
 /// Why a program shouldn't be running from where it is.
 pub fn oddity(path: &str) -> Option<&'static str> {
     let (path, deleted) = match path.strip_suffix(" (deleted)") {
@@ -41,8 +46,11 @@ pub fn oddity(path: &str) -> Option<&'static str> {
         // Container runtimes copy themselves into memory, to protect the original.
         return (!name.starts_with("runc_cloned")).then_some("was started from memory, without a file");
     }
-    if TEMPORARY.iter().any(|t| path.starts_with(t)) {
-        return (!is_appimage(path)).then_some("was started from a folder for temporary files");
+    if let Some(rest) = TEMPORARY.iter().find_map(|t| path.strip_prefix(t)) {
+        if is_appimage(path) {
+            return None;
+        }
+        return Some(hidden_twice(rest).or(deleted.then_some(DELETED)).unwrap_or(TEMPORARY_FOLDER));
     }
     if path.starts_with("/nix/store/") || path.starts_with("/gnu/store/") {
         return None;
@@ -57,9 +65,30 @@ pub fn oddity(path: &str) -> Option<&'static str> {
     let home = path.starts_with("/home/") || path.starts_with("/root/") || !path.starts_with('/');
     let usual = |p: &str| USUAL_HIDDEN.contains(&p) || p.starts_with(".venv");
     if parts.any(|p| hidden(p) && !(usual(p) && (home || !in_system(path)))) {
-        return Some("was started from a hidden folder");
+        return Some(if deleted { DELETED } else { HIDDEN_FOLDER });
     }
-    deleted.then_some("deleted its own file as it started")
+    deleted.then_some(DELETED)
+}
+
+/// Whether something that is already in a folder for temporary files also hides there. Tools make
+/// folders and files such as `.tmpAb12Cd`, and those of a project are hidden inside of it.
+fn hidden_twice(rest: &str) -> Option<&'static str> {
+    let random = |p: &str| p.strip_prefix(".tmp").is_some_and(|r| r.len() == 6 && r.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    let hides = |(i, p): (usize, &&str)| {
+        p.starts_with('.') && *p != "." && *p != ".." && !random(p) && (i == 0 || !USUAL_HIDDEN.contains(p) && !p.starts_with(".venv"))
+    };
+    let at = parts.iter().enumerate().position(hides)?;
+    Some(if at + 1 == parts.len() { "is a hidden file" } else { HIDDEN_FOLDER })
+}
+
+/// Whether a place is one that ordinary work uses as well, so that it means little by itself.
+fn means_little(path: &str, why: &str) -> bool {
+    match why {
+        TEMPORARY_FOLDER => true,
+        HIDDEN_FOLDER => !in_system(path) && !TEMPORARY.iter().any(|t| path.starts_with(t)),
+        _ => false,
+    }
 }
 
 fn in_system(path: &str) -> bool {
@@ -103,7 +132,7 @@ pub fn is_build(path: &str, parent: Option<&str>, parent_name: &str) -> bool {
 
 /// Whether `makepkg` runs this as a part of a build. It can be told to build in `/tmp`. Its
 /// scripts are checked before that.
-fn is_package_build(path: &str, mut pid: i32) -> bool {
+pub(crate) fn is_package_build(path: &str, mut pid: i32) -> bool {
     for _ in 0..16 {
         if pid <= 1 {
             break;
@@ -130,23 +159,55 @@ pub fn without_numbers(path: &str) -> String {
     out
 }
 
-/// Reports a program that runs from an odd place, once per place. In folders for temporary files
+/// Who started a program.
+pub struct Starter<'a> {
+    pub uid: Option<u32>,
+    pub parent: Option<i32>,
+    pub name: &'a str,
+    pub family: &'a dyn Fn() -> Family,
+}
+
+/// Looks at a program that runs from an odd place, once per place. In folders for temporary files
 /// the place is often random, so there it is once per name and parent.
-pub fn check_start(g: &mut Guard, path: &str, parent: Option<i32>, parent_name: &str) {
+///
+/// Much of ordinary work does that too, so a folder for temporary files or a hidden one is only
+/// noted. It is reported if another sign comes with it: the program runs as root, an installer
+/// started it, or it goes on the network, which `connect` looks at.
+pub fn check_start(g: &mut Guard, path: &str, by: &Starter) {
     let Some(why) = oddity(path) else { return };
     let shown = path.strip_suffix(" (deleted)").unwrap_or(path);
-    let build = is_build(shown, parent.and_then(exe).as_deref(), parent_name)
-        || shown.starts_with("/tmp/") && parent.is_some_and(|p| is_package_build(shown, p));
+    let build = is_build(shown, by.parent.and_then(exe).as_deref(), by.name)
+        || shown.starts_with("/tmp/") && by.parent.is_some_and(|p| is_package_build(shown, p));
     if g.allowed(shown) || build {
         return;
     }
-    let place = match TEMPORARY.iter().find(|t| shown.starts_with(*t)) {
-        Some(t) => format!("{t}…/{} by {parent_name}", shown.rsplit('/').next().unwrap_or("")),
-        None if shown.starts_with("/memfd:") => format!("{shown} by {parent_name}"),
+    let mut place = match TEMPORARY.iter().find(|t| shown.starts_with(*t)) {
+        Some(t) => format!("{t}…/{} by {}", shown.rsplit('/').next().unwrap_or(""), by.name),
+        None if shown.starts_with("/memfd:") => format!("{shown} by {}", by.name),
         None => shown.to_string(),
     };
-    let by = if parent_name.is_empty() { String::new() } else { format!(", started by {parent_name}") };
-    g.report(STARTS, &without_numbers(&place), format!("{shown} {why}{by}"));
+    let mut starter = if by.name.is_empty() { String::new() } else { format!(", started by {}", by.name) };
+    let family = (by.family)();
+    let mut weak = means_little(shown, why) && g.sees_connections;
+    if let Some(installer) = family.installer() {
+        weak = false;
+        place += " installing";
+        if installer != by.name {
+            starter += &format!(" under {installer}");
+        }
+    }
+    if by.uid == Some(0) {
+        weak = false;
+        place += " as root";
+        starter += " as root";
+    }
+    let (key, text) = (without_numbers(&place), format!("{shown} {why}{starter}"));
+    match weak {
+        true => g.note(STARTS, &key, text),
+        // The same place can be odd in more than one way.
+        false if means_little(shown, why) => g.report(STARTS, &key, text),
+        false => g.report(STARTS, &format!("{key} {why}"), text),
+    };
 }
 
 /// Stands for a folder for temporary files that is known to be one, but not which.
@@ -180,48 +241,55 @@ pub fn noted_path(path: &str) -> Option<String> {
     Some(if absolute { format!("/{}", parts.join("/")) } else { parts.join("/") })
 }
 
-/// Checks a program that the kernel noted. It may have ended long ago.
-pub fn check_noted(g: &mut Guard, s: &Start) {
+/// Checks a program that the kernel noted. It may have ended long ago. Returns its path, as well as
+/// that can be told.
+pub fn check_noted(g: &mut Guard, s: &Start, family: &dyn Fn() -> Family) -> Option<String> {
     const FUSE: u64 = 0x6573_5546;
     const TMPFS: u64 = 0x0102_1994;
     let path = noted_path(&s.path);
     // By far the most, and nothing about them is odd.
     if path.as_ref().is_some_and(|p| p.starts_with("/usr/") && oddity(p).is_none()) {
-        return;
+        return path;
     }
-    let mut warn = |path: &str| check_start(g, path, Some(s.parent), &s.parent_name);
     let now = exe(s.pid).filter(|_| is_same(s.pid, s.start));
     // After an update, the file of a running program is gone, and the copies it starts of itself
     // have none either.
     let copy = now.is_some() && now == exe(s.parent);
-    match path {
+    let found = match path {
         None => {
             let runtimes = ["runc", "crun", "containerd", "dockerd", "podman", "conmon", "youki"];
             // Container runtimes run a copy of themselves from memory.
             let runtime = runtimes.iter().any(|r| s.parent_name.starts_with(r));
-            match &now {
-                Some(exe) if !copy => warn(exe),
-                None if s.deleted && !s.parent_deleted && !runtime => warn("/memfd:unknown"),
-                _ => {}
+            match now {
+                Some(exe) if !copy => exe,
+                None if s.deleted && !s.parent_deleted && !runtime => "/memfd:unknown".into(),
+                _ => return None,
             }
         }
         Some(path) if path.starts_with('/') => {
             if s.file_system == FUSE && path.starts_with("/tmp/.mount_") {
-                return;
+                return Some(path);
             }
-            warn(&path);
+            path
         }
         Some(path) => {
-            let there = now.as_deref().filter(|e| oddity(e).is_some() && !copy);
+            // It started where its parent is, most often.
+            let near = || {
+                let near = fs::canonicalize(fs::read_link(format!("/proc/{}/cwd", s.parent)).ok()?.join(&path)).ok()?;
+                near.is_file().then(|| near.to_string_lossy().into_owned())
+            };
+            let there = now.filter(|_| !copy).filter(|e| Path::new(e).ends_with(&path) || oddity(e).is_some()).or_else(near);
             // Where it was is lost. But only folders for temporary files are kept in memory.
             let temporary = s.file_system == TMPFS || s.folder == TMPFS && !path.starts_with("..");
             match there {
-                Some(exe) => warn(exe),
-                None if temporary => warn(&format!("{LOST}{path}")),
-                None => warn(&path),
+                Some(exe) if !temporary || oddity(&exe).is_some() => exe,
+                _ if temporary => format!("{LOST}{path}"),
+                _ => path,
             }
         }
-    }
+    };
+    check_start(g, &found, &Starter { uid: Some(s.uid), parent: Some(s.parent), name: &s.parent_name, family });
+    Some(found).filter(|p| p.starts_with('/'))
 }
 
 /// The number of the group of processes that a process can see, if it may be known.
@@ -328,6 +396,10 @@ fn status(pid: i32, key: &str) -> io::Result<Option<String>> {
 
 pub fn parent(pid: i32) -> Option<i32> {
     status(pid, "PPid").ok()??.parse().ok()
+}
+
+pub fn uid(pid: i32) -> Option<u32> {
+    status(pid, "Uid").ok()??.split_whitespace().nth(1)?.parse().ok()
 }
 
 pub fn name(pid: i32) -> String {
@@ -570,8 +642,8 @@ mod tests {
         };
         let check = |s: Start| {
             let mut g = Guard::for_test("noted");
-            check_noted(&mut g, &s);
-            g.found().pop().unwrap_or_default()
+            check_noted(&mut g, &s, &Family::default);
+            [g.found(), g.noted()].concat().pop().unwrap_or_default()
         };
         for path in ["/tmp/x", "//tmp/x", "/usr/../tmp/./x", "/proc/self/root/tmp/x"] {
             assert!(check(start(path)).starts_with("/tmp/x was started from a folder for temporary"), "{path}");
@@ -600,9 +672,40 @@ mod tests {
         }
         // One harmless program doesn't silence the next.
         let mut g = Guard::for_test("noted-twice");
-        check_noted(&mut g, &memory);
-        check_noted(&mut g, &memory.clone().by("evil"));
+        check_noted(&mut g, &memory, &Family::default);
+        check_noted(&mut g, &memory.clone().by("evil"), &Family::default);
         assert_eq!(g.found().len(), 2);
+    }
+
+    /// What ordinary work does as well is only noted, unless something else comes with it.
+    #[test]
+    fn weighs_signs() {
+        let look = |path: &str, uid, parents: &[&str], sees| {
+            let mut g = Guard::for_test("weighs");
+            g.sees_connections = sees;
+            let family = || Family::by(parents);
+            check_start(&mut g, path, &Starter { uid: Some(uid), parent: None, name: parents[0], family: &family });
+            (g.found().len(), g.noted().len())
+        };
+        let (shell, npm) = (&["zsh", "claude"][..], &["sh", "npm install", "zsh"][..]);
+        for path in ["/tmp/x", "/dev/shm/app/bin/x", "/home/a/.x/y", "/tmp/.tmpAb12Cd/x", "/tmp/a/.git/hooks/x"] {
+            assert_eq!(look(path, 1000, shell, true), (0, 1), "{path}");
+            assert_eq!(look(path, 0, shell, true), (1, 0), "{path} as root");
+            assert_eq!(look(path, 1000, npm, true), (1, 0), "{path} by an installer");
+            assert_eq!(look(path, 1000, shell, false), (1, 0), "{path} without connections");
+        }
+        for path in [
+            "/memfd:x (deleted)", "/tmp/.x", "/tmp/.x/y", "/tmp/.config/y", "/tmp/a/.x/y", "/dev/shm/.tmpx/y", "/home/a/.y", "/tmp/x (deleted)",
+            "/home/a/x (deleted)", "/home/a/.x/y (deleted)", "/usr/lib/.x/y", "/var/lib/.config/x",
+        ] {
+            assert_eq!(look(path, 1000, shell, true), (1, 0), "{path}");
+        }
+        // What was noted is told once root runs it.
+        let mut g = Guard::for_test("weighs-later");
+        for uid in [1000, 1000, 0, 0] {
+            check_start(&mut g, "/tmp/x", &Starter { uid: Some(uid), parent: None, name: "sh", family: &Family::default });
+        }
+        assert_eq!((g.found().len(), g.noted().len()), (1, 1));
     }
 
     impl Start {

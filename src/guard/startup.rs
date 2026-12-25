@@ -264,7 +264,11 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
                 if let Some(program) = started_by(path) {
                     text += &format!(", which starts {program}");
                 }
-                if !g.report_again(CHECK, text) {
+                let told = match is_ours(path) {
+                    true => g.note(CHECK, &format!("{name} {print}"), text),
+                    false => g.report_again(CHECK, text),
+                };
+                if !told {
                     continue;
                 }
                 if let Ok(real) = fs::canonicalize(path) {
@@ -317,6 +321,18 @@ fn switches_on_reported(g: &mut Guard, path: &Path) -> bool {
     folder.is_some_and(|e| e == "wants" || e == "requires")
         && path.is_symlink()
         && fs::canonicalize(path).is_ok_and(|unit| g.reported_units.contains_key(&unit))
+}
+
+/// Whether this is one of Rasd's own services, to the letter, or a link to one. A name alone would
+/// be easy to borrow.
+fn is_ours(path: &Path) -> bool {
+    let units = [
+        include_str!("../../contrib/rasd-recorder.service"),
+        include_str!("../../contrib/rasd-setup@.service"),
+        include_str!("../../contrib/rasd-vet.service"),
+    ];
+    let text = fs::canonicalize(path).ok().and_then(|p| read(&p));
+    text.is_some_and(|t| units.iter().any(|u| u.as_bytes() == t))
 }
 
 /// Whether an installed package put this file here, with exactly this content.
@@ -414,6 +430,27 @@ pub fn started_by(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_its_own_services() {
+        let mut g = Guard::for_test("ours");
+        let dir = g.log.dir().parent().unwrap().join("units");
+        fs::create_dir_all(dir.join("default.target.wants")).unwrap();
+        let place = Place { path: dir.clone(), what: "service of yours" };
+        check(&mut g, &place, false);
+        let ours = include_str!("../../contrib/rasd-recorder.service");
+        fs::write(dir.join("rasd-recorder.service"), ours).unwrap();
+        check(&mut g, &place, false);
+        g.reported_units.clear();
+        std::os::unix::fs::symlink("../rasd-recorder.service", dir.join("default.target.wants/rasd-recorder.service")).unwrap();
+        check(&mut g, &place, false);
+        assert!(g.found().is_empty());
+        assert_eq!(crate::guard::quiet(dir.parent().unwrap()).unwrap().len(), 2);
+        fs::write(dir.join("rasd-recorder.service"), ours.replace(".cargo/bin/rasd-recorder", ".x")).unwrap();
+        check(&mut g, &place, false);
+        assert!(g.found()[0].contains("which starts %h/.x"));
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
 
     #[test]
     fn notices_a_place_that_appears() {

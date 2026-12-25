@@ -478,14 +478,15 @@ fn ssh(s: &System, out: &mut Vec<Weak>) {
 }
 
 /// Whether others than the owner can read a file, with every folder on the way letting them.
-fn others_can_read(people: &People, path: &Path) -> bool {
+/// Folders above the root, which only tests have, don't count.
+fn others_can_read(s: &System, people: &People, path: &Path) -> bool {
     let Ok(m) = fs::metadata(path) else { return false };
     let shared = |gid: u32, uid: u32| {
         let owner = people.accounts.iter().find(|a| a.uid == uid).map(|a| &a.name);
         people.groups.iter().find(|g| g.1 == gid).is_some_and(|g| g.2.iter().any(|n| Some(n) != owner && n != "root"))
     };
     let lets = |m: &fs::Metadata, bit: u32| m.mode() & bit != 0 || m.mode() & (bit << 3) != 0 && shared(m.gid(), m.uid());
-    m.is_file() && lets(&m, 0o004) && path.ancestors().skip(1).all(|d| fs::metadata(d).is_ok_and(|m| lets(&m, 0o001)))
+    m.is_file() && lets(&m, 0o004) && path.ancestors().skip(1).take_while(|d| Some(*d) != s.root.parent()).all(|d| fs::metadata(d).is_ok_and(|m| lets(&m, 0o001)))
 }
 
 /// Whether a file is a private key. Only its first line is read.
@@ -500,7 +501,7 @@ fn keys(s: &System, out: &mut Vec<Weak>) {
     let people = People::read(s);
     for pattern in KEYS {
         for path in expand(&s.home, pattern) {
-            if !others_can_read(&people, &path) || pattern.starts_with(".ssh") && !is_private_key(&path) {
+            if !others_can_read(s, &people, &path) || pattern.starts_with(".ssh") && !is_private_key(&path) {
                 continue;
             }
             out.push(Weak {
@@ -864,7 +865,6 @@ mod tests {
         rights(&key, 0o644);
         assert!(f.found(keys).is_empty());
         rights(&f.0.home, 0o755);
-        rights(f.0.root.parent().unwrap(), 0o755);
         rights(&f.0.home.join(".ssh"), 0o755);
         assert_eq!(f.found(keys), [format!("readable {}", key.display())]);
         rights(&key, 0o600);

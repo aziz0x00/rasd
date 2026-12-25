@@ -372,6 +372,10 @@ impl Place {
                 usual: false,
                 state: match () {
                     _ if !Path::new(RESOLVED).exists() => State::Missing("It needs systemd-resolved, which isn't running".into()),
+                    // Older ones don't have the folder, and read no rules like this one.
+                    _ if Path::new(RULE).parent().is_some_and(|d| matches!(d.try_exists(), Ok(false))) => {
+                        State::Missing("It needs polkit 0.106 or later, which isn't installed".into())
+                    }
                     _ if succeeds(&check) => State::On,
                     _ => State::Off,
                 },

@@ -1,22 +1,19 @@
-//! Tells when a new way into this computer opens: a port, a tunnel, a paired Bluetooth device, a
-//! network that isn't what it was, or something plugged in.
+//! Tells when a new way into this computer opens: a port, a tunnel, a paired Bluetooth device, or
+//! something plugged in.
 
 use super::Guard;
 use super::cause::Suspect;
 use super::programs::without_numbers;
 use crate::time;
 use crate::ways::bluetooth::{self, Device};
-use crate::ways::network::{self, Lock, Network};
 use crate::ways::ports::{self, Owner, Owners, Port, Reach};
 use crate::ways::tunnels::{Tunnel, Tunnels};
 use crate::ways::usb;
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 pub const PORTS: &str = "Open ports";
 pub const BLUETOOTH: &str = "Bluetooth";
-pub const NETWORK: &str = "Network";
 pub const USB: &str = "USB devices";
 
 /// Seconds between looks at everything but USB.
@@ -27,12 +24,6 @@ const PAIRED_EVERY: f64 = 60.0;
 const VISIBLE: f64 = 300.0;
 /// Looks at a new USB device, one each second, until it is known what the kernel made of it.
 const USB_LOOKS: u8 = 10;
-/// Seconds before the same takeover of a router's address is told again.
-const MOVED_EVERY: i64 = 3600;
-/// Seconds during which what a new network brings is remembered, because it doesn't come at once.
-const SETTLING: i64 = 120;
-/// A network with this many routers is in many places, as those of cafés and universities are.
-const MANY: usize = 3;
 
 #[derive(Default)]
 pub struct Ways {
@@ -43,7 +34,6 @@ pub struct Ways {
     links: Vec<String>,
     next_paired: f64,
     visible_since: Option<f64>,
-    network: Network,
     /// What is plugged in, how often it was looked at, and how it looked while it was new.
     usb: HashMap<(PathBuf, String), (u8, Option<usb::Device>)>,
 }
@@ -57,7 +47,7 @@ struct Open {
 
 /// A name or path without what is another after each start or build: numbers, hashes, and the
 /// folder that an AppImage runs from.
-fn steady(text: &str) -> String {
+pub fn steady(text: &str) -> String {
     const HASH: usize = 8;
     let text = match text.strip_prefix("/tmp/.mount_") {
         Some(rest) => rest.split_once('/').map_or("", |r| r.1),
@@ -92,15 +82,6 @@ impl Ways {
     pub fn look(&mut self, g: &mut Guard) {
         self.look_at_ports(g);
         self.look_at_bluetooth(g);
-        let now = network::now();
-        // A connection is made step by step, so only what stays is looked at.
-        if now == self.network {
-            check_network(g, &now, None);
-        } else {
-            let before = std::mem::replace(&mut self.network, now);
-            check_network(g, &self.network, Some(&before));
-        }
-        g.log.status(NETWORK, "Wi-Fi encryption, DNS servers, IPv4 gateway".into());
     }
 
     fn look_at_ports(&mut self, g: &mut Guard) {
@@ -265,94 +246,9 @@ fn check_paired(g: &mut Guard, adapters: &[String], devices: &[Device]) {
     }
 }
 
-/// `before` is what the last look saw, if that was something else.
-fn check_network(g: &mut Guard, now: &Network, before: Option<&Network>) {
-    let Some(name) = now.name() else { return };
-    let place = name.strip_prefix("Wi-Fi ").unwrap_or("wired network").to_string();
-    // The same connection, but another device answers for the router's address.
-    if let (Some(old), Some(new)) = (before.and_then(|b| b.gateway.as_ref()), &now.gateway)
-        && (&old.device, old.addr, &old.changes) == (&new.device, new.addr, &new.changes)
-        && old.mac != new.mac
-    {
-        let last = |g: &Guard, mac: &str| g.log.memory.get("moved", &format!("{name} {mac}")).and_then(|t| t.parse::<i64>().ok());
-        // When the right one answers again, that is no news.
-        if last(g, &old.mac).is_none() && last(g, &new.mac).is_none_or(|t| (time::now() - t).abs() >= MOVED_EVERY) {
-            let text = format!("{place}: gateway {} moved from {} to {} while connected", new.addr, old.mac, new.mac);
-            if g.report_again(NETWORK, text) {
-                g.log.memory.set("moved", &format!("{name} {}", new.mac), &time::now().to_string());
-            }
-        }
-        remember_gateway(g, &name, &new.mac);
-    }
-    if before.is_some() {
-        return;
-    }
-    let first = g.first_look("network");
-    if let Some(wifi) = &now.wifi
-        && wifi.lock != Lock::Good
-    {
-        let how = if wifi.lock == Lock::Open { "no encryption" } else { "WEP, which is broken" };
-        if first {
-            g.log.memory.set_reported(&format!("{NETWORK} open {name}"), time::now());
-        } else {
-            g.report(NETWORK, &format!("open {name}"), format!("{place}: Wi-Fi with {how}"));
-        }
-    }
-    let since = g.log.memory.get("network", &name).and_then(|t| t.parse::<i64>().ok());
-    if since.is_none() {
-        g.log.memory.set("network", &name, &time::now().to_string());
-    }
-    let settling = since.is_none_or(|t| (time::now() - t).abs() < SETTLING);
-    if let Some(gateway) = &now.gateway {
-        let known: Vec<String> = known_gateways(g, &name);
-        if !known.contains(&gateway.mac) {
-            let told = settling || known.is_empty() || known.len() >= MANY || {
-                let text = format!("{place}: new gateway {} with address {}, before {}", gateway.mac, gateway.addr, known.join(", "));
-                g.report_again(NETWORK, text)
-            };
-            if told {
-                remember_gateway(g, &name, &gateway.mac);
-            }
-        }
-    }
-    let prefixes = network::own_prefixes();
-    for server in &now.dns {
-        let server = match server {
-            // Providers hand out new addresses all the time, and the router has one of them.
-            IpAddr::V6(a) if a.octets().first_chunk().is_some_and(|p| prefixes.contains(p)) => continue,
-            // A phone that shares its connection has another address each time.
-            a if now.gateway.as_ref().is_some_and(|g| *a == g.addr) => continue,
-            a => a.to_string(),
-        };
-        let key = format!("{name} {server}");
-        if g.log.memory.get("dns", &key).is_some() {
-            continue;
-        }
-        // One that was told of in one network is no news in the next, as with those of a VPN.
-        let told = settling || g.report(NETWORK, &format!("dns {server}"), format!("{place}: new DNS server {server}"));
-        if told {
-            g.log.memory.set("dns", &key, "yes");
-        }
-    }
-}
-
-fn known_gateways(g: &Guard, name: &str) -> Vec<String> {
-    let known = g.log.memory.get("gateway", name).unwrap_or_default();
-    known.split(' ').filter(|m| !m.is_empty()).map(String::from).collect()
-}
-
-fn remember_gateway(g: &mut Guard, name: &str, mac: &str) {
-    let mut known = known_gateways(g, name);
-    if known.len() < MANY && !known.iter().any(|m| m == mac) {
-        known.push(mac.to_string());
-        g.log.memory.set("gateway", name, &known.join(" "));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ways::network::{Gateway, Wifi};
     use std::fs;
 
     fn done(g: Guard) {
@@ -385,40 +281,6 @@ mod tests {
             assert_eq!(steady(a), steady(b));
         }
         assert_ne!(steady("/usr/bin/a"), steady("/usr/bin/b"));
-    }
-
-    #[test]
-    fn tells_of_strange_networks() {
-        let mut g = Guard::for_test("networks");
-        let net = |wifi: &str, lock, mac: &str, changes: &str, dns: &str| Network {
-            wifi: Some(Wifi { name: wifi.into(), lock }),
-            gateway: Some(Gateway { device: "wlan0".into(), addr: "10.0.0.1".parse().unwrap(), mac: mac.into(), changes: changes.into() }),
-            dns: dns.split(' ').map(|d| d.parse().unwrap()).collect(),
-        };
-        let home = net("home", Lock::Good, "aa", "1", "10.0.0.1 1.1.1.1");
-        check_network(&mut g, &home, None);
-        // Long known by now.
-        g.log.memory.set("network", "Wi-Fi home", "5");
-        check_network(&mut g, &home, None);
-        assert_eq!(g.found(), [""; 0]);
-        let spoofed = net("home", Lock::Good, "bb", "1", "10.0.0.1 1.1.1.1");
-        check_network(&mut g, &spoofed, Some(&home));
-        check_network(&mut g, &spoofed, None);
-        // The router and the other device take turns.
-        check_network(&mut g, &home, Some(&spoofed));
-        check_network(&mut g, &spoofed, Some(&home));
-        assert_eq!(g.found(), ["home: gateway 10.0.0.1 moved from aa to bb while connected"]);
-        check_network(&mut g, &net("home", Lock::Good, "cc", "3", "6.6.6.6"), None);
-        check_network(&mut g, &net("cafe", Lock::Open, "dd", "5", "9.9.9.9"), None);
-        check_network(&mut g, &net("cafe", Lock::Open, "dd", "5", "9.9.9.9"), None);
-        // By now it is known to be in many places.
-        check_network(&mut g, &net("home", Lock::Good, "ee", "7", "1.1.1.1"), None);
-        assert_eq!(g.found()[1..], [
-            "home: new gateway cc with address 10.0.0.1, before aa, bb",
-            "home: new DNS server 6.6.6.6",
-            "cafe: Wi-Fi with no encryption",
-        ]);
-        done(g);
     }
 
     #[test]

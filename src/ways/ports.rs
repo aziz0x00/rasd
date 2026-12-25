@@ -41,6 +41,8 @@ pub struct Port {
     pub reach: Reach,
     /// Whether the number is one of those that the kernel picks, so that it is another each time.
     pub picked: bool,
+    /// The other side, of a connection that waits for its answer.
+    pub peer: IpAddr,
     socket: u64,
     /// Zero if the kernel didn't say.
     cgroup: u64,
@@ -59,6 +61,8 @@ pub struct Owner {
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const CGROUP_ID: u16 = 21;
 const LISTENING: u32 = 1 << 10;
+/// Waiting for the other side's first answer.
+const ASKING: u32 = 1 << 2;
 /// What the kernel calls a UDP socket that isn't tied to one other side.
 const UNCONNECTED: u32 = 1 << 7;
 const LOOPBACK: u32 = 1;
@@ -89,6 +93,16 @@ pub fn open() -> io::Result<Vec<Port>> {
     Ok(out)
 }
 
+/// The connections to other computers that got no answer yet, by the port on this side.
+pub fn unanswered() -> io::Result<Vec<Port>> {
+    let mut ask = vec![libc::AF_INET as u8, libc::IPPROTO_TCP as u8, 0, 0];
+    ask.extend(ASKING.to_ne_bytes());
+    ask.extend([0; 48]);
+    let mut out = Vec::new();
+    Netlink::open(libc::NETLINK_SOCK_DIAG)?.ask(SOCK_DIAG_BY_FAMILY, true, &ask, |b| out.extend(read(b, true, (0, 0))))?;
+    Ok(out)
+}
+
 fn read(b: &[u8], tcp: bool, range: (u16, u16)) -> Option<Port> {
     let port = u16::from_be_bytes(*b.get(4..)?.first_chunk()?);
     let addr = b.get(8..)?.first_chunk::<16>()?;
@@ -96,13 +110,18 @@ fn read(b: &[u8], tcp: bool, range: (u16, u16)) -> Option<Port> {
         libc::AF_INET => IpAddr::from(Ipv4Addr::from(*addr.first_chunk()?)),
         _ => Ipv6Addr::from(*addr).to_canonical(),
     };
+    let peer = b.get(24..)?.first_chunk::<16>()?;
+    let peer = match b[0] as i32 {
+        libc::AF_INET => IpAddr::from(Ipv4Addr::from(*peer.first_chunk()?)),
+        _ => Ipv6Addr::from(*peer).to_canonical(),
+    };
     let device = u32_at(b, 40)?;
     let socket = u32_at(b, 68)?.into();
     let cgroup = attrs(b.get(72..)?).find(|a| a.0 == CGROUP_ID);
     let cgroup = cgroup.and_then(|a| Some(u64::from_ne_bytes(*a.1.first_chunk()?))).unwrap_or(0);
     let picked = (range.0..=range.1).contains(&port);
     let reach = reach(tcp, addr, port, device, picked);
-    (port != 0).then_some(Port { tcp, port, addr, reach, picked, socket, cgroup })
+    (port != 0).then_some(Port { tcp, port, addr, reach, picked, peer, socket, cgroup })
 }
 
 fn reach(tcp: bool, addr: IpAddr, port: u16, device: u32, picked: bool) -> Reach {

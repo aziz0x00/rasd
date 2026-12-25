@@ -210,6 +210,10 @@ mod tests {
     fn shows_one_value_when_asked() {
         let mut child = std::process::Command::new("sleep").arg("60").env_clear().env("A", "1").env("B", "x=y").spawn().unwrap();
         let pid = child.id() as i32;
+        // Linux fills these in a moment after the program has started.
+        while fs::read(format!("/proc/{pid}/environ")).unwrap().is_empty() {
+            std::thread::yield_now();
+        }
         let mut inside = Inside::new(pid, start(pid));
         assert_eq!((inside.names.clone().unwrap(), &inside.shown), (vec!["A".to_string(), "B".into()], &None));
         inside.turn(1);

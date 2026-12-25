@@ -8,23 +8,34 @@
 The recorder watches for a few things that malware does and ordinary use rarely does, and for
 disks that hang. Every check is a fixed rule. It shows a desktop notification and keeps a list for `rasd alerts`.
 
+One weak sign alone is no alert, as ordinary work does the same. It goes to a quiet list that `rasd alerts quiet`
+shows. Signs that come together, and strong ones, are alerts.
+
 ## What it watches
 
 - **Installs.** Reads the build scripts that yay or paru download, before you confirm the build.
   It warns when an install script downloads something, when a build script starts to, and when a
   new server appears in it. When an update to a package arrives, it also asks the AUR whether that
   package changed maintainer.
-- **Programs** that run from a temporary folder, a hidden folder, memory or a deleted file.
+- **Programs** that run from memory or a deleted file, or that hide twice. One that only runs from a temporary or hidden
+  folder is noted. It is an alert if it also runs as root, was started by an installer such as `npm` or a Cargo build
+  script, or goes on the network, itself or through a program that it starts.
 - **Startup.** New or changed services, scheduled jobs, shell startup files and login keys,
   unless an installed package put them there.
-- **Connections.** The first time that a program which no package installed reaches the internet.
-  It learns for eight hours of use before it warns. A script given to an interpreter, as in
+- **Connections.** The first time that a program which no package installed reaches the internet. One that was compiled
+  on this computer is only noted: the kernel saw a linker run just before the file was written, and you or your tools
+  started it. It learns for eight hours of use before it warns. A script given to an interpreter, as in
   `python3 x.py`, counts as the interpreter.
+  A shell, or a tool such as `cat` or `tar`, that talks to the internet itself is told of whatever installed it, as
+  with bash's `/dev/tcp`. So is a script that Python, Node and the like run from your home folder or a temporary one,
+  if it uses an unusual port.
 - **Open ports.** A TCP or UDP port that a program opens to the network, and tunnels such as
   cloudflared, ngrok or `ssh -R`, which let others in without one.
 - **Bluetooth.** A newly paired device, and an adapter that every device nearby can see for five minutes.
-- **Network.** Wi-Fi without encryption, a new DNS server in a network you know, and another router
-  in it, above all one that takes over while you are connected.
+- **Network.** In a network you know: another router (IPv4 or IPv6, also one that takes over while
+  you are connected), a new DNS server, a Wi-Fi name that lost its encryption, and a device that
+  takes over the router's or a local DNS server's address. Also a port scan of this computer or by a
+  program on it, and a first login from another computer.
 - **USB devices** that were never plugged in before, and which of them act as a keyboard.
 - **Packages.** Scripts that crates, gems, npm and pacman packages run while they are built or
   installed, if they download, unpack hidden code or name files with keys. Also what Python runs
@@ -66,6 +77,10 @@ A clean scan isn't proof of a clean system. Malware with root can hide from it.
 - It tells, and never blocks. If you confirm a build without looking, the warning may come too
   late. Packages of programming languages are read after they arrive, when their scripts may have
   run already.
+- It doesn't see attacks on the network that leave nothing here: small or firewalled port scans,
+  someone reading traffic on an open Wi-Fi, a fake access point with the same name, or password and
+  key guessing that never logs in. `cargo test --test network` shows what it does catch, in a
+  simulated network that needs no root.
 - What is already there when it first runs counts as known. `rasd audit` looks at that.
 - Without [`rasd-setup`](../README.md#install), it looks once a second. So it misses programs that end sooner and
   all connections, and can't tell where other users' programs, including root's, run from.
@@ -78,6 +93,10 @@ A clean scan isn't proof of a clean system. Malware with root can hide from it.
 - Pairings need BlueZ to be running. A USB device that copies the numbers of a known one is taken for it. Thunderbolt
   isn't checked, nor routers that are only reached over IPv6.
 - Programs inside containers aren't checked, nor those that separate themselves in the same way.
+- Who compiled a program can be forged: someone who runs a linker while writing their own program gets it noted
+  instead of told. A file made by someone else while you are compiling can pass too. Signs other than the first
+  connection still count.
+- A program in a temporary folder that forks and has the copy talk and exit before the next look isn't seen connecting.
 - What Go, Cargo and makepkg build and run in `/tmp` is left out, going by their names.
 - Build scripts are read, not run. Someone who tries can disguise a download from it.
 - Malware with root can hide from it, and malware with your rights can stop it or edit its list.

@@ -4,6 +4,7 @@
 //! tells. It never stops a program, and it can't prove that a system is clean. Malware that has
 //! root can hide from it.
 
+mod built;
 mod cause;
 pub(crate) mod code;
 mod connect;
@@ -11,6 +12,7 @@ mod containers;
 mod install;
 pub(crate) mod json;
 mod log;
+mod network;
 pub(crate) mod programs;
 pub(crate) mod shell;
 pub(crate) mod starts;
@@ -21,7 +23,7 @@ mod ways;
 mod weak;
 
 pub use cause::{Cause, FILE as CAUSES, Parent, boot, causes};
-pub use log::{findings, note, status};
+pub use log::{findings, note, quiet, status};
 pub use log::plain;
 pub(crate) use log::{short, write_private};
 
@@ -59,6 +61,8 @@ const SWEEP_EVERY: f64 = 30.0;
 const CONNECT_EVERY: f64 = 10.0;
 /// Programs noted by the kernel that are remembered, to name those that talk and have ended.
 const RECENT: usize = 4096;
+/// The same for those that matter if they go on the network: from odd places, or compiled here.
+const NOTABLE: usize = 1024;
 /// Seconds until the AUR is asked again after it didn't answer, doubled each time.
 const ASK_AGAIN: i64 = 60;
 const LONGEST_ASK_AGAIN: i64 = 3600;
@@ -112,6 +116,9 @@ pub struct Guard {
     settings: Settings,
     /// Whether this is the first run, when what is already there is remembered, not reported.
     learning: bool,
+    /// Whether it is seen who talks to the network. If not, a program in an odd place is all that
+    /// there will ever be to see.
+    sees_connections: bool,
     /// When notifications were shown in the last minute.
     shown: VecDeque<f64>,
     notify: bool,
@@ -189,6 +196,25 @@ impl Guard {
         room
     }
 
+    /// Notes a weak sign, once for good: something that attacks do, but ordinary work does as well.
+    /// It goes to the quiet list. A check that sees such signs come together reports them instead.
+    /// Returns whether it has been written down, now or before.
+    fn note(&mut self, check: &str, key: &str, text: String) -> bool {
+        // A later report must not count as told because of this.
+        let key = format!("{check} {key}");
+        if self.log.memory.get("noted", &key).is_some() {
+            return true;
+        }
+        let done = self.log.add_quiet(&Finding { ts: time::now(), check: check.into(), text }).unwrap_or_else(|e| {
+            say(&format!("can't write down a weak sign: {e}"));
+            true
+        });
+        if done {
+            self.log.memory.remember("noted", &key, time::now());
+        }
+        done
+    }
+
     /// Whether a place is looked at for the first time ever. What is there then was there before a
     /// new version of Rasd began to look, so it is remembered and not reported.
     fn first_look(&mut self, place: &str) -> bool {
@@ -216,6 +242,7 @@ impl Guard {
             log: Log::open(&dir).unwrap(),
             settings: Settings::parse(""),
             learning: false,
+            sees_connections: true,
             shown: VecDeque::new(),
             notify: false,
             verified: Default::default(),
@@ -224,6 +251,10 @@ impl Guard {
             running: Vec::new(),
             stop: Box::leak(Box::default()),
         }
+    }
+
+    fn noted(&self) -> Vec<String> {
+        quiet(self.log.dir().parent().unwrap()).unwrap().into_iter().map(|f| f.text).collect()
     }
 
     fn found(&self) -> Vec<String> {
@@ -293,6 +324,7 @@ pub fn start(dir: &Path, roots: Roots, stop: &'static AtomicBool) -> io::Result<
         log,
         settings,
         learning,
+        sees_connections: false,
         shown: VecDeque::new(),
         notify: roots.notify,
         verified: Default::default(),
@@ -333,6 +365,8 @@ struct Run {
     starts: starts::Starts,
     /// With their start in nanoseconds after boot. The path is missing if it isn't known.
     recent: VecDeque<(u64, Suspect)>,
+    notable: VecDeque<(u64, Suspect)>,
+    builds: built::Builds,
     /// The group of processes that the guard itself can see.
     space: Option<u64>,
     connections: connect::Connections,
@@ -341,6 +375,7 @@ struct Run {
     supply: supply::Supply,
     containers: containers::Containers,
     ways: ways::Ways,
+    networks: network::Networks,
     spots: weak::Spots,
     sys: PathBuf,
     firmware: PathBuf,
@@ -359,6 +394,7 @@ struct Run {
 impl Run {
     fn new(g: Guard, watcher: Watcher, roots: Roots, dir: &Path) -> Self {
         Run {
+            builds: built::Builds::new(&g),
             g,
             watcher,
             places: startup::places(&roots.root, &roots.home).into_iter().map(|p| (p, Default::default())).collect(),
@@ -370,6 +406,7 @@ impl Run {
             starts: starts::Starts::new(&roots.kernel),
             kernel: roots.kernel,
             recent: VecDeque::new(),
+            notable: VecDeque::new(),
             space: programs::space("self"),
             connections: Default::default(),
             sweep: Default::default(),
@@ -377,6 +414,7 @@ impl Run {
             supply: supply::Supply::new(&roots.root, &roots.home),
             containers: containers::Containers::new(&roots.docker, &roots.home),
             ways: Default::default(),
+            networks: Default::default(),
             spots: weak::Spots::new(&roots.root, &roots.home, dir),
             sys: roots.root.join("sys"),
             firmware: roots.root.join("sys/class/dmi/id"),
@@ -430,6 +468,7 @@ impl Run {
             if now >= next_ways {
                 next_ways = now + ways::EVERY;
                 self.ways.look(&mut self.g);
+                self.networks.look(&mut self.g);
             }
             if now >= next_connect {
                 next_connect = now + CONNECT_EVERY;
@@ -594,7 +633,9 @@ impl Run {
     }
 
     fn look_at_programs(&mut self) {
+        self.g.sees_connections = connect::sees(&self.kernel);
         let noted = self.look_at_noted();
+        self.builds.save(&mut self.g);
         if let Ok(pids) = programs::pids() {
             for (pid, exe) in self.poll.started(&pids) {
                 self.supply.saw(pid);
@@ -608,7 +649,10 @@ impl Run {
                     continue;
                 }
                 let suspect = Suspect { path: Some(exe.clone()), ..Suspect::of(pid) };
-                self.g.blaming(suspect, |g| programs::check_start(g, &exe, parent, &parent.map(programs::name).unwrap_or_default()));
+                let name = parent.map(programs::name).unwrap_or_default();
+                let family = || built::Family::of(parent.map(|p| (p, name.clone())), &self.recent);
+                let by = programs::Starter { uid: programs::uid(pid), parent, name: &name, family: &family };
+                self.g.blaming(suspect, |g| programs::check_start(g, &exe, &by));
             }
         }
         let mut last = std::mem::take(&mut self.modules);
@@ -636,8 +680,34 @@ impl Run {
             if self.space.is_some_and(|own| own != s.space) {
                 continue;
             }
-            let suspect = Suspect::noted(s, programs::noted_path(&s.path).filter(|p| p.starts_with('/')));
-            self.g.blaming(suspect.clone(), |g| programs::check_noted(g, s));
+            self.builds.saw(s);
+            self.connections.forget((s.pid, s.start));
+            let mut suspect = Suspect::noted(s, programs::noted_path(&s.path).filter(|p| p.starts_with('/')));
+            let family = || built::Family::of(suspect.parent.clone(), &self.recent);
+            let path = self.g.blaming(suspect.clone(), |g| programs::check_noted(g, s, &family));
+            // What a program in an odd place starts, directly or through a shell, talks for it.
+            let above = [Some(s.parent), programs::parent(s.parent)];
+            let near = |r: &(u64, Suspect)| (r.1.pid, r.0) == (s.pid, s.start) || above.contains(&Some(r.1.pid));
+            if let Some(at) = self.notable.iter().rposition(|r| r.1.from.is_some() && near(r))
+                && let Some(record) = self.notable.remove(at)
+            {
+                // The script stays remembered however many programs it starts.
+                suspect.from = record.1.from.clone();
+                self.notable.push_back(record);
+            }
+            if let Some(path) = path.filter(|p| !p.starts_with("/usr/")) {
+                suspect.built = self.builds.is_own(&path, family);
+                let odd = programs::oddity(&path).is_some()
+                    && !programs::is_build(&path, None, &s.parent_name)
+                    && !(path.starts_with("/tmp/") && programs::is_package_build(&path, s.parent));
+                if odd && !suspect.built {
+                    suspect.from = Some(path.clone());
+                }
+                suspect.path = Some(path);
+            }
+            if suspect.built || suspect.from.is_some() {
+                self.notable.push_back((s.start, suspect.clone()));
+            }
             if let Some(path) = suspect.path.clone() {
                 self.g.blaming(suspect.clone(), |g| self.spots.check(g, Path::new(&path)));
             }
@@ -652,6 +722,7 @@ impl Run {
             self.recent.push_back((s.start, suspect));
         }
         self.recent.drain(..self.recent.len().saturating_sub(RECENT));
+        self.notable.drain(..self.notable.len().saturating_sub(NOTABLE));
         // One that hides right away is found here, long before its id gets its turn.
         if !new.is_empty()
             && let Ok(listed) = programs::pids()
@@ -683,10 +754,11 @@ impl Run {
     }
 
     fn look_at_connections(&mut self) {
-        let recent = &self.recent;
+        // The latest first, as a process can become another program.
+        let noted = || self.recent.iter().rev().chain(self.notable.iter().rev());
         let path_of = |(pid, start): (i32, u64)| {
             // For a script this is the script, and not the shell that runs it.
-            let noted = recent.iter().rev().find(|r| (r.1.pid, r.0) == (pid, start)).map(|r| r.1.clone());
+            let noted = noted().find(|r| (r.1.pid, r.0) == (pid, start)).map(|r| r.1.clone());
             let mut suspect = noted.unwrap_or(Suspect::of(pid));
             if suspect.path.is_none() {
                 suspect.path = programs::exe(pid).filter(|_| programs::is_same(pid, start));
@@ -775,6 +847,22 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weak_signs_stay_quiet() {
+        let mut g = Guard::for_test("quiet");
+        for i in 0..200 {
+            g.note("Programs", &i.to_string(), format!("weak {i}"));
+        }
+        g.note("Programs", "a", "weak a".into());
+        assert!(g.found().is_empty());
+        // Neither what was noted nor how much of it there was silences a finding.
+        assert!(g.report("Programs", "a", "strong a".into()));
+        assert_eq!(g.found(), ["strong a"]);
+        let dir = g.log.dir().parent().unwrap().to_path_buf();
+        assert_eq!((quiet(&dir).unwrap().len(), &*quiet(&dir).unwrap()[0].text), (50, "weak 0"));
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn keeps_what_caused_a_finding() {

@@ -424,8 +424,9 @@ mod tests {
         assert_eq!(send(pid, start + 1, libc::SIGTERM).unwrap_err().to_string(), "already ended");
         assert!(child.try_wait().unwrap().is_none());
         assert_eq!(renice(pid, start + 1, 7).unwrap_err().to_string(), "already ended");
-        renice(pid, start, 7).unwrap();
-        assert_eq!(Proc::open().unwrap().thread_nice(pid, pid), Some(7));
+        // The tests may run with a nice value of their own, and going below it needs root.
+        renice(pid, start, 19).unwrap();
+        assert_eq!(Proc::open().unwrap().thread_nice(pid, pid), Some(19));
         send(pid, start, libc::SIGTERM).unwrap();
         assert!(!child.wait().unwrap().success());
         assert_eq!(send(pid, start, libc::SIGTERM).unwrap_err().to_string(), "already ended");

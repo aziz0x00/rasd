@@ -1,17 +1,19 @@
 //! Tells when a program that no package installed connects to the internet for the first time.
 //!
 //! Every program does that once, so without the package manager's word this would mostly report
-//! what someone just installed on purpose.
+//! what someone just installed on purpose. What was compiled here is only noted, but a program in an
+//! odd place is reported from the first second on, also if it only talks to a computer nearby.
 
 use super::Guard;
 use super::cause::Suspect;
-use super::programs::{space, without_numbers};
+use super::programs::{is_build, oddity, space, without_numbers};
+use super::{built, ways};
 use super::startup::{Owned, owner};
 use crate::kernel::bpf::{Reader, open_map};
 use crate::net::{PEER_KEY, PEER_VALUE, PEERS, peer_pin};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
 pub const CHECK: &str = "Connections";
@@ -21,6 +23,14 @@ const PER_LOOK: usize = 5;
 /// Seconds of watching during which programs are only remembered. By then most of those in use
 /// have been seen. Time that the computer is off doesn't count.
 const LEARNING: i64 = 8 * 3600;
+/// Ports of the services that scripts commonly talk to.
+const USUAL_PORTS: &[u16] = &[
+    21, 22, 25, 53, 80, 110, 123, 143, 443, 465, 587, 853, 993, 995, 3000, 3306, 5432, 6379, 8000, 8080, 8443, 9418, 27017,
+];
+/// Programs that move text and files around, and have no business on the internet. A shell does
+/// with `/dev/tcp`, and what it starts with that as its output.
+const NEVER_ONLINE: &[&str] = &["sh", "bash", "dash", "zsh", "fish", "ksh", "cat", "base64", "dd", "tar", "gzip", "xxd", "head"];
+const INTERPRETERS: &[&str] = &["python", "perl", "ruby", "node", "php", "lua", "bun", "deno"];
 /// How often the progress of that is written down.
 const NOTE_EVERY: i64 = 600;
 
@@ -29,7 +39,8 @@ type Process = (i32, u64);
 
 #[derive(Default)]
 pub struct Connections {
-    done: HashSet<Process>,
+    /// Processes that were judged, and whether by a connection to an unusual port.
+    done: HashSet<(Process, bool)>,
     /// Seconds watched since that was last written down.
     watched: i64,
 }
@@ -49,6 +60,20 @@ fn is_far(addr: IpAddr) -> bool {
     }
 }
 
+/// Whether an address is another computer at all.
+fn is_other(addr: IpAddr) -> bool {
+    let near = match addr {
+        IpAddr::V4(a) => !a.is_link_local() && !a.is_broadcast() && !(a.is_private() && a.octets()[3] == 255),
+        IpAddr::V6(a) => a.segments()[0] & 0xffc0 != 0xfe80,
+    };
+    near && !addr.is_loopback() && !addr.is_unspecified() && !addr.is_multicast()
+}
+
+/// Whether the kernel tells who talks to whom.
+pub fn sees(dir: &Path) -> bool {
+    open_map(&peer_pin(dir)).is_ok()
+}
+
 /// Programs in containers come from an image, which the package manager knows nothing about.
 fn in_container(pid: i32) -> bool {
     if let (Some(own), Some(its)) = (space("self"), space(&pid.to_string())) {
@@ -59,13 +84,134 @@ fn in_container(pid: i32) -> bool {
     ["docker", "libpod", "containerd", "kubepods", "lxc", "machine.slice"].iter().any(|c| cgroup.contains(c))
 }
 
+/// What came of looking at a program that connected.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Done,
+    /// It may still go further, or there was no room to write it down.
+    Later,
+    /// There is no package manager to ask.
+    NoPackages,
+}
+
+fn is_unusual(to: (IpAddr, u16)) -> bool {
+    is_far(to.0) && !USUAL_PORTS.contains(&to.1)
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn is_interpreter(path: &str) -> bool {
+    let name = file_name(path);
+    INTERPRETERS.iter().any(|i| name.strip_prefix(i).is_some_and(|r| r.chars().all(|c| c.is_ascii_digit() || c == '.')))
+}
+
+/// Root's home counts as well, and that of systems which keep homes under `/var`.
+fn is_at_home(path: &str) -> bool {
+    ["/home/", "/root/", "/var/home/"].iter().any(|h| path.starts_with(h))
+}
+
+/// The script that an interpreter was given, as far as it is a file. Nothing else of what it was
+/// started with is kept.
+fn script_of(pid: i32) -> Option<String> {
+    let text = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let args = text.split(|b| *b == 0).skip(1).map(|a| String::from_utf8_lossy(a).into_owned());
+    // Code on the command line, or a module, is no file.
+    let file = args.take_while(|a| !matches!(a.as_str(), "-c" | "-m" | "-e")).find(|a| !a.starts_with('-') && !a.is_empty())?;
+    let path = fs::canonicalize(fs::read_link(format!("/proc/{pid}/cwd")).ok()?.join(file)).ok()?;
+    path.is_file().then(|| path.to_string_lossy().into_owned())
+}
+
+/// Judges the first connection of a program. `ask` tells which package it belongs to, and `learning`
+/// is whether programs that no package installed are only remembered.
+fn judge(
+    g: &mut Guard, suspect: Suspect, path: &str, script: Option<String>, to: (IpAddr, u16), learning: bool, ask: impl FnOnce(&str) -> Owned,
+) -> Outcome {
+    let far = is_far(to.0);
+    let place = if far { "the internet" } else { "a computer nearby" };
+    let went = format!("connected to {place} for the first time, to {}", SocketAddr::from(to));
+    let after = |told| if told { Outcome::Done } else { Outcome::Later };
+    // Builds have another hash in their name each time.
+    let key = ways::steady(path);
+    let parent = suspect.parent.as_ref().map_or("", |p| &p.1);
+    // Older versions remembered it by the second.
+    let known = [&key, &without_numbers(path)].into_iter().find_map(|k| g.log.memory.get("connected", k));
+    let stamp = format!("built {}", built::changed(path).unwrap_or(0));
+    // Not for what speaks for another: an interpreter that was compiled here runs any script.
+    if known == Some(&stamp) && script.is_none() && suspect.from.is_none() {
+        return Outcome::Done;
+    }
+    // Anything but a file that was compiled here alone.
+    let known = known.map(|k| !k.starts_with("built"));
+    if let Some(why) = oddity(path).filter(|_| !suspect.built && !is_build(path, None, parent)) {
+        let text = format!("{path}, which no package installed, {why} and {went}");
+        return after(g.blaming(suspect, |g| g.report(CHECK, &format!("odd {key}"), text)));
+    }
+    if !far {
+        return Outcome::Later;
+    }
+    // What a program in an odd place starts to talk for it, such as `curl`.
+    if let Some(from) = suspect.from.clone().filter(|f| f != path && !g.allowed(f))
+        && let Some(why) = oddity(&from)
+    {
+        let text = format!("{from}, which no package installed, {why} and had {path} do this: it {went}");
+        let key = format!("through {} {key}", ways::steady(&from));
+        return after(g.blaming(suspect, |g| g.report(CHECK, &key, text)));
+    }
+    let system = path.starts_with("/usr/") || path.starts_with("/bin/");
+    if far && system && NEVER_ONLINE.contains(&file_name(path)) {
+        let text = format!("{path}, which has no business on the internet, {went}");
+        let key = format!("direct {key} {}", to.0);
+        return after(g.blaming(suspect, |g| g.report(CHECK, &key, text)));
+    }
+    if let Some(script) = script.filter(|s| is_unusual(to) && !g.allowed(s)) {
+        let text = format!("{script}, which {path} runs, {went}, on an unusual port");
+        let key = format!("port {} {}", ways::steady(&script), to.1);
+        return after(g.blaming(suspect, |g| g.report(CHECK, &key, text)));
+    }
+    // Another file in the place of one that was compiled here is news.
+    if known.is_some_and(|others| others || suspect.built) {
+        return Outcome::Done;
+    }
+    let known = if suspect.built {
+        if !g.note(CHECK, &key, format!("{path}, which was compiled here, {went}")) {
+            return Outcome::Later;
+        }
+        &stamp
+    } else if path.starts_with("/nix/store/") || path.starts_with("/gnu/store/") {
+        "package"
+    } else {
+        match ask(path) {
+            Owned::By(_) => "package",
+            Owned::Nobody => return Outcome::NoPackages,
+            Owned::Unclear => return Outcome::Done,
+            Owned::No if learning => "before",
+            Owned::No => {
+                let text = format!("{path}, which no package installed, {went}");
+                if !g.blaming(suspect, |g| g.report_again(CHECK, text)) {
+                    return Outcome::Later;
+                }
+                "told"
+            }
+        }
+    };
+    g.log.memory.set("connected", &key, known);
+    Outcome::Done
+}
+
 impl Connections {
+    /// A process that has become another program is to be judged again.
+    pub fn forget(&mut self, process: Process) {
+        self.done.retain(|d| d.0 != process);
+    }
+
     /// `who` tells the program of a process, with its path, and `passed` is the time in seconds since the last
     /// look. Returns how far the check reaches.
     pub fn look(&mut self, g: &mut Guard, dir: &Path, who: impl Fn(Process) -> Option<Suspect>, passed: i64) -> String {
         const OFF: &str = "off: needs rasd-setup";
         let Ok(table) = open_map(&peer_pin(dir)) else { return OFF.into() };
-        // The first far address of each process.
+        // One address of each process, on the internet if there is one.
         let mut talking: HashMap<Process, (IpAddr, u16)> = HashMap::new();
         let read = Reader::<PEER_KEY, PEER_VALUE>::new(PEERS).read(&table, |k, _| {
             let pid = i32::from_ne_bytes(*k.first_chunk().unwrap_or(&[0; 4]));
@@ -73,14 +219,17 @@ impl Connections {
             let addr = Ipv6Addr::from(*k[16..].first_chunk::<16>().unwrap_or(&[0; 16])).to_canonical();
             let port = u16::from_ne_bytes([k[4], k[5]]);
             let incoming = k[7] != 0;
-            if !incoming && is_far(addr) {
-                talking.entry((pid, start)).or_insert((addr, port));
+            if !incoming && is_other(addr) {
+                let first = talking.entry((pid, start)).or_insert((addr, port));
+                if is_far(addr) && !is_far(first.0) || is_unusual((addr, port)) && !is_unusual(*first) {
+                    *first = (addr, port);
+                }
             }
         });
         if read.is_err() {
             return OFF.into();
         }
-        self.done.retain(|p| talking.contains_key(p));
+        self.done.retain(|d| talking.contains_key(&d.0));
         let before = g.log.memory.get("state", "connections").and_then(|t| t.parse::<i64>().ok()).unwrap_or(0);
         self.watched += passed;
         let learning = before + self.watched < LEARNING;
@@ -88,52 +237,35 @@ impl Connections {
             g.log.memory.set("state", "connections", &(before + self.watched).to_string());
             self.watched = 0;
         }
-        let mut asked = 0;
-        for (process, (addr, port)) in talking {
-            if self.done.contains(&process) {
+        let (mut asked, mut packages) = (0, true);
+        for (process, to) in talking {
+            // One that was judged by a usual port is looked at again for another.
+            let judged = (process, is_unusual(to));
+            if self.done.contains(&judged) {
                 continue;
             }
             let Some((suspect, path)) = who(process).and_then(|s| Some((s.clone(), s.path?))) else {
-                self.done.insert(process);
+                self.done.insert(judged);
                 continue;
             };
-            let path = path.strip_suffix(" (deleted)").unwrap_or(&path).to_string();
-            if !path.starts_with('/') || in_container(process.0) || g.allowed(&path) {
-                self.done.insert(process);
+            let path = path.strip_suffix(" (deleted)").unwrap_or(&path);
+            if !path.starts_with('/') || in_container(process.0) || g.allowed(path) {
+                self.done.insert(judged);
                 continue;
             }
-            let key = without_numbers(&path);
-            if g.log.memory.get("connected", &key).is_some() {
-                self.done.insert(process);
-                continue;
-            }
-            if asked == PER_LOOK {
-                break;
-            }
-            asked += 1;
-            let known = if path.starts_with("/nix/store/") || path.starts_with("/gnu/store/") {
-                "package"
-            } else {
-                match owner(&path) {
-                    Owned::By(_) => "package",
-                    Owned::Nobody => return "off: needs pacman or dpkg".into(),
-                    Owned::Unclear => {
-                        self.done.insert(process);
-                        continue;
-                    }
-                    Owned::No if learning => "before",
-                    Owned::No => {
-                        let to = if addr.is_ipv6() { format!("[{addr}]:{port}") } else { format!("{addr}:{port}") };
-                        let text = format!("{path}, which no package installed, connected to the internet for the first time, to {to}");
-                        if !g.blaming(suspect, |g| g.report_again(CHECK, text)) {
-                            continue;
-                        }
-                        "told"
-                    }
-                }
+            let ask = |path: &str| {
+                asked += 1;
+                if asked > PER_LOOK { Owned::Unclear } else { owner(path) }
             };
-            g.log.memory.set("connected", &key, known);
-            self.done.insert(process);
+            let script = (is_interpreter(path) && is_unusual(to)).then(|| script_of(process.0)).flatten();
+            let outcome = judge(g, suspect, path, script.filter(|s| is_at_home(s) || oddity(s).is_some()), to, learning, ask);
+            packages &= outcome != Outcome::NoPackages;
+            if outcome == Outcome::Done && asked <= PER_LOOK {
+                self.done.insert(judged);
+            }
+        }
+        if !packages {
+            return "programs in odd places; the rest needs pacman or dpkg".into();
         }
         let mut reach = "programs from no package".to_string();
         if learning {
@@ -148,6 +280,93 @@ impl Connections {
 mod tests {
     use super::*;
 
+    /// A day of a developer's and an agent's work as it really went, and attacks that look alike.
+    #[test]
+    fn tells_work_from_attacks() {
+        let mut g = Guard::for_test("work");
+        let mut go = |path: &str, built, to: &str, learning| {
+            let suspect = Suspect { built, ..Suspect::of(i32::MAX) };
+            judge(&mut g, suspect, path, None, (to.parse().unwrap(), 443), learning, |_| Owned::No)
+        };
+        const FAR: &str = "9.9.9.9";
+        for (path, built) in [
+            ("/home/a/w/target/fast/harnessd", true),
+            ("/home/a/w/target/debug/deps/core-bd615813c59cd61a", true),
+            ("/home/a/w/target/debug/deps/core-52ef94953ef3ba78", true),
+            ("/tmp/claude-1000/s/585/scratchpad/walk", true),
+        ] {
+            assert_eq!(go(path, built, FAR, false), Outcome::Done);
+        }
+        assert_eq!(go("/home/a/w/target/fast/other", true, "192.168.1.9", false), Outcome::Later);
+        // The names are right, but nobody compiled them.
+        go("/home/a/x/target/debug/deps/core-bd615813c59cd61a", false, FAR, false);
+        go("/tmp/x", false, FAR, true);
+        go("/tmp/x", false, FAR, true);
+        go("/home/a/.x/y", false, "192.168.1.9", false);
+        go("/home/a/learned", false, FAR, true);
+        assert_eq!(g.noted().len(), 3);
+        assert_eq!(g.found(), [
+            "/home/a/x/target/debug/deps/core-bd615813c59cd61a, which no package installed, connected to the internet for the first time, to 9.9.9.9:443",
+            "/tmp/x, which no package installed, was started from a folder for temporary files and connected to the internet for the first time, to 9.9.9.9:443",
+            "/home/a/.x/y, which no package installed, was started from a hidden folder and connected to a computer nearby for the first time, to 192.168.1.9:443",
+        ]);
+        let through = Suspect { from: Some("/tmp/x.sh".into()), ..Suspect::of(i32::MAX) };
+        judge(&mut g, through, "/usr/bin/curl", None, (FAR.parse().unwrap(), 443), false, |_| Owned::By("curl".into()));
+        assert!(g.found()[3].starts_with("/tmp/x.sh, which no package installed, was started from a folder for temporary files and had /usr/bin/curl do this: it connected to the internet"));
+        // After a restart, a file that was compiled here is still known, but not another in its place.
+        let file = "/etc/passwd";
+        for (stamp, found) in [(built::changed(file).unwrap(), 4), (5, 5)] {
+            g.log.memory.set("connected", file, &format!("built {stamp}"));
+            judge(&mut g, Suspect::of(i32::MAX), file, None, (FAR.parse().unwrap(), 443), false, |_| Owned::No);
+            assert_eq!(g.found().len(), found);
+        }
+    }
+
+    #[test]
+    fn tells_of_shells_and_scripts_that_call_out() {
+        let mut g = Guard::for_test("direct");
+        let mut go = |path: &str, script: Option<&str>, to: &str| {
+            let to: SocketAddr = to.parse().unwrap();
+            let script = script.map(String::from);
+            judge(&mut g, Suspect::of(i32::MAX), path, script, (to.ip(), to.port()), false, |_| Owned::By("x".into()));
+        };
+        go("/usr/bin/bash", None, "192.168.1.9:4444");
+        go("/usr/bin/curl", None, "9.9.9.9:4444");
+        go("/usr/bin/python3.13", None, "9.9.9.9:4444");
+        go("/usr/bin/python3.13", Some("/home/a/x.py"), "9.9.9.9:443");
+        go("/usr/bin/bash", None, "9.9.9.9:443");
+        go("/usr/bin/bash", None, "9.9.9.9:443");
+        go("/usr/bin/python3.13", Some("/home/a/x.py"), "9.9.9.9:4444");
+        // The interpreter is long known by now.
+        go("/usr/bin/python3.13", None, "9.9.9.9:8000");
+        go("/usr/bin/python3.13", Some("/home/a/x.py"), "9.9.9.9:4444");
+        go("/usr/bin/python3.13", Some("/home/a/new.py"), "203.0.113.1:4444");
+        assert_eq!(g.found(), [
+            "/usr/bin/bash, which has no business on the internet, connected to the internet for the first time, to 9.9.9.9:443",
+            "/home/a/x.py, which /usr/bin/python3.13 runs, connected to the internet for the first time, to 9.9.9.9:4444, on an unusual port",
+            "/home/a/new.py, which /usr/bin/python3.13 runs, connected to the internet for the first time, to 203.0.113.1:4444, on an unusual port",
+        ]);
+        g.log.memory.set("connected", "/home/a/py/python", "built 0");
+        judge(&mut g, Suspect::of(i32::MAX), "/home/a/py/python", Some("/root/r.py".into()), ("9.9.9.9".parse().unwrap(), 4444), false, |_| Owned::No);
+        assert!(is_at_home("/root/r.py") && !is_at_home("/opt/r.py"));
+        assert!(g.found()[3].starts_with("/root/r.py, which /home/a/py/python runs"));
+        assert!(is_interpreter("/usr/bin/node") && is_interpreter("/usr/bin/python3.13") && !is_interpreter("/usr/bin/python-build"));
+    }
+
+    #[test]
+    fn finds_the_script_of_an_interpreter() {
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("rasd-script-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("x.sh"), "sleep 5; true\n").unwrap();
+        let run = |args: &[&str]| Command::new("sh").args(args).current_dir(&dir).spawn().unwrap();
+        let (mut script, mut code) = (run(&["-u", "x.sh"]), run(&["-c", "sleep 5; true", "x.sh"]));
+        let found = [&script, &code].map(|c| script_of(c.id() as i32));
+        let _ = (script.kill(), script.wait(), code.kill(), code.wait());
+        assert_eq!(found, [Some(fs::canonicalize(dir.join("x.sh")).unwrap().to_string_lossy().into_owned()), None]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn far_addresses() {
         for (addr, want) in [
@@ -156,6 +375,9 @@ mod tests {
             ("fd00::1", false), ("::", false), ("ff02::fb", false),
         ] {
             assert_eq!(is_far(addr.parse().unwrap()), want, "{addr}");
+        }
+        for (addr, want) in [("192.168.1.9", true), ("192.168.1.255", false), ("127.0.0.1", false), ("fd00::1", true), ("fe80::1", false), ("224.0.0.251", false)] {
+            assert_eq!(is_other(addr.parse().unwrap()), want, "{addr}");
         }
     }
 }

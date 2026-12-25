@@ -3,6 +3,8 @@
 //! A few small files in `guard/`, next to the history. They belong to the user, so malware with
 //! the user's rights could edit them. Every finding is therefore also written to standard error,
 //! which systemd keeps in a journal that only root can change.
+//!
+//! What means little by itself goes to a quiet list, which nobody is told about but anyone can read.
 
 use super::cause::{self, Cause};
 use super::Finding;
@@ -18,6 +20,9 @@ use std::path::{Path, PathBuf};
 const MAX_PER_HOUR: usize = 50;
 /// Findings remembered as reported. The oldest go first.
 const MAX_REPORTED: usize = 5000;
+/// The files with findings, and with what is too weak to be one.
+const FINDINGS: &str = "findings";
+const QUIET: &str = "quiet";
 /// The findings file is started anew above this size. One older file is kept.
 const MAX_SIZE: u64 = 1 << 20;
 
@@ -91,14 +96,19 @@ impl Memory {
 
     /// Remembers that something was reported.
     pub fn set_reported(&mut self, key: &str, ts: i64) {
-        self.set("reported", key, &ts.to_string());
+        self.remember("reported", key, ts);
+    }
+
+    /// Keeps a key of one kind, of which only the newest stay.
+    pub fn remember(&mut self, kind: &str, key: &str, ts: i64) {
+        self.set(kind, key, &ts.to_string());
         let mut all: Vec<(i64, String)> = Vec::new();
-        for (k, v) in self.map.iter().filter(|(k, _)| k.0 == "reported") {
+        for (k, v) in self.map.iter().filter(|(k, _)| k.0 == kind) {
             all.push((v.parse().unwrap_or(0), k.1.clone()));
         }
         if all.len() > MAX_REPORTED {
             all.sort();
-            all[..MAX_REPORTED / 10].iter().for_each(|(_, k)| self.remove("reported", k));
+            all[..MAX_REPORTED / 10].iter().for_each(|(_, k)| self.remove(kind, k));
         }
     }
 
@@ -118,7 +128,7 @@ pub struct Log {
     pub memory: Memory,
     status: BTreeMap<String, String>,
     hour: i64,
-    this_hour: HashMap<String, usize>,
+    this_hour: HashMap<(&'static str, String), usize>,
 }
 
 impl Log {
@@ -140,11 +150,20 @@ impl Log {
     /// Writes a finding down, and returns whether there was still room for it this hour. Without
     /// room, it is found again later.
     pub fn add(&mut self, f: &Finding) -> io::Result<bool> {
+        self.add_to(FINDINGS, f)
+    }
+
+    /// The same for the quiet list. It has room of its own, so filling it can't silence a finding.
+    pub fn add_quiet(&mut self, f: &Finding) -> io::Result<bool> {
+        self.add_to(QUIET, f)
+    }
+
+    fn add_to(&mut self, list: &'static str, f: &Finding) -> io::Result<bool> {
         if f.ts / 3600 != self.hour {
             self.hour = f.ts / 3600;
             self.this_hour.clear();
         }
-        let n = self.this_hour.entry(f.check.clone()).or_default();
+        let n = self.this_hour.entry((list, f.check.clone())).or_default();
         *n += 1;
         let text = match *n {
             n if n < MAX_PER_HOUR => plain(&f.text),
@@ -152,7 +171,7 @@ impl Log {
             _ => return Ok(false),
         };
         let room = *n < MAX_PER_HOUR;
-        write(&self.dir, f.ts, &f.check, &text)?;
+        write(&self.dir, list, f.ts, &f.check, &text)?;
         Ok(room)
     }
 
@@ -179,9 +198,11 @@ impl Log {
     }
 }
 
-fn write(dir: &Path, ts: i64, check: &str, text: &str) -> io::Result<()> {
-    say(&format!("<4>{check}: {text}"));
-    append(dir, "findings", &format!("{ts}\t{check}\t{text}\n"))
+fn write(dir: &Path, list: &str, ts: i64, check: &str, text: &str) -> io::Result<()> {
+    // The journal's levels for a warning and for information.
+    let level = if list == QUIET { 6 } else { 4 };
+    say(&format!("<{level}>{check}: {text}"));
+    append(dir, list, &format!("{ts}\t{check}\t{text}\n"))
 }
 
 fn append(dir: &Path, name: &str, line: &str) -> io::Result<()> {
@@ -197,13 +218,22 @@ fn append(dir: &Path, name: &str, line: &str) -> io::Result<()> {
 pub fn note(dir: &Path, f: &Finding) -> io::Result<()> {
     let dir = dir.join("guard");
     DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-    write(&dir, f.ts, &f.check, &plain(&f.text))
+    write(&dir, FINDINGS, f.ts, &f.check, &plain(&f.text))
 }
 
 /// Reads the findings back, oldest first.
 pub fn findings(dir: &Path) -> io::Result<Vec<Finding>> {
+    read(dir, FINDINGS)
+}
+
+/// Reads back what was too weak to be a finding, oldest first.
+pub fn quiet(dir: &Path) -> io::Result<Vec<Finding>> {
+    read(dir, QUIET)
+}
+
+fn read(dir: &Path, list: &str) -> io::Result<Vec<Finding>> {
     let mut all = Vec::new();
-    for name in ["findings.old", "findings"] {
+    for name in [&format!("{list}.old"), list] {
         let text = match fs::read(dir.join("guard").join(name)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             text => text?,

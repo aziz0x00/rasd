@@ -315,9 +315,24 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
                 None => a.facts.push(("Detail", rest.into())),
             }
         }
+        "Connections" if text.contains(", which has no business on the internet, ") => {
+            let (path, rest) = text.split_once(", which has no business on the internet, ")?;
+            set(last(path), "should never be online", true);
+            a.facts.push(("Program", path.into()));
+            a.facts.push(("Address", rest.rsplit_once(" to ")?.1.into()));
+        }
+        "Connections" if text.ends_with(", on an unusual port") => {
+            let (script, rest) = text.strip_suffix(", on an unusual port")?.split_once(", which ")?;
+            let (program, rest) = rest.split_once(" runs, ")?;
+            set(last(script), "script on an unusual port", true);
+            a.facts.push(("Script", script.into()));
+            a.facts.push(("Program", program.into()));
+            a.facts.push(("Address", rest.rsplit_once(" to ")?.1.into()));
+        }
         "Connections" => {
             let (path, rest) = text.split_once(", which no package installed, ")?;
-            set(last(path), "first connection", false);
+            let odd = !rest.starts_with("connected");
+            set(last(path), if odd { "online from an odd place" } else { "first connection" }, odd);
             a.facts.push(("Program", path.into()));
             a.facts.push(("Address", rest.rsplit_once(" to ")?.1.into()));
             a.facts.push(("Package", "none".into()));
@@ -554,6 +569,9 @@ mod tests {
             ("Installs", "x: its install script, which pacman runs as root, runs `npm install`", "x", "install script", false),
             ("Installs", "x: its maintainer changed from a to b", "x", "maintainer changed", false),
             ("Connections", "/opt/a/b, which no package installed, connected to the internet for the first time, to 1.2.3.4:443", "b", "first connection", false),
+            ("Connections", "/tmp/b, which no package installed, was started from a folder for temporary files and connected to the internet for the first time, to 1.2.3.4:443", "b", "online from an odd place", true),
+            ("Connections", "/usr/bin/bash, which has no business on the internet, connected to the internet for the first time, to 1.2.3.4:443", "bash", "should never be online", true),
+            ("Connections", "/home/a/x.py, which /usr/bin/python3 runs, connected to the internet for the first time, to 1.2.3.4:4444, on an unusual port", "x.py", "script on an unusual port", true),
             ("Hidden processes", "a is running as process 12, but is missing from the system's process list", "a", "hidden process", true),
             ("Kernel modules", "x is loaded, but isn't among the modules installed for this kernel", "x", "unknown kernel module", true),
             ("Disks", "nvme0n1 gave no answer for 34 s; trim is not scheduled", "nvme0n1", "disk stuck", true),
