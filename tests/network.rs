@@ -199,7 +199,7 @@ impl Net {
 
     fn talk(&self) {
         let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        let _ = socket.send_to(b"x", "9.9.9.9:9");
+        let _ = socket.send_to(b"x", "10.9.9.9:9");
     }
 
     fn replug(&self) {

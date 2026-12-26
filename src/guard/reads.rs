@@ -192,7 +192,7 @@ impl Reads {
                 continue;
             }
             let here = space.is_none_or(|own| own == o.space) || !is_container(o.root);
-            if here || o.uid == user && self.is_at_home(&o) {
+            if here || o.uid == user && self.at_home(&o).is_some() {
                 self.judge(g, &o, recent, builds, learning);
             }
         }
@@ -218,12 +218,27 @@ impl Reads {
         }
     }
 
-    fn is_at_home(&self, o: &Open) -> bool {
+    fn at_home(&self, o: &Open) -> Option<PathBuf> {
         let mut at = PathBuf::from(&o.names[0]);
-        o.names[1..].iter().any(|folder| {
+        o.names[1..].iter().find_map(|folder| {
             at = Path::new(folder).join(&at);
-            fs::metadata(self.home.join(&at)).is_ok_and(|m| m.ino() == o.inode)
+            Some(self.home.join(&at)).filter(|p| fs::metadata(p).is_ok_and(|m| m.ino() == o.inode))
         })
+    }
+
+    fn holds_nothing(&self, o: &Open) -> bool {
+        const MOST: u64 = 1 << 16;
+        let name = o.names[0].as_str();
+        if !secrets::may_be_empty(name) {
+            return false;
+        }
+        let is_it = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.ino() == o.inode && m.is_file() && m.len() <= MOST);
+        let near = || {
+            let cwd = fs::read_link(format!("/proc/{}/cwd", o.pid)).ok()?;
+            cwd.ancestors().map(|folder| folder.join(name)).find(is_it)
+        };
+        let Some(path) = self.at_home(o).filter(is_it).or_else(near) else { return false };
+        fs::read_to_string(path).is_ok_and(|text| !secrets::holds_secret(name, &text))
     }
 
     fn foreign(&self, o: &Open, kind: Option<Kind>) -> Option<String> {
@@ -269,7 +284,7 @@ impl Reads {
                         self.copied.push(Copied { since: time::awake(), pid: o.pid, key: format!("bait {key}"), text: text.clone(), by: suspect });
                     }
                     g.note(CHECK, &format!("bait {key}"), text);
-                    self.join(g, &parents, &path, Kind::Ssh, &file, recent);
+                    self.join(g, &parents, &path, Kind::Ssh, &file, secrets::is_copier(&path), recent);
                 } else {
                     g.blaming(suspect, |g| {
                         g.would_pause(CHECK, &text);
@@ -280,9 +295,12 @@ impl Reads {
             return;
         }
         let Some(kind) = kind else { return };
+        if self.holds_nothing(o) {
+            return;
+        }
         let packaging = || is_packaging(&parents);
-        if secrets::is_usual(kind, &path, &o.comm) || kind == Kind::Hashes && packaging() {
-            let Some(code) = foreign else { return };
+        if secrets::is_usual(kind, &path) || kind == Kind::Hashes && packaging() {
+            let Some(code) = foreign.filter(|_| kind != Kind::Agent) else { return };
             let text = format!("{path}, into which {code} was loaded, read {} ({file})", kind.what());
             g.blaming(suspect, |g| {
                 g.would_pause(CHECK, &text);
@@ -316,13 +334,16 @@ impl Reads {
             return;
         }
         g.note(CHECK, &known, format!("{path} read {} ({file})", kind.what()));
-        self.join(g, &parents, &path, kind, &file, recent);
+        let itself = || !is_packaged(&path) && !secrets::GENERIC.contains(&file_name(&path)) && Id::of(Path::new(&path)) == Some(o.exe);
+        let own = matches!(kind, Kind::Agent | Kind::Extensions) && itself();
+        self.join(g, &parents, &path, kind, &file, own || secrets::is_copier(&path), recent);
     }
 
-    fn join(&mut self, g: &mut Guard, parents: &[i32], path: &str, kind: Kind, file: &str, recent: &Recent) {
+    #[allow(clippy::too_many_arguments)]
+    fn join(&mut self, g: &mut Guard, parents: &[i32], path: &str, kind: Kind, file: &str, only_kept: bool, recent: &Recent) {
         let root = root_of(parents, false);
         let name = identity(root, recent).unwrap_or_else(|| path.into());
-        let tale = self.stories.read(root, &name, over_ssh(parents), kind, file, secrets::is_copier(path), time::awake());
+        let tale = self.stories.read(root, &name, over_ssh(parents), kind, file, only_kept, time::awake());
         tell(g, root, tale);
     }
 

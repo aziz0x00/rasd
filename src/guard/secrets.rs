@@ -7,7 +7,9 @@ pub enum Kind {
     Ssh,
     Cloud,
     Token,
+    Agent,
     Browser,
+    Extensions,
     Vault,
     Wallet,
     Hashes,
@@ -20,7 +22,9 @@ impl Kind {
             Kind::Ssh => "SSH keys",
             Kind::Cloud => "cloud keys",
             Kind::Token => "sign-in tokens",
+            Kind::Agent => "AI tool sign-ins",
             Kind::Browser => "browser logins",
+            Kind::Extensions => "browser wallets and extension data",
             Kind::Vault => "stored passwords",
             Kind::Wallet => "a wallet",
             Kind::Hashes => "password hashes",
@@ -47,6 +51,9 @@ pub fn classify(names: &[String; 4]) -> Option<Kind> {
         ".git-credentials" | ".netrc" | ".npmrc" | ".pypirc" => Kind::Token,
         "hosts.yml" if up == "gh" => Kind::Token,
         "credentials.toml" if up == ".cargo" => Kind::Token,
+        ".credentials.json" if up == ".claude" => Kind::Agent,
+        "auth.json" if up == ".codex" || up == "opencode" && up2 == "share" => Kind::Agent,
+        _ if up2 == "Local Extension Settings" => Kind::Extensions,
         "Login Data" | "Login Data For Account" | "Cookies" | "cookies.sqlite" | "logins.json" | "key4.db" if in_browser() => Kind::Browser,
         _ if up == "private-keys-v1.d" || up == "keyrings" && up2 == "share" || above[..2].contains(&".password-store") && name.ends_with(".gpg") => Kind::Vault,
         "wallet.dat" => Kind::Wallet,
@@ -57,6 +64,11 @@ pub fn classify(names: &[String; 4]) -> Option<Kind> {
         _ => return None,
     })
 }
+
+const NODE_MANAGERS: &[&str] = &[
+    "/npm/bin/npm-cli.js", "/npm/bin/npx-cli.js", "/pnpm/bin/pnpm.cjs", "/pnpm/bin/pnpm.mjs", "/yarn/bin/yarn.js",
+    "/corepack/dist/npm.js", "/corepack/dist/pnpm.js", "/corepack/dist/yarn.js",
+];
 
 const ANY: &[&str] = &["syncthing", "restic", "borg", "baloo_file", "tracker-extract", "localsearch-ext", "clamscan", "clamd"];
 const COPIERS: &[&str] = &["cp", "tar", "rsync", "rclone", "zip", "grep", "rg"];
@@ -77,7 +89,8 @@ fn usual(kind: Kind) -> &'static [&'static str] {
         ],
         Kind::Cloud => &["aws", "gcloud", "gcloud.py", "kubectl", "helm", "k9s", "terraform", "tofu", "az", "doctl", "eksctl", "docker"],
         Kind::Token => &["git", "git-credential-store", "gh", "twine", "ftp"],
-        Kind::Browser => BROWSER,
+        Kind::Agent => &["claude", "codex", "opencode"],
+        Kind::Browser | Kind::Extensions => BROWSER,
         Kind::Vault => &["gnome-keyring-daemon", "gpg", "gpg2", "gpg-agent", "keyboxd", "pass", "kwalletd5", "kwalletd6", "seahorse"],
         Kind::Wallet => &["bitcoind", "bitcoin-qt"],
         Kind::Hashes => &[
@@ -90,17 +103,39 @@ fn usual(kind: Kind) -> &'static [&'static str] {
     }
 }
 
+pub fn may_be_empty(name: &str) -> bool {
+    matches!(name, ".npmrc" | ".pypirc" | ".netrc")
+}
+
+pub fn holds_secret(name: &str, text: &str) -> bool {
+    if name == ".netrc" {
+        return text.split_whitespace().any(|w| matches!(w, "password" | "passwd" | "account"));
+    }
+    let signs_in = |value: &str| value.split("://").skip(1).any(|at| at.split(['/', ' ']).next().is_some_and(|host| host.contains('@')));
+    text.lines().map(str::trim).filter(|l| !l.starts_with(['#', ';'])).any(|line| {
+        if signs_in(line) {
+            return true;
+        }
+        let split = if name == ".pypirc" { line.split_once(['=', ':']) } else { line.split_once('=') };
+        let (key, value) = split.unwrap_or((line, ""));
+        let key = key.trim().to_ascii_lowercase();
+        let secret = ["_auth", "password", "token", "secret"].iter().any(|k| key.contains(k)) || key.ends_with("key");
+        let value = value.trim().trim_matches(['"', '\'']);
+        let elsewhere = value.starts_with("${") && value.find('}') == Some(value.len() - 1);
+        secret && (name == ".pypirc" || !value.is_empty() && !elsewhere)
+    })
+}
+
 pub fn file_name(path: &str) -> &str {
     path.trim_end_matches(" (deleted)").rsplit('/').next().unwrap_or(path)
 }
 
-pub fn is_usual(kind: Kind, path: &str, comm: &str) -> bool {
+pub fn is_usual(kind: Kind, path: &str) -> bool {
     let (name, of) = (file_name(path), usual(kind));
-    let comm = comm.split(' ').next().unwrap_or_default();
-    let in_node = (name == "node" || name.ends_with(".js") || name.ends_with(".cjs")) && ["npm", "pnpm", "yarn"].contains(&comm);
+    let manager = kind == Kind::Token && NODE_MANAGERS.iter().any(|m| path.ends_with(m));
     let cargo = kind == Kind::Token && name == "cargo" && path.contains("/.rustup/toolchains/");
     let signs_in = |n: &str| kind == Kind::Token && managers::ALL.iter().any(|m| m.signs_in && m.names.iter().any(|one| one.split(' ').next() == Some(n)));
-    cargo || is_packaged(path) && (ANY.contains(&name) || of.contains(&name) || signs_in(name) || in_node && signs_in(comm))
+    cargo || is_packaged(path) && (ANY.contains(&name) || of.contains(&name) || signs_in(name) || manager)
 }
 
 pub fn reads_all(path: &str) -> bool {
@@ -153,6 +188,12 @@ mod tests {
             ("/home/a/w/.env", Some(Kind::Env)),
             ("/home/a/w/.env.example", None),
             ("/home/a/w/.envrc", None),
+            ("/home/a/.claude/.credentials.json", Some(Kind::Agent)),
+            ("/home/a/.codex/auth.json", Some(Kind::Agent)),
+            ("/home/a/.local/share/opencode/auth.json", Some(Kind::Agent)),
+            ("/home/a/.claude/settings.json", None),
+            ("/home/a/w/auth.json", None),
+            ("/home/a/.config/chromium/Default/Local Extension Settings/abc/000003.log", Some(Kind::Extensions)),
         ] {
             assert_eq!(of(path), kind, "{path}");
         }
@@ -160,16 +201,40 @@ mod tests {
 
     #[test]
     fn knows_who_reads_them() {
-        assert!(is_usual(Kind::Ssh, "/usr/bin/ssh", "ssh"));
-        assert!(!is_usual(Kind::Ssh, "/home/a/bin/ssh", "ssh"));
-        assert!(!is_usual(Kind::Ssh, "/usr/bin/cat", "cat"));
-        assert!(!is_usual(Kind::Cloud, "/usr/bin/ssh", "ssh"));
-        assert!(is_usual(Kind::Browser, "/opt/brave-bin/brave", "brave"));
-        assert!(is_usual(Kind::Token, "/usr/lib/node_modules/npm/bin/npm-cli.js", "npm install x"));
-        assert!(is_usual(Kind::Token, "/usr/bin/node", "npm install x"));
-        assert!(!is_usual(Kind::Ssh, "/usr/bin/python3.13", "ssh"));
-        assert!(!is_usual(Kind::Ssh, "/usr/bin/scp", "scp"));
-        assert!(is_usual(Kind::Vault, "/usr/bin/gnome-keyring-daemon", "gnome-keyring-d"));
-        assert!(is_usual(Kind::Ssh, "/usr/bin/syncthing", "syncthing"));
+        assert!(is_usual(Kind::Ssh, "/usr/bin/ssh"));
+        assert!(!is_usual(Kind::Ssh, "/home/a/bin/ssh"));
+        assert!(!is_usual(Kind::Ssh, "/usr/bin/cat"));
+        assert!(!is_usual(Kind::Cloud, "/usr/bin/ssh"));
+        assert!(is_usual(Kind::Browser, "/opt/brave-bin/brave"));
+        assert!(is_usual(Kind::Token, "/usr/lib/node_modules/npm/bin/npm-cli.js"));
+        assert!(!is_usual(Kind::Token, "/usr/bin/node"));
+        assert!(!is_usual(Kind::Token, "/home/a/w/node_modules/x/npm/bin/npm-cli.js"));
+        assert!(is_usual(Kind::Agent, "/usr/bin/codex"));
+        assert!(!is_usual(Kind::Agent, "/home/a/bin/claude"));
+        assert!(!is_usual(Kind::Agent, "/usr/bin/cat"));
+        assert!(!is_usual(Kind::Ssh, "/usr/bin/python3.13"));
+        assert!(!is_usual(Kind::Ssh, "/usr/bin/scp"));
+        assert!(is_usual(Kind::Vault, "/usr/bin/gnome-keyring-daemon"));
+        assert!(is_usual(Kind::Ssh, "/usr/bin/syncthing"));
+    }
+
+    #[test]
+    fn knows_which_settings_hold_a_secret() {
+        for (name, text, holds) in [
+            (".npmrc", "min-release-age=7\n", false),
+            (".npmrc", "# _authToken=x\nregistry=https://r.example/\n", false),
+            (".npmrc", "//r.example/:_authToken=${NPM_TOKEN}\n", false),
+            (".npmrc", "//r.example/:_authToken=abc\n", true),
+            (".npmrc", "_auth = \"YTpi\"\n", true),
+            (".npmrc", "//r.example/:_password=YTpi\n", true),
+            (".npmrc", "proxy=http://a:b@proxy.example:80\n", true),
+            (".pypirc", "[distutils]\nindex-servers =\n    pypi\n[pypi]\nusername = a\n", false),
+            (".pypirc", "[pypi]\npassword: abc\n", true),
+            (".pypirc", "[pypi]\npassword =\n  abc\n", true),
+            (".netrc", "machine a.example login anonymous\n", false),
+            (".netrc", "machine a.example\n  login a\n  password b\n", true),
+        ] {
+            assert_eq!(holds_secret(name, text), holds, "{text}");
+        }
     }
 }

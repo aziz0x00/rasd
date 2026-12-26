@@ -91,7 +91,7 @@ happened, which program did it, and what started that program. By default, the g
 | New rights: administrators, `sudo` rules, SUID | ☑️ 23 of 23 | rights given for a moment: quiet list |
 | Network attacks: false routers and DNS servers, port scans | ☑️ 12 of 12 | attacks already under way on the first visit |
 | Unknown programs online, remote shells, open ports | ☑️ 11 of 11 | `nc \| bash`, renamed tunnels, misused system tools |
-| Theft of keys, browser logins and passwords | 🟡 13 of 14 | renamed key files |
+| Theft of keys, passwords, browser logins and wallets, AI sign-ins | 🟡 13 of 14 | renamed key files |
 | Malicious packages and extensions | 🟡 21 of 22 | look-alike names, disguised scripts |
 | Hidden and disguised programs | 🟡 6 of 9 | programs only in a temporary or hidden folder |
 | Tampering with logs, firewall and system programs | 🟡 10 of 13 | new programs in system folders, emptied history and logs: quiet list |

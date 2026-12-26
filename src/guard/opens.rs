@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 const FILES: &[&str] = &[
     "shadow", "gshadow", "Login Data", "Login Data For Account", "Cookies", "logins.json", "key4.db",
     "cookies.sqlite", ".git-credentials", ".netrc", "hosts.yml", "credentials.toml", ".npmrc", ".pypirc",
-    "wallet.dat",
+    "wallet.dat", ".credentials.json", "auth.json",
 ];
-const FOLDERS: &[&str] = &[".ssh", ".aws", ".kube", "private-keys-v1.d", ".password-store", "keyrings", "gcloud"];
+const FOLDERS: &[&str] = &[".ssh", ".aws", ".kube", "private-keys-v1.d", ".password-store", "keyrings", "gcloud", "Local Extension Settings"];
 const PREFIX: &[u8; 4] = b".env";
 
 const STARTS: &[&str] = &[
