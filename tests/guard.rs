@@ -154,7 +154,7 @@ fn catches_new_startup_entries() {
     // The folder for these doesn't exist yet, as on most machines.
     s.write("home/.config/systemd/user/dbus-helper.service", "[Service]\nExecStart=-/home/a/.x --key secret\nRestart=always\n");
     let f = s.wait_for("New service of yours");
-    assert!(f.text.ends_with("which starts /home/a/.x"), "{f:?}");
+    assert!(f.text.contains("which starts /home/a/.x"), "{f:?}");
     s.write("root/etc/systemd/system/sys-helper.service", "[Service]\nExecStart=/var/lib/x\n");
     s.wait_for("New system service");
     s.write("root/etc/systemd/system/ssh.service.d/override.conf", "[Service]\nExecStart=/var/lib/y\n");

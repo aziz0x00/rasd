@@ -48,6 +48,7 @@ or `S` inside Rasd, asks about one part at a time:
 | History and alerts | a small recorder, which also runs the guard | no |
 | First scan | the weak spots and odd things that are there already | no |
 | Network per app | who sends and receives what, every program that starts, and who reads your keys | yes |
+| Firewall | which open ports the firewall lets others reach | yes |
 | Bait files | two fake keys that give away whoever looks for keys | no |
 | Hard to stop | the guard runs as a service that only root can stop | yes |
 | Names of hosts | `github.com` next to its address | yes |

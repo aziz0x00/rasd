@@ -501,8 +501,25 @@ pub fn address(ui: &Ui, c: &mut Canvas, mut a: Area, addr: IpAddr) {
     let hour = |ts: Option<i64>| ts.map_or(String::new(), |ts| format!("{} {}", when::day(ts), when::clock(ts)));
     let alerts = ui.alerts.all.iter().filter(|f| f.fact("Address").is_some_and(|text| mentions(text, addr))).count();
     let names: Vec<&str> = ui.history.names.all_of(addr).collect();
+    let rows = sites::rows(&names, ui.named == Some(addr), a.w - 10);
+    // Room is kept for the other facts.
+    let shown = rows.len().min((a.tall() - 6).max(1) as usize);
+    c.put(a.x, a.y, if names.len() > 1 { "Names" } else { "Name" }, t.dim);
+    if names.is_empty() {
+        c.bold(a.x + 10, a.y, "unknown", t.strong);
+    }
+    for (i, ((name, more), y)) in rows.iter().take(shown).zip(a.y..).enumerate() {
+        if i + 1 == shown && shown < rows.len() {
+            c.put(a.x + 10, y, &format!("and {} lines more", rows.len() - i), t.faint);
+        } else if name.is_empty() {
+            c.put(a.x + 10, y, more, t.faint);
+        } else {
+            let end = c.bold(a.x + 10, y, &cut(name, a.w - 10), t.strong) + 2;
+            c.put(end, y, &cut(more, a.x + a.w - end), t.dim);
+        }
+    }
+    a = a.down(shown.max(1) as i32);
     let facts = [
-        (if names.len() > 1 { "Names" } else { "Name" }, if names.is_empty() { "unknown".into() } else { names.join("  ") }),
         ("Received", bytes(sum(0))),
         ("Sent", bytes(sum(1))),
         ("First", hour(ui.all_links.iter().filter_map(|l| Some(l.seen?.0)).min())),

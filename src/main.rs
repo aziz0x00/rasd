@@ -1,6 +1,7 @@
 //! The command people type: the full-screen interface, or plain text for one question.
 
 use rasd::agent::{self, Choice};
+use rasd::verdict::{self, Verdict};
 use rasd::app::Via;
 use rasd::net::counters::{Peer, Talk};
 use rasd::net::log;
@@ -11,6 +12,7 @@ use rasd::sample::Sampler;
 use rasd::store::{HOURS, MINUTES, Store, TALKS, TIERS, default_dir};
 use rasd::units::{bytes, kib, part, peer, percent};
 use rasd::{setup, time, ui};
+use std::os::unix::process::CommandExt;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::io::{self, IsTerminal, Write};
@@ -33,9 +35,11 @@ Usage: rasd [command]
   alerts                 What the guard found, and what it is able to check
   alerts <number>...     All that is known about these alerts
   alerts quiet           What it noticed that means little by itself
+  alerts paused          What it would have paused. It pauses nothing yet
   agent                  Which AI agent looks at new alerts
   agent <name> [session] Choose it, such as: rasd agent claude. off stops it
   agent run <program>    Pass alerts to a program of your own instead
+  talk <number>          Open the session in which the agent looked at this alert
   sources                Where other people's code comes from, and what is seen of it
   status                 What is recorded, and how much space it takes
   --version              Which version this is
@@ -63,12 +67,14 @@ fn main() {
         ["audit", rest @ ..] => rasd::audit::command(rest),
         ["alerts"] => alerts(&mut out),
         ["alerts", "quiet"] => quiet(&mut out),
+        ["alerts", "paused"] => paused(&mut out),
         ["agent"] => agents(&mut out),
         ["agent", "off"] => choose(Choice::Nothing),
         ["agent", "run", program, args @ ..] => own_program(program, args),
         ["agent", name] => agent_for(name, None),
         ["agent", name, session] => agent_for(name, Some(session)),
         ["alerts", numbers @ ..] => details(&mut out, numbers),
+        ["talk", number] => talk(number),
         ["sources"] => sources(&mut out),
         ["status"] => status(&mut out),
         [] if io::stdin().is_terminal() && io::stdout().is_terminal() => {
@@ -313,19 +319,25 @@ fn apps(out: &mut String) -> Done {
 
 /// Shows every way in, whether or not the guard runs.
 fn exposed(out: &mut String) -> Done {
-    use rasd::ways::{bluetooth, network, ports, tunnels, usb};
+    use rasd::ways::{bluetooth, firewall, network, ports, tunnels, usb};
     let open = ports::open()?;
     let mut owners = ports::Owners::default();
     owners.refresh(&open);
+    let (rules, links) = (firewall::Firewall::read(), firewall::links());
     *out += &format!("{:<11}{:<24}{:<26}FROM\n", "PORT", "APP", "ADDRESS");
     // One that listens on both IPv4 and IPv6 is there twice.
     let mut lines: Vec<String> = Vec::new();
     for p in &open {
         let from = match p.reach {
-            ports::Reach::Network => "network",
-            ports::Reach::Discovery => "network, group messages only",
-            ports::Reach::Temporary => "network, temporary",
-            ports::Reach::Local => "this computer",
+            ports::Reach::Local => "this computer".to_string(),
+            reach => {
+                let access = rules.as_ref().map_or("unknown", |r| r.of(p, &links).name());
+                match reach {
+                    ports::Reach::Discovery => format!("{access}, group messages only"),
+                    ports::Reach::Temporary => format!("{access}, temporary"),
+                    _ => access.to_string(),
+                }
+            }
         };
         let port = format!("{} {}", if p.tcp { "tcp" } else { "udp" }, p.port);
         let addr = if p.addr.is_unspecified() { "any".to_string() } else { p.addr.to_string() };
@@ -335,7 +347,12 @@ fn exposed(out: &mut String) -> Done {
         }
     }
     out.extend(lines);
-    *out += "Whether a firewall is in the way can't be known without root.\n\nTunnels\n";
+    *out += match rules.and_then(|r| r.on(&links)) {
+        Some(true) => "The firewall is on.",
+        Some(false) => "No firewall is on.",
+        None => "What the firewall does isn't known. rasd setup can tell it.",
+    };
+    *out += "\n\nTunnels\n";
     let tunnels = tunnels::open();
     for t in &tunnels {
         let from = if t.public { "the internet" } else { "another computer" };
@@ -420,6 +437,17 @@ fn quiet(out: &mut String) -> Done {
     Ok(())
 }
 
+fn paused(out: &mut String) -> Done {
+    let dir = default_dir().ok_or("no home directory; set RASD_DIR")?;
+    let paused = guard::paused(&dir)?;
+    list(out, &paused, &format!("{}/guard/pauses", dir.display()));
+    *out += match paused.is_empty() {
+        true => "Nothing would have been paused yet.\n",
+        false => "\nNothing was paused. This is a record of what would have been.\n",
+    };
+    Ok(())
+}
+
 fn agents(out: &mut String) -> Done {
     let home = std::path::PathBuf::from(std::env::var_os("HOME").ok_or("no home directory")?);
     *out += &match Choice::current() {
@@ -430,9 +458,9 @@ fn agents(out: &mut String) -> Done {
     if found.is_empty() {
         *out += "No agent that Rasd knows is installed here.\n";
     } else {
-        *out += "\nFound here:\n";
+        *out += &format!("\nEach of them: {}\n\nFound here:\n", agent::MAY);
         for (a, _) in found {
-            *out += &format!("  {:<10}{}\n", a.id, a.may);
+            *out += &format!("  {}\n", a.id);
         }
     }
     *out += "\n  rasd agent <name>             choose one, which starts a new session for each alert\n  \
@@ -451,10 +479,6 @@ fn agent_for(name: &str, session: Option<&str>) -> Done {
     let home = std::path::PathBuf::from(std::env::var_os("HOME").ok_or("no home directory")?);
     let session = session.map(|id| agent::session(a, id, &home, &std::env::current_dir().unwrap_or_else(|_| home.clone())));
     let session = session.transpose()?;
-    if !a.limited {
-        println!("{}", a.may);
-        println!("An alert holds text that an attacker may have written, which could talk it into things.");
-    }
     if session.is_some() {
         println!("Alert text becomes part of that session. When you work in it later, with your usual rights, the agent still has it in mind.");
     }
@@ -490,7 +514,31 @@ fn details(out: &mut String, numbers: &[&str]) -> Done {
     let numbers = numbers.iter().map(|n| n.trim_start_matches('#').parse());
     let numbers: Vec<u64> = numbers.collect::<Result<_, _>>().map_err(|_| "give the numbers that rasd alerts shows")?;
     *out += &tell::report(&dir, &numbers)?;
+    let decided = verdict::all(&dir);
+    for (n, f) in guard::numbered(&dir)?.iter().filter(|a| numbers.contains(&a.0)) {
+        if let Some(l) = decided.get(&(*n, f.ts)) {
+            let verdict = l.verdict.map_or("no verdict", Verdict::text);
+            *out += &format!("\nAlert {n}, as {} saw it: {verdict}\n", l.agent);
+            if !l.note.is_empty() {
+                *out += &format!("  {}\n", l.note);
+            }
+        }
+    }
     Ok(())
+}
+
+/// Replaces this program with the agent, in the session where it looked at an alert.
+fn talk(number: &str) -> Done {
+    let dir = default_dir().ok_or("no home directory; set RASD_DIR")?;
+    let number: u64 = number.trim_start_matches('#').parse().map_err(|_| "give a number that rasd alerts shows")?;
+    let ts = guard::numbered(&dir)?.into_iter().find(|a| a.0 == number).map(|a| a.1.ts);
+    let l = ts.and_then(|ts| verdict::all(&dir).remove(&(number, ts)));
+    let l = l.filter(|l| !l.session.is_empty()).ok_or("no agent session is known for this alert")?;
+    let agent = agent::known(&l.agent).ok_or("Rasd doesn't know this agent")?;
+    let program = agent::find(agent.id).ok_or_else(|| format!("{} isn't installed", agent.name))?;
+    println!("{} has no tools here. For it to read or act, open session {} yourself.", agent.name, l.session);
+    let error = agent::talk(agent, &program, &l.session).current_dir(&l.folder).exec();
+    Err(error.into())
 }
 
 fn alerts(out: &mut String) -> Done {

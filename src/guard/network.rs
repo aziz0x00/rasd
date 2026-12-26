@@ -64,6 +64,7 @@ pub struct Networks {
     connection: Option<Connection>,
     refused: Option<i64>,
     redirects: Option<u64>,
+    received: Option<(i64, i64)>,
     /// Addresses that nobody had at the last look.
     missing: HashSet<IpAddr>,
     owners: Owners,
@@ -157,14 +158,25 @@ impl Networks {
         let refused = network::refused();
         let more = refused.zip(self.refused).map_or(0, |(now, before)| now - before);
         self.refused = refused;
-        if more >= SEARCH_IN && is_due(g, "scan in") {
-            let text = format!("Another computer tried many ports of this one: {more} connections refused within seconds");
+        // Programs that close many connections to this computer itself are counted as well. At
+        // most as many of these as it sent to itself can be theirs, and the rest had to come in.
+        let received = network::received();
+        let (own, others) = received.zip(self.received).map_or((0, 0), |(now, then)| (now.0 - then.0, now.1 - then.1));
+        self.received = received;
+        let outside = (more - own).min(others.max(0));
+        if outside >= SEARCH_IN && is_due(g, "scan in") {
+            // Without root it can't be told who it was, or which ports.
+            let text = format!("{outside} connections from outside were refused within seconds, as when another computer tries many ports of this one");
             // Every computer that the whole internet can reach is searched all the time.
             if self.before.gateway.as_ref().is_some_and(|g| is_far(g.addr, 32)) {
                 g.note(NETWORK, "scan in", text);
             } else {
                 g.report_again(NETWORK, text);
             }
+        }
+        // Much traffic to itself could also cover a search, so it is still noted.
+        if outside < SEARCH_IN && more >= SEARCH_IN && is_due(g, "refused") {
+            g.note(NETWORK, "refused", format!("{more} connections were refused within seconds, which programs here may have done"));
         }
         // Only the network itself, and only what is new, so that one search is told of once.
         let card = self.before.gateway.as_ref().and_then(|g| g.changes.split(' ').next()?.parse::<u32>().ok());

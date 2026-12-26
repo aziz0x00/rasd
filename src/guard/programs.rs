@@ -298,11 +298,31 @@ pub fn space(pid: &str) -> Option<u64> {
     fs::metadata(format!("/proc/{pid}/ns/pid")).ok().map(|m| m.ino())
 }
 
+/// Whether a process lives in a container: it sees other processes and other files than we do.
+/// Without the second it is a program of this computer that hid in its own space, as anyone can.
+/// `None` if that can't be told.
+pub fn contained(pid: i32) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let root = |path: String| fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+    Some(root(format!("/proc/{pid}/root/"))? != root("/".into())?)
+}
+
 /// Whether a process is still the one that was made `start` nanoseconds after boot, and not a
 /// later one with the same id.
 pub fn is_same(pid: i32, start: u64) -> bool {
     let tick = 1_000_000_000 / crate::procfs::ticks_per_second().max(1);
     made(pid).is_some_and(|ticks| ticks.abs_diff(start / tick) <= 1)
+}
+
+/// When a process that still runs was made.
+pub fn started(pid: i32) -> Option<u64> {
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let after = &stat[stat.iter().rposition(|b| *b == b')')? + 1..];
+    let after = String::from_utf8_lossy(after).into_owned();
+    // One that has ended, and waits for its parent to hear of it, runs no more.
+    let mut fields = after.split_whitespace();
+    fields.next().filter(|state| !matches!(*state, "Z" | "X"))?;
+    fields.nth(18)?.parse().ok()
 }
 
 /// When a process was made, in clock ticks after boot.
@@ -613,6 +633,11 @@ pub fn only_root_writes(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn we_are_in_no_container() {
+        assert_eq!(contained(std::process::id() as i32), Some(false));
+    }
 
     #[test]
     fn odd_places() {

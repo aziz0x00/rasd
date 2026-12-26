@@ -41,7 +41,7 @@ fn noted(recent: &Recent, pid: i32) -> Option<&Suspect> {
 
 /// A process and those above it, the closest first. `known` are parents that were noted while it
 /// ran, which is all there is once it has ended.
-fn chain(pid: i32, known: &[i32], recent: &Recent) -> Vec<i32> {
+pub(super) fn chain(pid: i32, known: &[i32], recent: &Recent) -> Vec<i32> {
     let mut all = vec![pid];
     all.extend(known.iter().copied().take_while(|p| *p > 1));
     while all.len() < 32 {
@@ -61,7 +61,7 @@ fn terminal(pid: i32) -> bool {
 }
 
 /// Whether this is a shell that somebody types into.
-fn typed_into(pid: i32, name: &str) -> bool {
+pub(super) fn typed_into(pid: i32, name: &str) -> bool {
     let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     let mut args = line.split(|b| *b == 0).skip(1).filter(|a| !a.is_empty());
     SHELLS.contains(&name) && args.all(|a| a.starts_with(b"-") && a != b"-c") && terminal(pid)
@@ -138,7 +138,8 @@ impl Reads {
         for o in all {
             // A container's files are its own. But one can be made without root that sees the
             // real ones.
-            if space.is_none_or(|own| own == o.space) || o.uid == user && self.is_at_home(&o) {
+            let here = space.is_none_or(|own| own == o.space) || programs::contained(o.pid) == Some(false);
+            if here || o.uid == user && self.is_at_home(&o) {
                 self.judge(g, &o, recent, builds, learning);
             }
         }
@@ -181,9 +182,10 @@ impl Reads {
         }
         let file = format!("{}/{}", o.names[1], o.names[0]);
         let suspect = noted(recent, o.pid).cloned().unwrap_or_else(|| Suspect::of(o.pid));
-        let above = parents.get(1).map(|p| (*p, programs::name(*p)));
+        // As noted when it started, as a script that ends at once leaves nobody to ask.
+        let above = noted(recent, o.pid).and_then(|s| s.parent.clone()).or_else(|| parents.get(1).map(|p| (*p, programs::name(*p))));
         let family = Family::of(above, recent);
-        let installer = family.installer().map(String::from);
+        let installer = family.stranger().map(String::from);
         let key = ways::steady(&path);
         let started = installer.as_ref().map(|i| format!(", started by {i},")).unwrap_or_default();
 
@@ -196,7 +198,10 @@ impl Reads {
                     g.note(CHECK, &format!("bait {key}"), text);
                     self.join(g, &parents, &path, Kind::Ssh, &file, recent);
                 } else {
-                    g.blaming(suspect, |g| g.report(CHECK, &format!("bait {key}"), text));
+                    g.blaming(suspect, |g| {
+                        g.would_pause(CHECK, &text);
+                        g.report(CHECK, &format!("bait {key}"), text)
+                    });
                 }
             }
             return;
@@ -212,7 +217,12 @@ impl Reads {
         if odd || installer.is_some() && kind != Kind::Env {
             let why = oddity(&path).filter(|_| odd).map(|w| format!(", which {w},")).unwrap_or_default();
             let text = format!("{path}{why}{started} read {} ({file})", kind.what());
-            g.blaming(suspect, |g| g.report(CHECK, &format!("read {key} {}", kind.what()), text));
+            g.blaming(suspect, |g| {
+                if installer.is_some() {
+                    g.would_pause(CHECK, &text);
+                }
+                g.report(CHECK, &format!("read {key} {}", kind.what()), text)
+            });
             return;
         }
         if kind == Kind::Env {
@@ -259,6 +269,11 @@ impl Reads {
         tell(g, root, tale);
     }
 
+    /// Adds to the stories that logs or history were just emptied.
+    pub fn saw_wiped(&mut self) {
+        self.stories.wiped = Some(time::awake());
+    }
+
     /// Adds who talks to the internet to the stories.
     pub fn look_at_talkers(&mut self, g: &mut Guard, recent: &Recent) {
         let quiet = self.stories.quiet_ones();
@@ -279,7 +294,12 @@ fn tell(g: &mut Guard, root: i32, tale: Option<Tale>) {
     let Some(tale) = tale else { return };
     let key = format!("story {}", ways::steady(&tale.key));
     match tale.alert {
-        true => g.blaming(Suspect::of(root), |g| g.report(CHECK, &key, tale.text)),
+        true => g.blaming(Suspect::of(root), |g| {
+            if tale.pause {
+                g.would_pause(CHECK, &tale.text);
+            }
+            g.report(CHECK, &key, tale.text)
+        }),
         false => g.note(CHECK, &key, tale.text),
     };
 }

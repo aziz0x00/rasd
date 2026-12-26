@@ -5,6 +5,7 @@ use super::{Level, Weak, quote};
 use crate::guard::code;
 use crate::guard::programs::matches;
 use crate::guard::shell;
+use crate::ways::firewall::{self, Firewall};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -55,7 +56,7 @@ const KEYS: &[&str] = &[
 ];
 
 /// Programs that people type passwords into, or that are trusted with keys.
-const TRUSTED: &[&str] = &["sudo", "sudoedit", "su", "doas", "pkexec", "passwd", "ssh", "ssh-add", "ssh-agent", "gpg", "gpg-agent", "login", "polkit", "cryptsetup"];
+pub(crate) const TRUSTED: &[&str] = &["sudo", "sudoedit", "su", "doas", "pkexec", "passwd", "ssh", "ssh-add", "ssh-agent", "gpg", "gpg-agent", "login", "polkit", "cryptsetup"];
 
 const CHANGE: &str = "Any program that runs with those rights could change it, and have root run what it wants.";
 
@@ -658,77 +659,19 @@ pub fn sudo(root: &Path) -> Vec<Weak> {
     out
 }
 
-/// Whether the rules of the kernel's firewall keep anything from coming in. This only reads them.
-/// `None` if they can't be read, which takes root.
+/// Whether the kernel's firewall keeps out what nothing asked for. This only reads the rules.
+/// `None` if they can't be read, which takes root, or can't be followed.
 pub fn filters(root: &Path) -> Option<bool> {
-    let run = |program: &str, args: &[&str]| {
-        let out = std::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-    };
     // Asking would load these parts of the kernel if they aren't there yet.
     let built_in = || {
         let release = text(Path::new("/proc/sys/kernel/osrelease"));
         text(&Path::new("/usr/lib/modules").join(release.trim()).join("modules.builtin")).contains("/nf_tables.ko")
     };
-    let mut known = true;
-    if root.join("sys/module/nf_tables").exists() || built_in() {
-        match run("nft", &["list", "ruleset"]) {
-            Some(rules) if keeps_out(&rules) => return Some(true),
-            Some(_) => {}
-            None => known = false,
-        }
+    let old = ["ip_tables_names", "ip6_tables_names"].iter().any(|n| text(&root.join("proc/net").join(n)).lines().any(|l| l == "filter"));
+    if !old && !root.join("sys/module/nf_tables").exists() && !built_in() {
+        return Some(false);
     }
-    for (names, program) in [("ip_tables_names", "iptables-legacy"), ("ip6_tables_names", "ip6tables-legacy")] {
-        let names = fs::read_to_string(root.join("proc/net").join(names));
-        if names.is_ok_and(|n| n.lines().any(|l| l == "filter")) {
-            match run(program, &["-S", "INPUT"]) {
-                Some(rules) if rules.lines().any(|l| l == "-P INPUT DROP" || ["-A INPUT -j DROP", "-A INPUT -j REJECT"].iter().any(|a| l.starts_with(a))) => return Some(true),
-                Some(_) => {}
-                None => known = false,
-            }
-        }
-    }
-    known.then_some(false)
-}
-
-/// Whether a chain for what comes in turns away all that isn't let in, by itself or in one it leads
-/// to. A ban of a few addresses is no firewall.
-fn keeps_out(rules: &str) -> bool {
-    let mut chains: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut name = "";
-    for line in rules.lines().map(str::trim) {
-        if let Some(n) = line.strip_prefix("chain ") {
-            name = n.trim_end_matches(['{', ' ']);
-        } else {
-            chains.entry(name).or_default().push(line);
-        }
-    }
-    let mut todo: Vec<&str> = chains.iter().filter(|c| c.1.iter().any(|l| l.contains("hook input"))).map(|c| *c.0).collect();
-    let mut seen = HashSet::new();
-    while let Some(chain) = todo.pop().filter(|_| seen.len() < 1000) {
-        if !seen.insert(chain) {
-            continue;
-        }
-        for line in chains.get(chain).into_iter().flatten() {
-            let words: Vec<&str> = line.split([' ', ';']).collect();
-            let policy = line.contains("hook input") && line.contains("policy drop");
-            let after = if words[0] == "counter" { words.get(5) } else { words.first() };
-            if policy || after.is_some_and(|w| matches!(*w, "drop" | "reject")) {
-                return true;
-            }
-            todo.extend(words.windows(2).filter(|w| matches!(w[0], "jump" | "goto")).map(|w| w[1]));
-        }
-    }
-    false
-}
-
-/// A firewall that is set to run, by name.
-pub fn firewall_service() -> Option<&'static str> {
-    let services = ["ufw", "firewalld", "nftables", "iptables", "netfilter-persistent", "shorewall", "opensnitchd"];
-    let mut ask = std::process::Command::new("systemctl");
-    let out = ask.arg("is-active").args(services).stdin(std::process::Stdio::null()).output().ok()?;
-    let out = String::from_utf8_lossy(&out.stdout).into_owned();
-    out.lines().zip(services).find(|(state, _)| *state == "active").map(|(_, name)| name)
+    Firewall::parse(&firewall::list().ok()?).on(&firewall::links())
 }
 
 /// Signs of harm in a script or in a file that a shell reads at each start.
@@ -887,16 +830,6 @@ mod tests {
         rights(&key, 0o600);
         assert!(f.found(keys).is_empty());
         assert_eq!(f.found(impostors), [format!("impostor {}", f.0.home.join(".local/bin/sudo").display())]);
-    }
-
-    #[test]
-    fn reads_firewall_rules() {
-        let table = |input: &str, more: &str| format!("table inet filter {{\n\tchain input {{\n\t\ttype filter hook input priority 0; {input}\n\t}}\n{more}}}\n");
-        assert!(keeps_out(&table("policy drop;", "")));
-        assert!(!keeps_out(&table("policy accept;", "\tchain forward {\n\t\ttype filter hook forward priority 0; policy drop;\n\t}\n")));
-        assert!(keeps_out(&table("policy accept;\n\t\tjump more", "\tchain more {\n\t\ttcp dport 22 accept\n\t\tcounter packets 1 bytes 2 reject with icmp port-unreachable\n\t}\n")));
-        assert!(!keeps_out(&table("policy accept;\n\t\tjump ban", "\tchain ban {\n\t\tip saddr 1.2.3.4 counter packets 1 bytes 2 drop\n\t}\n")));
-        assert!(!keeps_out(""));
     }
 
     #[test]

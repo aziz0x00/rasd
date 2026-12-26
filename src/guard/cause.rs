@@ -31,6 +31,8 @@ pub struct Suspect {
     pub uid: Option<u32>,
     pub path: Option<String>,
     pub parent: Option<(i32, String)>,
+    /// Those above the parent, the closest first, where they were noted while they ran.
+    pub above: Vec<(i32, String)>,
     /// Whether it was compiled here, by whoever started it.
     pub built: bool,
     /// The program in an odd place that it is, or that started it.
@@ -44,7 +46,7 @@ impl Suspect {
 
     pub fn noted(s: &Start, path: Option<String>) -> Self {
         let start = Some(s.start / (1_000_000_000 / ticks_per_second().max(1)));
-        Suspect { pid: s.pid, start, uid: Some(s.uid), path, parent: Some((s.parent, s.parent_name.clone())), built: false, from: None }
+        Suspect { pid: s.pid, start, uid: Some(s.uid), path, parent: Some((s.parent, s.parent_name.clone())), ..Default::default() }
     }
 }
 
@@ -113,13 +115,18 @@ impl Cause {
         let start = me.as_ref().map(|m| m.1).or(s.start)?;
         let mut all = HashMap::new();
         let mut parents: Vec<Parent> = Vec::new();
-        let mut next = me.as_ref().map(|m| m.0.ppid).or(s.parent.as_ref().map(|p| p.0)).unwrap_or(0);
+        let noted = || s.parent.iter().chain(&s.above);
+        // Where the whole line was noted, it holds even after a parent has ended and another process
+        // has taken its children in.
+        let line = s.parent.as_ref().filter(|_| !s.above.is_empty()).map(|p| p.0);
+        let mut next = line.or(me.as_ref().map(|m| m.0.ppid)).or(s.parent.as_ref().map(|p| p.0)).unwrap_or(0);
         while next > 0 && parents.len() < PARENTS && !all.contains_key(&next) {
             // A later process can have the id of a parent that ended.
             let Some((info, made)) = info(&mut proc, next).filter(|p| p.1 <= start) else {
-                let known = s.parent.as_ref().filter(|p| p.0 == next && !p.1.is_empty());
-                parents.extend(known.map(|p| Parent { pid: next, start: None, name: p.1.clone() }));
-                break;
+                let Some(at) = noted().position(|p| p.0 == next && !p.1.is_empty()) else { break };
+                parents.extend(noted().nth(at).map(|p| Parent { pid: next, start: None, name: p.1.clone() }));
+                next = noted().nth(at + 1).map_or(0, |p| p.0);
+                continue;
             };
             parents.push(Parent { pid: next, start: Some(made), name: info.name.clone() });
             next = all.entry(next).or_insert(info).ppid;
@@ -246,10 +253,15 @@ mod tests {
 
         // It is gone, but the kernel noted it.
         let path = Some("/tmp/x/tool".to_string());
-        let gone = Suspect { pid, start: Some(cause.start), uid: Some(7), path, parent: Some((me, "me".into())), built: false, from: None };
+        let gone = Suspect { pid, start: Some(cause.start), uid: Some(7), path, parent: Some((me, "me".into())), ..Default::default() };
         let left = Cause::read(&gone).unwrap();
         assert_eq!((&*left.name, left.uid, left.parents[0].pid), ("tool", Some(7), me));
         assert!(left.ended.is_some() && left.app.is_some());
+        // A parent that has ended too doesn't hide what was above it.
+        let (shell, above) = (Some((i32::MAX, "zsh".into())), vec![(me, "me".into())]);
+        let further = Cause::read(&Suspect { parent: shell, above, ..gone.clone() }).unwrap();
+        let names: Vec<(i32, &str)> = further.parents.iter().take(2).map(|p| (p.pid, &*p.name)).collect();
+        assert_eq!((names[0], names[1].0), ((i32::MAX, "zsh"), me));
         // Read long after, nobody can tell when it ended.
         let old = Cause::read(&Suspect { start: Some(1), ..gone }).unwrap();
         assert_eq!((old.ended, old.runs()), (None, false));

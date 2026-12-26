@@ -24,6 +24,8 @@ const MAX_REPORTED: usize = 5000;
 /// The files with findings, and with what is too weak to be one.
 const FINDINGS: &str = "findings";
 const QUIET: &str = "quiet";
+/// What would have been paused, if the guard paused anything.
+const PAUSES: &str = "pauses";
 /// The findings file is started anew above this size. One older file is kept.
 const MAX_SIZE: u64 = 1 << 20;
 
@@ -158,6 +160,11 @@ impl Log {
         self.add_to(QUIET, f)
     }
 
+    /// The same for what would have been paused.
+    pub fn add_pause(&mut self, f: &Finding) -> io::Result<bool> {
+        self.add_to(PAUSES, f)
+    }
+
     fn add_to(&mut self, list: &'static str, f: &Finding) -> io::Result<bool> {
         if f.ts / 3600 != self.hour {
             self.hour = f.ts / 3600;
@@ -200,9 +207,9 @@ impl Log {
 
 fn write(dir: &Path, list: &str, ts: i64, check: &str, text: &str) -> io::Result<()> {
     // The journal's levels for a warning and for information.
-    let level = if list == QUIET { 6 } else { 4 };
+    let level = if list == FINDINGS { 4 } else { 6 };
     say(&format!("<{level}>{check}: {text}"));
-    if list == QUIET {
+    if list != FINDINGS {
         return append(dir, list, &format!("{ts}\t{check}\t{text}\n"));
     }
     // An alert gets a number, by which it can be asked for. The guard and the watch over the disks
@@ -242,6 +249,11 @@ pub fn numbered(dir: &Path) -> io::Result<Vec<(u64, Finding)>> {
 /// Reads back what was too weak to be a finding, oldest first.
 pub fn quiet(dir: &Path) -> io::Result<Vec<Finding>> {
     Ok(read_in(&dir.join("guard"), QUIET)?.into_iter().map(|f| f.1).collect())
+}
+
+/// Reads back what would have been paused, oldest first.
+pub fn paused(dir: &Path) -> io::Result<Vec<Finding>> {
+    Ok(read_in(&dir.join("guard"), PAUSES)?.into_iter().map(|f| f.1).collect())
 }
 
 fn read_in(dir: &Path, list: &str) -> io::Result<Vec<(u64, Finding)>> {

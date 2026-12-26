@@ -423,7 +423,7 @@ fn scan(ports: std::ops::Range<u16>) {
 fn another_computer_scans_this_one() {
     simulate("another_computer_scans_this_one", |net| {
         net.known();
-        net.attack("Port scan of 1000 ports", "tried many ports", || at("other", || scan(1..1000)));
+        net.attack("Port scan of 1000 ports", "tries many ports", || at("other", || scan(1..1000)));
     });
 }
 

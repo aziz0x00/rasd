@@ -22,6 +22,8 @@ const AGAIN: f64 = 300.0;
 const REMEMBERED: usize = 8192;
 /// Names that are kept for one address. Large hosts put many sites behind each.
 const EACH: usize = 6;
+/// Names of one address that are read back from the history.
+const KNOWN: usize = 64;
 const LONGEST_ANSWER: usize = 1 << 20;
 
 /// Hears the names, and writes down those of addresses that something talked to.
@@ -110,7 +112,7 @@ impl Listener {
             self.order.push_back(addr);
             Vec::new()
         });
-        latest(names, name);
+        latest(names, name, EACH);
         if self.order.len() > REMEMBERED {
             self.order.pop_front().and_then(|old| self.heard.remove(&old));
         }
@@ -199,13 +201,13 @@ fn is_name(name: &str) -> bool {
 }
 
 /// Puts a name last, which is where the latest one is.
-fn latest(names: &mut Vec<String>, name: &str) {
+fn latest(names: &mut Vec<String>, name: &str, most: usize) {
     if names.last().is_some_and(|n| n == name) {
         return;
     }
     names.retain(|n| n != name);
     names.push(name.into());
-    if names.len() > EACH {
+    if names.len() > most {
         names.remove(0);
     }
 }
@@ -238,7 +240,7 @@ impl Names {
                     && let Ok(addr) = addr.parse()
                     && is_name(name)
                 {
-                    latest(self.all.entry(addr).or_default(), name);
+                    latest(self.all.entry(addr).or_default(), name, KNOWN);
                 }
             }
             self.read.insert(path, had + text.len() as u64);

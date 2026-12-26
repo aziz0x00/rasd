@@ -242,6 +242,14 @@ pub fn refused() -> Option<i64> {
     Some(all - own - sum("/proc/net/netstat", "TcpExt:", &ended)?)
 }
 
+/// Packets received so far: those that this computer sent to itself, and those from others.
+pub fn received() -> Option<(i64, i64)> {
+    let table = fs::read_to_string("/proc/net/dev").ok()?;
+    let lines = table.lines().filter_map(|l| l.split_once(':'));
+    let counts = lines.filter_map(|(card, rest)| Some((card.trim() == "lo", rest.split_whitespace().nth(1)?.parse::<i64>().ok()?)));
+    Some(counts.fold((0, 0), |(own, others), (lo, n)| if lo { (own + n, others) } else { (own, others + n) }))
+}
+
 /// How often this computer was told to send something through another device instead.
 pub fn redirects() -> u64 {
     let count = |path, name: &str| -> Option<u64> {

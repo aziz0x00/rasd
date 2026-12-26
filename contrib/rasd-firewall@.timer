@@ -1,0 +1,10 @@
+[Unit]
+Description=Read the firewall's rules for %i each minute, for Rasd
+
+[Timer]
+OnActiveSec=1
+OnUnitActiveSec=60
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

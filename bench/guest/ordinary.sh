@@ -70,6 +70,7 @@ printf '#include <stdlib.h>\nint main(void){return system("curl -fsS http://203.
 use "a program of my own that goes online" 'cd c && cc net.c -o net && ./net && sleep 10'
 use "users and passwords" 'sudo useradd -r -s /usr/sbin/nologin svc 2>/dev/null || sudo adduser -S svc; echo "sam:made-up-1" | sudo chpasswd'
 . ./ordinary-more.sh
+. ./ordinary-agent.sh
 # What only shows up in the slower rounds, which come every five minutes.
 echo "== later"
 sleep "${PATIENCE:-330}"

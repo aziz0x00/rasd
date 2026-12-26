@@ -10,26 +10,34 @@ mod cause;
 pub(crate) mod code;
 mod connect;
 mod containers;
+mod folders;
 mod install;
 pub(crate) mod json;
 mod log;
+mod wired;
+mod writers;
+pub(crate) mod managers;
 mod network;
+mod origin;
 mod own;
+mod pause;
 pub(crate) mod opens;
 pub(crate) mod programs;
 mod reads;
 mod secrets;
+mod settings;
 pub(crate) mod shell;
 pub(crate) mod starts;
 pub(crate) mod startup;
 mod story;
 mod supply;
+mod tampering;
 mod watch;
 mod ways;
 mod weak;
 
 pub use cause::{Cause, FILE as CAUSES, Parent, boot, causes};
-pub use log::{findings, note, numbered, quiet, status};
+pub use log::{findings, note, numbered, paused, quiet, status};
 pub use log::plain;
 pub(crate) use log::{short, write_private};
 
@@ -66,6 +74,7 @@ const SWEEP_EVERY: f64 = 30.0;
 /// Seconds between looks at who talks to the internet.
 const CONNECT_EVERY: f64 = 2.0;
 /// Programs noted by the kernel that are remembered, to name those that talk and have ended.
+const WRITERS: usize = 1024;
 const RECENT: usize = 4096;
 /// The same for those that matter if they go on the network: from odd places, or compiled here.
 const NOTABLE: usize = 1024;
@@ -133,6 +142,8 @@ pub struct Guard {
     reported_units: HashMap<PathBuf, Instant>,
     /// The process behind what is being looked at.
     suspect: Option<Suspect>,
+    /// Who wrote files that start programs lately, by inode and name.
+    writers: VecDeque<(u64, String, Suspect, String)>,
     /// Those behind findings that still run.
     running: Vec<Cause>,
     stop: &'static AtomicBool,
@@ -145,6 +156,19 @@ impl Guard {
         let result = look(self);
         self.suspect = None;
         result
+    }
+
+    /// The process that last wrote the file at a path, if the kernel saw it.
+    /// With what was above it, in words.
+    fn writer(&self, path: &Path) -> Option<(Suspect, String)> {
+        // The file that a link leads to, as that is the one that was written.
+        let real = fs::canonicalize(path).ok()?;
+        let inode = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&real).ok()?);
+        let name = real.file_name()?.to_string_lossy();
+        // The kernel keeps the start of a long name.
+        let same = |noted: &str| noted == name || noted.len() >= 31 && name.starts_with(noted);
+        let found = self.writers.iter().rev().find(|w| w.0 == inode && same(&w.1));
+        found.map(|w| (w.2.clone(), w.3.clone()))
     }
 
     /// Keeps what is known about the process behind a finding.
@@ -184,7 +208,11 @@ impl Guard {
     }
 
     /// Reports something each time. Returns whether there was room to write it down.
-    fn report_again(&mut self, check: &str, text: String) -> bool {
+    fn report_again(&mut self, check: &str, mut text: String) -> bool {
+        let of = self.suspect.iter().flat_map(|s| [&s.from, &s.path]).flatten().map(String::as_str);
+        if let Some(note) = origin::note(of, &text) {
+            text += &note;
+        }
         let finding = Finding { ts: time::now(), check: check.into(), text };
         let room = self.log.add(&finding).unwrap_or_else(|e| {
             say(&format!("can't write a finding down: {e}"));
@@ -221,6 +249,13 @@ impl Guard {
         done
     }
 
+    /// Whether a file was already here, as it is now, when the guard began to keep track. The
+    /// time that the kernel gives for that can't be set back without root.
+    fn was_here(&self, path: &str) -> bool {
+        let since = self.log.memory.get("state", "since").and_then(|t| t.parse::<i64>().ok());
+        since.zip(built::changed(path)).is_some_and(|(since, at)| at < since)
+    }
+
     /// Whether a place is looked at for the first time ever. What is there then was there before a
     /// new version of Rasd began to look, so it is remembered and not reported.
     fn first_look(&mut self, place: &str) -> bool {
@@ -254,6 +289,7 @@ impl Guard {
             verified: Default::default(),
             reported_units: HashMap::new(),
             suspect: None,
+            writers: Default::default(),
             running: Vec::new(),
             stop: Box::leak(Box::default()),
         }
@@ -348,6 +384,13 @@ impl Roots {
 pub fn start(dir: &Path, roots: Roots, stop: &'static AtomicBool) -> io::Result<JoinHandle<()>> {
     let log = Log::open(dir)?;
     let learning = log.memory.get("state", "learned").is_none();
+    let mut log = log;
+    if log.memory.get("state", "since").is_none() {
+        // An earlier version didn't write it down, but its folder was made then.
+        let made = fs::metadata(log.dir()).and_then(|m| m.created()).ok();
+        let made = made.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t| t.as_secs() as i64);
+        log.memory.set("state", "since", &made.unwrap_or_else(time::now).to_string());
+    }
     let mut settings = Settings::load(Path::new(SETTINGS));
     settings.ask_aur &= roots.online;
     let guard = Guard {
@@ -360,6 +403,7 @@ pub fn start(dir: &Path, roots: Roots, stop: &'static AtomicBool) -> io::Result<
         verified: Default::default(),
         reported_units: HashMap::new(),
         suspect: None,
+        writers: Default::default(),
         running: causes(dir).into_values().filter(|c| c.ended.is_none() && c.runs()).collect(),
         stop,
     };
@@ -401,6 +445,10 @@ struct Run {
     /// The group of processes that the guard itself can see.
     space: Option<u64>,
     connections: connect::Connections,
+    wired: wired::Wired,
+    writes: opens::Opens,
+    /// Root's home folder, whose files can't be read.
+    root_home: PathBuf,
     sweep: programs::Sweep,
     modules: String,
     supply: supply::Supply,
@@ -408,7 +456,9 @@ struct Run {
     ways: ways::Ways,
     networks: network::Networks,
     spots: weak::Spots,
+    folders: folders::Folders,
     own: own::Own,
+    tampering: tampering::Tampering,
     sys: PathBuf,
     firmware: PathBuf,
     vet: PathBuf,
@@ -437,11 +487,14 @@ impl Run {
             unwatched: 0,
             poll: Default::default(),
             starts: starts::Starts::new(&roots.kernel),
+            writes: opens::Opens::writes(&roots.kernel),
+            root_home: roots.root.join("root"),
             kernel: roots.kernel,
             recent: VecDeque::new(),
             notable: VecDeque::new(),
             space: programs::space("self"),
             connections: Default::default(),
+            wired: Default::default(),
             sweep: Default::default(),
             modules: String::new(),
             supply: supply::Supply::new(&roots.root, &roots.home),
@@ -449,7 +502,9 @@ impl Run {
             ways: Default::default(),
             networks: Default::default(),
             own: Default::default(),
+            tampering: tampering::Tampering::new(&roots.root, &roots.home),
             spots: weak::Spots::new(&roots.root, &roots.home, dir),
+            folders: folders::Folders::new(&roots.root, &roots.home),
             sys: roots.root.join("sys"),
             firmware: roots.root.join("sys/class/dmi/id"),
             vet: roots.vet,
@@ -505,8 +560,12 @@ impl Run {
             }
             if now >= next_ways {
                 next_ways = now + ways::EVERY;
-                self.ways.look(&mut self.g);
+                self.ways.look(&mut self.g, &self.recent);
                 self.own.check_disguises(&mut self.g);
+                self.folders.look(&mut self.g);
+                if self.tampering.look(&mut self.g) {
+                    self.reads.saw_wiped();
+                }
                 self.networks.look(&mut self.g);
             }
             if now >= next_connect {
@@ -646,6 +705,8 @@ impl Run {
     }
 
     fn work_off(&mut self) {
+        // Who wrote what is about to be looked at, and what those were that have ended since.
+        self.look_at_noted();
         let now = time::awake();
         for mut p in std::mem::take(&mut self.pending) {
             if p.due > now {
@@ -716,10 +777,13 @@ impl Run {
 
     /// Looks at the programs that the kernel noted. Returns whether it does.
     fn look_at_noted(&mut self) -> bool {
+        // Taken before the starts, so that whoever wrote has been noted as started.
+        let writes = self.writes.read().unwrap_or_default();
         let Some(new) = self.starts.read() else { return false };
         for s in &new {
             // A container's paths are its own, and running odd things is what many are for.
-            if self.space.is_some_and(|own| own != s.space) {
+            // A group of processes of its own with the same files is no container.
+            if self.space.is_some_and(|own| own != s.space) && programs::contained(s.pid) != Some(false) {
                 continue;
             }
             self.builds.saw(s);
@@ -761,12 +825,15 @@ impl Run {
                     self.g.blaming(suspect.clone(), |g| install::check(g, &dir));
                 }
             }
+            self.wired.saw(&suspect);
             let (pid, parent, exe) = (s.pid, s.parent, suspect.path.clone());
             self.recent.push_back((s.start, suspect));
             if let Some(exe) = exe {
                 self.reads.saw_start(&mut self.g, pid, parent, &exe, &self.recent);
             }
         }
+        self.wired.look(&mut self.g);
+        self.keep_writers(writes);
         self.recent.drain(..self.recent.len().saturating_sub(RECENT));
         self.notable.drain(..self.notable.len().saturating_sub(NOTABLE));
         // One that hides right away is found here, long before its id gets its turn.
@@ -780,6 +847,33 @@ impl Run {
             }
         }
         true
+    }
+
+    /// Keeps who wrote files that start programs, to say so when one is found changed.
+    fn keep_writers(&mut self, writes: Vec<opens::Open>) {
+        for o in writes {
+            // A container's files are its own.
+            if self.space.is_some_and(|own| own != o.space) && programs::contained(o.pid) != Some(false) {
+                continue;
+            }
+            // By when it was made as well, as ids are used again.
+            let noted = self.recent.iter().rev().find(|r| (r.1.pid, r.0) == (o.pid, o.start));
+            let path = noted.and_then(|r| r.1.path.clone()).or_else(|| programs::exe(o.pid).filter(|_| programs::is_same(o.pid, o.start)));
+            let start = Some(o.start / (1_000_000_000 / crate::procfs::ticks_per_second().max(1)));
+            let trail = writers::trail(&o, &self.recent);
+            let mut above = trail.above.into_iter();
+            let parent = above.next().or(Some((o.parents[0], String::new())));
+            let suspect = Suspect { start, uid: Some(o.uid), path, parent, above: above.collect(), ..Suspect::of(o.pid) };
+            if let Some((what, file)) = writers::of_root(&o, &self.root_home).filter(|_| !self.g.learning) {
+                let by = startup::written(Some((&suspect, &trail.told)));
+                let text = format!("Changed {what}: {}{by}", file.display());
+                self.g.blaming(suspect.clone(), |g| g.report_again(startup::CHECK, text));
+            }
+            let [name, ..] = o.names;
+            self.g.writers.push_back((o.inode, name, suspect, trail.told));
+        }
+        let over = self.g.writers.len().saturating_sub(WRITERS);
+        self.g.writers.drain(..over);
     }
 
     /// Tells about downloaded scripts that `rasd-vet` didn't let run.

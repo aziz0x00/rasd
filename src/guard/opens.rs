@@ -1,4 +1,5 @@
-//! Notes who opens a file with keys or passwords for reading, inside the kernel.
+//! Notes who opens a file with keys or passwords for reading, and who writes one that starts
+//! programs, inside the kernel.
 //!
 //! The kernel can't be asked to tell of every file that is opened, so it only looks for names: of
 //! files such as `shadow`, and of folders such as `.ssh`. Which of those are secret is decided
@@ -10,6 +11,7 @@ use crate::kernel::bpf::{self, When};
 use crate::kernel::btf::Btf;
 use crate::kernel::ring::{self, PLACES, Ring};
 use crate::kernel::{Error, Part, offset};
+use std::ffi::OsString;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
@@ -23,6 +25,15 @@ const FILES: &[&str] = &[
 const FOLDERS: &[&str] = &[".ssh", ".aws", ".kube", "private-keys-v1.d", ".password-store", "keyrings", "gcloud"];
 /// Files of which only the start of the name counts.
 const PREFIX: &[u8; 4] = b".env";
+
+/// The names of files and folders that start programs, or decide who may log in: those of shells,
+/// of the services and programs of a session, of timed commands and of SSH.
+const STARTS: &[&str] = &[
+    ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases", ".profile", ".zshrc", ".zshenv",
+    ".zprofile", ".zlogin", "config.fish", ".xprofile", ".xinitrc", "bash.bashrc", "profile", "authorized_keys",
+    "crontab", "rc.local", "ld.so.preload",
+];
+const START_FOLDERS: &[&str] = &["autostart", "systemd", "conf.d", "cron.d", "profile.d", ".ssh"];
 
 const IS_FILE: u32 = 1;
 const IS_FOLDER: u32 = 2;
@@ -44,7 +55,9 @@ const PARENTS: i16 = 56;
 const NAMES: i16 = 72;
 /// The file and three folders above it.
 const DEPTH: usize = 4;
-const NUMBER_AGAIN: i16 = NAMES + (DEPTH * NAME) as i16;
+/// The numbers of the two folders above the file.
+const FOLDER_INODES: i16 = NAMES + (DEPTH * NAME) as i16;
+const NUMBER_AGAIN: i16 = FOLDER_INODES + 16;
 const SIZE: usize = NUMBER_AGAIN as usize + 8;
 
 fn pin(dir: &Path) -> PathBuf {
@@ -55,17 +68,48 @@ fn count_pin(dir: &Path) -> PathBuf {
     dir.join("opens-count")
 }
 
-/// Starts noting them.
+fn written_pin(dir: &Path) -> PathBuf {
+    dir.join(format!("writes-{PLACES}-{SIZE}"))
+}
+
+fn written_count_pin(dir: &Path) -> PathBuf {
+    dir.join("writes-count")
+}
+
+/// What is noted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hook {
+    Read,
+    Write,
+    /// A file put in another's place, as editors and most tools write them.
+    Rename,
+}
+
+/// Starts noting who reads what is secret.
 pub(crate) fn load(btf: &Btf) -> Result<Part, Error> {
-    let func = btf.funcs(&["security_file_open"]).remove("security_file_open");
-    let func = func.filter(|f| f.args == 1).ok_or_else(|| Error::Unsupported("it doesn't tell when a file is opened".into()))?;
-    let names = bpf::create_private_table("rasd_names", NAME, 4, (FILES.len() + FOLDERS.len()) as u32, false)?;
+    let name = |p: PathBuf| p.file_name().unwrap_or_default().to_owned();
+    let at = Path::new("");
+    noted(btf, &[(Hook::Read, "sensitive-reads")], FILES, FOLDERS, [name(count_pin(at)), name(pin(at))])
+}
+
+/// Starts noting who writes what starts programs.
+pub(crate) fn load_writes(btf: &Btf) -> Result<Part, Error> {
+    let name = |p: PathBuf| p.file_name().unwrap_or_default().to_owned();
+    let at = Path::new("");
+    let hooks = [(Hook::Write, "startup-writes"), (Hook::Rename, "startup-renames")];
+    noted(btf, &hooks, STARTS, START_FOLDERS, [name(written_count_pin(at)), name(written_pin(at))])
+}
+
+fn noted(
+    btf: &Btf, hooks: &[(Hook, &'static str)], files: &[&str], folders: &[&str], [count_name, ring_name]: [OsString; 2],
+) -> Result<Part, Error> {
+    let names = bpf::create_private_table("rasd_names", NAME, 4, (files.len() + folders.len()) as u32, false)?;
     let seen = bpf::create_private_table("rasd_seen", 24, 4, SEEN, true)?;
     let ring = bpf::create_array("rasd_opens", SIZE, PLACES)?;
     let count = bpf::create_array("rasd_opened", 8, 1)?;
 
     let mut list = Vec::new();
-    for (all, is) in [(FILES, IS_FILE), (FOLDERS, IS_FOLDER)] {
+    for (all, is) in [(files, IS_FILE), (folders, IS_FOLDER)] {
         for name in all {
             let mut key = [0u8; NAME];
             key[..name.len()].copy_from_slice(name.as_bytes());
@@ -75,14 +119,21 @@ pub(crate) fn load(btf: &Btf) -> Result<Part, Error> {
     let list: Vec<(&[u8], u32)> = list.iter().map(|(k, is)| (&k[..], *is)).collect();
     bpf::fill(&names, &list)?;
 
-    let code = program(btf, [&names, &seen, &ring, &count])?;
-    let link = bpf::attach("rasd_open", &code, When::Exit(func.id))?;
-    let name = |p: PathBuf| p.file_name().unwrap_or_default().to_owned();
-    let at = Path::new("");
-    Ok(Part { links: vec![("sensitive-reads", link)], maps: vec![(name(count_pin(at)), count), (name(pin(at)), ring)] })
+    let mut links = Vec::new();
+    for &(hook, link) in hooks {
+        let (to, args) = match hook {
+            Hook::Rename => ("security_inode_rename", 5),
+            _ => ("security_file_open", 1),
+        };
+        let func = btf.funcs(&[to]).remove(to).filter(|f| f.args == args);
+        let func = func.ok_or_else(|| Error::Unsupported("it doesn't tell when a file is opened".into()))?;
+        let code = program(btf, hook, [&names, &seen, &ring, &count])?;
+        links.push((link, bpf::attach("rasd_open", &code, When::Exit(func.id))?));
+    }
+    Ok(Part { links, maps: vec![(count_name, count), (ring_name, ring)] })
 }
 
-fn program(btf: &Btf, [names, seen, ring, count]: [&OwnedFd; 4]) -> Result<Vec<[u8; 8]>, Error> {
+fn program(btf: &Btf, hook: Hook, [names, seen, ring, count]: [&OwnedFd; 4]) -> Result<Vec<[u8; 8]>, Error> {
     let at = |structure: &str, member: &str| offset(btf, structure, member);
     // The stack: the names, then the small things.
     const NAMES_AT: i16 = -((DEPTH * NAME) as i16);
@@ -92,6 +143,7 @@ fn program(btf: &Btf, [names, seen, ring, count]: [&OwnedFd; 4]) -> Result<Vec<[
     const SEEN_VALUE: i16 = NAMES_AT - 44;
     // `FMODE_READ`, and the bits of a mode that tell a folder.
     const READS: i32 = 1;
+    const WRITES: i32 = 2;
     const KIND: i32 = 0o170000;
     const FOLDER: u32 = 0o040000;
 
@@ -99,22 +151,32 @@ fn program(btf: &Btf, [names, seen, ring, count]: [&OwnedFd; 4]) -> Result<Vec<[
     let out = a.label();
     let record = a.label();
 
-    // R9 is the file, R8 its inode, R7 where we are on the way up.
-    a.load(U64, R2, R1, 8);
-    a.if_not_zero(R2, out);
-    a.load(U64, R9, R1, 0);
-    a.load(U32, R1, R9, at("file", "f_mode")?);
-    a.mask(R1, READS);
-    a.if_zero(R1, out);
-    a.load(U64, R8, R9, at("file", "f_inode")?);
-    a.load(U16, R1, R8, at("inode", "i_mode")?);
-    a.mask(R1, KIND);
-    a.if_u32_is(R1, FOLDER, out);
+    // R8 is the inode, R7 where we are on the way up. After what the hook was given comes what
+    // it returned, and nothing is noted that was refused.
+    if hook == Hook::Rename {
+        a.load(U64, R2, R1, 40);
+        a.if_not_zero(R2, out);
+        a.load(U64, R9, R1, 24);
+        a.load(U64, R8, R1, 8);
+        a.load(U64, R8, R8, at("dentry", "d_inode")?);
+    } else {
+        a.load(U64, R2, R1, 8);
+        a.if_not_zero(R2, out);
+        a.load(U64, R9, R1, 0);
+        a.load(U32, R1, R9, at("file", "f_mode")?);
+        a.mask(R1, if hook == Hook::Read { READS } else { WRITES });
+        a.if_zero(R1, out);
+        a.load(U64, R8, R9, at("file", "f_inode")?);
+        a.load(U16, R1, R8, at("inode", "i_mode")?);
+        a.mask(R1, KIND);
+        a.if_u32_is(R1, FOLDER, out);
+        a.load(U64, R9, R9, at("file", "f_path.dentry")?);
+    }
 
     for i in 0..(DEPTH * NAME / 8) as i16 {
         a.store_value(U64, FP, NAMES_AT + 8 * i, 0);
     }
-    a.load(U64, R7, R9, at("file", "f_path.dentry")?);
+    a.copy(R7, R9);
     for i in 0..DEPTH {
         a.copy(R1, FP);
         a.add(R1, (NAMES_AT as i32) + (i * NAME) as i32);
@@ -136,8 +198,12 @@ fn program(btf: &Btf, [names, seen, ring, count]: [&OwnedFd; 4]) -> Result<Vec<[
         a.if_any_bit(R1, is as i32, record);
         a.place(next);
     }
-    a.load(U32, R1, FP, NAMES_AT);
-    a.if_u32_is_not(R1, u32::from_ne_bytes(*PREFIX), out);
+    if hook == Hook::Read {
+        a.load(U32, R1, FP, NAMES_AT);
+        a.if_u32_is_not(R1, u32::from_ne_bytes(*PREFIX), out);
+    } else {
+        a.jump(out);
+    }
 
     a.place(record);
     // Once per process and file.
@@ -212,6 +278,14 @@ fn program(btf: &Btf, [names, seen, ring, count]: [&OwnedFd; 4]) -> Result<Vec<[
         a.load(U64, R1, FP, NAMES_AT + 8 * i);
         a.store(U64, R6, NAMES + 8 * i, R1);
     }
+    // R9 is still the file's entry in its folder.
+    a.copy(R7, R9);
+    for i in 0..2 {
+        a.load(U64, R7, R7, at("dentry", "d_parent")?);
+        a.load(U64, R1, R7, at("dentry", "d_inode")?);
+        a.load(U64, R1, R1, at("inode", "i_ino")?);
+        a.store(U64, R6, FOLDER_INODES + 8 * i, R1);
+    }
     a.load(U64, R1, FP, MINE);
     a.store(U64, R6, NUMBER_AGAIN, R1);
     a.place(out);
@@ -233,6 +307,8 @@ pub struct Open {
     pub comm: String,
     /// The closest first.
     pub parents: [i32; 4],
+    /// The numbers of the folder that it is in, and of the one above.
+    pub folders: [u64; 2],
     /// The file's name, and those of the folders it is in, going up.
     pub names: [String; DEPTH],
 }
@@ -246,13 +322,14 @@ fn parse(b: &[u8; SIZE]) -> Open {
         space: ring::four(b, SPACE) as u64,
         comm: ring::text(b, COMM, 16),
         parents: std::array::from_fn(|i| ring::four(b, PARENTS + 4 * i as i16) as i32),
+        folders: std::array::from_fn(|i| ring::eight(b, FOLDER_INODES + 8 * i as i16)),
         names: std::array::from_fn(|i| ring::text(b, NAMES + (i * NAME) as i16, NAME as i16)),
     }
 }
 
-/// Whether the kernel notes them.
-pub fn is_on(dir: &Path) -> bool {
-    bpf::open_map(&pin(dir)).is_ok()
+/// Whether the kernel notes who writes what starts programs.
+pub fn sees_writes(dir: &Path) -> bool {
+    bpf::open_map(&written_pin(dir)).is_ok()
 }
 
 /// Reads what the kernel noted.
@@ -261,6 +338,11 @@ pub struct Opens(Ring);
 impl Opens {
     pub fn new(dir: &Path) -> Self {
         Opens(Ring::new(pin(dir), count_pin(dir), SIZE))
+    }
+
+    /// Those that were written to, or put in place.
+    pub fn writes(dir: &Path) -> Self {
+        Opens(Ring::new(written_pin(dir), written_count_pin(dir), SIZE))
     }
 
     /// The files opened since the last call, or `None` if the kernel doesn't note them.
@@ -321,8 +403,41 @@ mod tests {
         crate::kernel::stop(dir).unwrap();
     }
 
+    /// Needs root, as above.
+    #[test]
+    #[ignore]
+    fn kernel_notes_writes() {
+        use std::fs;
+        let dir = Path::new("/run/rasd-test");
+        let problems = crate::kernel::start(dir, 0).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        let home = Path::new("/tmp/w");
+        for d in [".config/systemd/user", "x"] {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let made = std::process::Command::new("/bin/sh").args(["-c", "echo x >/tmp/w/.zshrc"]).status().unwrap();
+        assert!(made.success());
+        let mut writes = Opens::writes(dir);
+        writes.read().unwrap();
+        // Reading isn't noted, nor other files.
+        fs::read(home.join(".zshrc")).unwrap();
+        fs::write(home.join("x/plain"), "x").unwrap();
+        fs::write(home.join(".config/systemd/user/a.service"), "x").unwrap();
+        fs::write(home.join("x/new"), "x").unwrap();
+        fs::rename(home.join("x/new"), home.join(".bashrc")).unwrap();
+        fs::OpenOptions::new().append(true).open(home.join(".zshrc")).unwrap();
+        let all = writes.read().unwrap();
+        let mine = all.iter().filter(|o| o.pid == std::process::id() as i32);
+        let seen: Vec<String> = mine.map(|o| format!("{}/{}", o.names[1], o.names[0])).collect();
+        assert_eq!(seen, ["user/a.service", "w/.bashrc", "w/.zshrc"]);
+        let ino = |p: &str| std::os::unix::fs::MetadataExt::ino(&fs::metadata(p).unwrap());
+        let last = all.iter().rfind(|o| o.pid == std::process::id() as i32).unwrap();
+        assert_eq!(last.folders, [ino("/tmp/w"), ino("/tmp")]);
+        crate::kernel::stop(dir).unwrap();
+    }
+
     #[test]
     fn names_fit() {
-        assert!(FILES.iter().chain(FOLDERS).all(|n| n.len() < NAME));
+        assert!(FILES.iter().chain(FOLDERS).chain(STARTS).chain(START_FOLDERS).all(|n| n.len() < NAME));
     }
 }

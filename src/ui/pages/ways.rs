@@ -5,6 +5,7 @@ use crate::row::NET_SECS;
 use crate::ui::LINKS;
 use crate::ui::outside::Ways;
 use crate::ways::network::Lock;
+use crate::ways::firewall::Access;
 use crate::ways::ports::Reach;
 
 /// Windows from this width on have the devices on the right.
@@ -38,7 +39,9 @@ pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
 fn list(ui: &Ui, c: &mut Canvas, a: Area, ways: &Ways) {
     let t = ui.theme;
     let count = |reach| ways.ports.iter().filter(|p| p.reach == reach).count();
-    let note = format!("{} network   {} local", count(Reach::Network), count(Reach::Local));
+    let firewall = ways.firewall.map_or("unknown", |on| if on { "on" } else { "off" });
+    let open = ways.ports.iter().filter(|p| p.access == Some(Access::Open)).count();
+    let note = format!("firewall {firewall}   {open} open   {} local", count(Reach::Local));
     c.lit = ui.focus == 0;
     let rows = ui.port_rows();
     title(ui, c, a, 0, "Open ports", &note, (rows.len(), ways.ports.len()));
@@ -75,12 +78,12 @@ fn list(ui: &Ui, c: &mut Canvas, a: Area, ways: &Ways) {
         if on { c.slide(a.x + 11, y, w, &p.owner.name, name) } else { c.put(a.x + 11, y, &cut(&p.owner.name, w), name) };
         let w = reach_x - addr_x - 2;
         if on { c.slide(addr_x, y, w, &p.addr, ink) } else { c.put(addr_x, y, &cut(&p.addr, w), ink) };
-        let color = match p.reach {
-            Reach::Network => t.res[NET],
-            Reach::Discovery | Reach::Temporary => t.dim,
-            Reach::Local => t.faint,
+        let color = match p.access {
+            Some(Access::Open) => t.res[NET],
+            Some(_) => t.dim,
+            None => t.faint,
         };
-        c.put(reach_x, y, p.reach.name(), color);
+        c.put(reach_x, y, p.word(), color);
         c.hit(a.x - 1, y, a.w + 2, 1, Act::Port(i));
     }
     mark(ui, c, a, 0);

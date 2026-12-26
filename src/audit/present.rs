@@ -7,6 +7,7 @@ use super::{Level, Weak, quote};
 use crate::guard::programs::{self, Sweep};
 use crate::guard::startup::{self, Owned};
 use crate::guard::short;
+use crate::ways::firewall::{self, Access, Firewall};
 use crate::ways::ports::{self, Owners, Reach};
 use std::collections::BTreeSet;
 use std::fs;
@@ -236,6 +237,7 @@ pub fn ports() -> Vec<Weak> {
     let open = ports::open().unwrap_or_default();
     let mut owners = Owners::default();
     owners.refresh(&open);
+    let (rules, links) = (Firewall::read(), firewall::links());
     let mut out: Vec<Weak> = Vec::new();
     for p in open.iter().filter(|p| p.reach == Reach::Network) {
         let (kind, owner) = (if p.tcp { "TCP" } else { "UDP" }, owners.of(p));
@@ -249,7 +251,10 @@ pub fn ports() -> Vec<Weak> {
         out.push(Weak {
             key,
             level: Level::Look,
-            what: format!("{kind} port {} is open to the network, by {}{from}", p.port, owner.name),
+            what: match rules.as_ref().map(|r| r.of(p, &links)) {
+                Some(Access::Blocked) => format!("{kind} port {} is blocked by the firewall, opened by {}{from}", p.port, owner.name),
+                _ => format!("{kind} port {} is open to the network, by {}{from}", p.port, owner.name),
+            },
             why: "Other devices in your network can talk to this program, unless a firewall is in the way.".into(),
             fix: "stop the program, or have it listen on 127.0.0.1 only".into(),
         });

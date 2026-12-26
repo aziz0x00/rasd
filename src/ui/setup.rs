@@ -548,7 +548,10 @@ impl Screen {
         };
         c.bold(2, 4, title, t.strong);
         let mut y = 6;
-        for (i, p) in self.parts.iter().enumerate() {
+        // What failed comes first, as a short window may cut the end.
+        let mut order: Vec<usize> = (0..self.parts.len()).collect();
+        order.sort_by_key(|i| !self.done.iter().any(|d| d.0 == *i && d.2.is_err()));
+        for (i, p) in order.iter().map(|i| (*i, &self.parts[*i])) {
             c.put(2, y, p.name, t.text);
             let done = self.done.iter().find(|d| d.0 == i);
             let (word, color) = match done {
@@ -567,8 +570,9 @@ impl Screen {
                 c.put(36, y, &cut("goes on by itself; rasd audit last shows the result", w - 34), t.dim);
             }
             if let Some((_, _, Err(why))) = done {
-                for line in wrap(why, w - 34) {
-                    c.put(36, y, &line, t.text);
+                let said = wrap(&setup::explain(p.id, why), w - 34).into_iter().map(|l| (l, t.text));
+                for (line, color) in said.chain(wrap(why, w - 34).into_iter().map(|l| (l, t.dim))) {
+                    c.put(36, y, &line, color);
                     y += 1;
                 }
                 y -= 1;
@@ -584,6 +588,8 @@ impl Screen {
             c.bold(4, y + 1, &cut(&hint, w - 2), t.res[0]);
             y += 3;
         }
+        y = y.min(c.h - 6);
+        c.fill(0, y, c.w, 3, t.back);
         c.put(2, y, "Run rasd setup again to change any of it.", t.dim);
         button(c, 2, y + 2, if self.inside { "Back to Rasd" } else { "Open Rasd" }, true, Key::Enter);
     }

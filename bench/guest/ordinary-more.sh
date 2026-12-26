@@ -71,7 +71,7 @@ printf "%s\n" "const assert = require(\"assert\");" "const { tax } = require(\"@
 npm install --offline --no-audit --no-fund && npm test'
 
 use "npm install from a local tarball and build" '
-rm -rf site && mkdir -p site/tools/banner site/web && cd site/tools/banner &&
+rm -rf storefront && mkdir -p storefront/tools/banner storefront/web && cd storefront/tools/banner &&
 printf "%s\n" "{\"name\":\"banner\",\"version\":\"1.0.0\",\"bin\":{\"banner\":\"cli.js\"},\"scripts\":{\"postinstall\":\"node setup.js\"}}" > package.json &&
 printf "%s\n" "#!/usr/bin/env node" "console.log(\"<h1>\" + process.argv.slice(2).join(\" \") + \"</h1>\");" > cli.js &&
 printf "%s\n" "require(\"fs\").writeFileSync(\"built.txt\", process.version);" > setup.js &&

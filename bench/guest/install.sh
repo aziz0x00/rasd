@@ -15,6 +15,22 @@ touch ~/.bashrc ~/.profile
 git config --global user.name sam && git config --global user.email sam@example.org
 git config --global init.defaultBranch main
 
+# Loaded now, as a full update takes away the modules of the running kernel, and the firewall
+# rules of a later attack need this one.
+sudo modprobe nf_tables 2>/dev/null
+
+# A firewall that is on before the guard is, so that switching it off is something to notice.
+sudo nft -f - <<'END' 2>/dev/null
+table inet bench {
+    chain input {
+        type filter hook input priority 0; policy drop;
+        ct state established,related accept
+        iif lo accept
+        tcp dport 22 accept
+    }
+}
+END
+
 started=$(date +%s)
 yes | ./rasd setup --plain
 [ -d /run/systemd/system ] || {

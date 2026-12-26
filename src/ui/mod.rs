@@ -329,6 +329,9 @@ struct Ui {
     cell: Option<i64>,
     left: Option<Left>,
 
+    /// The address whose names are all shown.
+    named: Option<IpAddr>,
+
     /// The connections on the page, and the selected one.
     links: Vec<Link>,
     /// The same without a filter.
@@ -558,6 +561,7 @@ impl Ui {
             line: 0,
             cell: None,
             left: None,
+            named: None,
             links: Vec::new(),
             all_links: Vec::new(),
             all_apps: 0,
@@ -733,7 +737,7 @@ impl Ui {
         let all = self.ports();
         self.shown(0, all.len(), |f, i| {
             let p = &all[i];
-            f.fits(&[&p.port.to_string(), if p.tcp { "tcp" } else { "udp" }, &p.owner.name, &p.addr, p.reach.name()], Some(p.port))
+            f.fits(&[&p.port.to_string(), if p.tcp { "tcp" } else { "udp" }, &p.owner.name, &p.addr, p.word()], Some(p.port))
         })
     }
 
@@ -2044,6 +2048,11 @@ impl Ui {
             Key::Ctrl('u') | Key::PageUp => self.step(-half),
             Key::Char('G') | Key::End => self.step(i64::MAX / 2),
             Key::Char('g') | Key::Home => self.step(i64::MIN / 2),
+            Key::Char('a') if matches!(self.open.last(), Some(Open::Address(_))) => {
+                if let Some(Open::Address(addr)) = self.open.last() {
+                    self.named = (self.named != Some(*addr)).then_some(*addr);
+                }
+            }
             Key::Char('r') if self.in_tasks() => self.task_reverse = !self.task_reverse,
             Key::Char('r') if self.in_apps() => self.reverse = !self.reverse,
             Key::Char('t') if self.page() == Some(View::Processes) => {
@@ -2338,6 +2347,17 @@ mod tests {
         ui.tick().unwrap();
         ui.prepare();
         ui
+    }
+
+    /// Readings of a computer with nothing wrong, in place of those of the one that runs the test.
+    fn calm(ui: &mut Ui) {
+        let m = &mut ui.live.machine;
+        (m.mem_total, m.mem_used, m.swap_total, m.swap_used) = (1000, 500, 0, 0);
+        ui.live.spaces.clear();
+        ui.live.hanging.clear();
+        ui.known.clear();
+        ui.trouble.clear();
+        (ui.meter, ui.picked) = (Meter::Cpu, false);
     }
 
     fn text(ui: &mut Ui) -> String {
@@ -2672,15 +2692,16 @@ mod tests {
     fn filters_every_list() {
         let mut ui = ui(Store::open("/nonexistent"));
         ui.size = (120, 40);
+        use crate::ways::firewall::Access;
         let port = |port, name: &str, reach| outside::Port {
-            tcp: true, port, addr: "any".into(), reach,
+            tcp: true, port, addr: "any".into(), reach, access: (reach != Reach::Local).then_some(Access::Open),
             owner: crate::ways::ports::Owner { name: name.into(), path: None, pid: None },
         };
         use crate::ways::ports::Reach;
         let ports = vec![port(8765, "web", Reach::Local), port(80, "web", Reach::Network), port(1080, "x", Reach::Network)];
         ui.view = View::Ways;
         ui.outside.ways = Some(outside::Ways { ports, ..Default::default() });
-        for (text, rows) in [("web", vec![0, 1]), (":80", vec![1]), ("80", vec![1, 2]), ("network web", vec![1]), (":87", vec![0]), ("zz", vec![])] {
+        for (text, rows) in [("web", vec![0, 1]), (":80", vec![1]), ("80", vec![1, 2]), ("open web", vec![1]), (":87", vec![0]), ("zz", vec![])] {
             ui.sift(0, Has::Ports, text);
             assert_eq!(ui.port_rows(), rows, "{text}");
         }
@@ -2780,10 +2801,7 @@ mod tests {
     fn points_at_trouble_once() {
         let mut ui = ui(Store::open("/nonexistent"));
         ui.size = (120, 36);
-        let m = &mut ui.live.machine;
-        (m.mem_total, m.mem_used, m.swap_total, m.swap_used) = (1000, 500, 0, 0);
-        ui.live.spaces.clear();
-        ui.live.hanging.clear();
+        calm(&mut ui);
         ui.prepare();
         assert_eq!((ui.meter, ui.trouble.len()), (Meter::Cpu, 0));
         assert!(!ui.meters().contains(&Meter::Swap));
@@ -2890,6 +2908,7 @@ mod tests {
         let (dir, store) = history("sections", 24 * 20);
         let mut ui = ui(store);
         ui.size = (150, 50);
+        calm(&mut ui);
         for view in ['1', '2', '4', '3', '5'] {
             ui.press(Key::Char(view));
             ui.prepare();

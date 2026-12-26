@@ -7,6 +7,7 @@ mod history;
 mod home;
 mod over;
 mod process;
+mod sites;
 mod ways;
 
 pub use home::{LOW, has_map};
@@ -239,6 +240,11 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
         (Some(Open::Address(_) | Open::Cause(_)), _) => {
             key("j k", "move", Key::Char('j'));
             key("enter", "open", Key::Enter);
+            if let Some(Open::Address(addr)) = ui.open.last()
+                && ui.history.names.all_of(*addr).nth(1).is_some()
+            {
+                key("a", if ui.named == Some(*addr) { "fewer names" } else { "all names" }, Key::Char('a'));
+            }
         }
         (Some(Open::File(_)), _) => {
             key("j k", "move", Key::Char('j'));

@@ -33,26 +33,53 @@ shows. Signs that come together, and strong ones, are alerts.
   are noted. It is an alert if the same program also read keys, or came from an odd place, an installer
   or over SSH.
 - **Startup.** New or changed services, scheduled jobs, shell startup files and login keys,
-  unless an installed package put them there.
+  unless an installed package put them there. An alias, a prompt or a usual folder added to `PATH` in a shell
+  file runs nothing by itself, and is only noted.
 - **Connections.** The first time that a program which no package installed reaches the internet. One that was compiled
   on this computer is only noted: the kernel saw a linker run just before the file was written, and you or your tools
   started it. It learns for eight hours of use before it warns. A script given to an interpreter, as in
   `python3 x.py`, counts as the interpreter.
+  A program other than an interpreter that was on the disk before Rasd, and connects for the first time only later,
+  is noted too. A link
+  and the file that it leads to count as one program.
   A shell, or a tool such as `cat` or `tar`, that talks to the internet itself is told of whatever installed it, as
   with bash's `/dev/tcp`. So is a script that Python, Node and the like run from your home folder or a temporary one,
   if it uses an unusual port.
 - **Open ports.** A TCP or UDP port that a program opens to the network, and tunnels such as
-  cloudflared, ngrok or `ssh -R`, which let others in without one.
+  cloudflared, ngrok or `ssh -R`, which let others in without one. People open ports by hand, so a port
+  is only on the quiet list if the firewall keeps it out, if you typed the command in your own terminal,
+  or if the program has opened ports before. It is an alert all the same when a shell has it open, or a
+  program in a temporary or hidden folder, unless the firewall keeps it out. When the firewall starts to
+  let in a port that it kept out, it is judged again.
 - **Bluetooth.** A newly paired device, and an adapter that every device nearby can see for five minutes.
 - **Network.** In a network you know: another router (IPv4 or IPv6, also one that takes over while
   you are connected), a new DNS server, a Wi-Fi name that lost its encryption, and a device that
   takes over the router's or a local DNS server's address. Also a port scan of this computer or by a
   program on it, and a first login from another computer.
 - **USB devices** that were never plugged in before, and which of them act as a keyboard.
-- **Packages.** Scripts that crates, gems, npm and the system's packages (pacman, dpkg, rpm) run while
+- **Shells run from elsewhere.** A shell that reads its commands from a connection to another
+  computer is reported, whatever wired it up: its input is the connection, or a program passes the
+  commands on through pipes or a terminal of its own. Logging in over SSH is not reported.
+- **Where it came from.** An alert ends with what is known about that, such as the address a
+  download came from, the package a file belongs to or the repository it lies in. This helps to
+  judge the alert and never decides anything, as whatever put the file there can claim anything.
+- **Who changed it.** With the part in the kernel, an alert about a file that starts programs or
+  decides who may log in names the program that wrote it, what that was run under, up to the
+  terminal or the AI agent, and the folder it works in, as in
+  `written by /usr/bin/cat, under zsh ← claude ← fish ← kitty, in /home/sam/site`. Where the
+  line can't be followed further, the alert says so. It is reported whoever wrote it. This also
+  tells when root's shell files or login keys are written to, which the guard can't read.
+- **Tampering.** A firewall that stops keeping new connections out, if rasd reads its rules, and
+  kernel protections that are lowered, such as address randomisation. Emptied or removed logs, journal and
+  shell history are only noted, and make another sign from the same minutes count for more.
+- **Packages.** What Rasd knows of each package manager is one short entry in `src/guard/managers.rs`.
+  Scripts that crates, gems, npm, pnpm, yarn, bun and the system's packages (pacman, dpkg, rpm) run while
   they are built or installed, if they download, unpack hidden code or name files with keys. An npm
   update that brings an install script where there was none. Also what Python runs at each start.
 - **Settings** of yours that change where packages come from, or what git, Cargo and SSH run.
+- **Your commands.** A new program in `~/.local/bin`, `~/.cargo/bin`, `/usr/local/bin` and the like that goes by
+  the name of one of the system's, such as `git`, as typing that may run it instead. Other new programs there
+  are only noted.
 - **Projects** you work in: what VS Code starts when it opens the folder, git hooks and `.envrc`.
 - **AI tools.** New commands and MCP servers in the settings of Claude Code, Codex, Cursor and
   Gemini. In a project, those that turn up without a commit.
@@ -72,7 +99,7 @@ shows. Signs that come together, and strong ones, are alerts.
 
 ## Passing alerts to your agent
 
-An AI agent can look at each alert and say whether it is harmful and what to do. `rasd setup` asks
+An AI agent can look at each alert and decide whether it is a risk. `rasd setup` asks
 once, and suggests the one that you used last. To choose or change it later:
 
 ```sh
@@ -83,19 +110,25 @@ rasd agent run ~/bin/tell-me  # a program of your own
 rasd agent off
 ```
 
-Each asks for your password once, and takes effect at once. The answers are kept in
-`~/.local/state/rasd/agent.log`, and a notification says when one is there.
+Each asks for your password once, and takes effect at once.
 
-Alerts hold names and commands that an attacker may have chosen, and an agent that reads them can be
-talked into things. So each is started with as few rights as its command line allows:
+The list of alerts then shows one verdict for each: **harmless**, **risk handled**, **unsure** or
+**risk remains**, and beside the alert a short paragraph on the risk, if there is one. A verdict is
+an opinion: it clears nothing and hides nothing. Beside it stands the agent's session, and
+`rasd talk <number>` opens that session, so that you can ask the agent about it. It can still only
+open no file there. The whole answers are kept in `~/.local/state/rasd/agent.log`.
 
-| Agent | May |
-|---|---|
-| Claude Code, OpenCode, pi | read and search files |
-| Codex | read, and run commands in a sandbox that can't write or go online |
-| Gemini | plan: read, without changing or fetching. Not tried on a signed-in setup |
-| Crush | anything: it can't be limited, so it is never suggested |
-| A program of your own | anything |
+Alerts hold names and commands that an attacker may have chosen, and what an agent reads goes to the
+company behind its model. So Rasd starts each agent with no tools: it can open no file and run
+nothing, and that also holds in `rasd talk`. It gets the alert's details, and what Rasd reads about
+the files that the alert names: whether they are there, their size, owner and time, and the first
+lines of a program or unit file, or of a file in a temporary folder. Keys, password stores and
+histories are left out, as are lines that look like they hold a secret. That check goes by how a line
+looks, so it can miss one.
+
+Claude Code, OpenCode, Codex and pi can be started like this, and are the ones that Rasd knows. A
+session that you name to be added to already holds what was said in it. A program of your own is not
+limited: it runs as you.
 
 With a session, the alert becomes part of it, and is still there when you work in it later with your
 usual rights. A session that is open in a terminal doesn't show what was added until you resume it.
@@ -108,6 +141,16 @@ on, and the quiet list never is.
 A program of your own gets the numbers of the alerts as arguments, and what Rasd knows about them on
 its standard input. `rasd alerts 42` shows the same, so you can also just tell any agent to check
 alert 42. Keep such a program where only root writes, or malware could change what it does.
+
+A read of keys or passwords by something that `npm`, a Cargo build, `rustc`, `pip` or `makepkg` started is an
+alert at once.
+
+## Pausing
+
+Rasd pauses nothing yet. It writes down what it would have paused, and `rasd alerts paused` shows that, with
+whether it would have come in time. It is meant for the strong signs only: a read of a bait file, keys read
+by what an installer started, keys used by a program that then talks to the internet, and a program that only
+exists in memory going online.
 
 ## What was there already
 
@@ -133,7 +176,8 @@ A clean scan isn't proof of a clean system. Malware with root can hide from it.
   copies your documents, or anything else of yours, is not noticed by what it reads.
 - A connection over which nothing was sent isn't seen.
 - System programs used as intended, such as `curl` sending a file, look like ordinary use.
-- What only root can read, such as root's SSH keys and shell files, is not watched. A changed system
+- What only root can read is not watched, except that the part in the kernel tells when root's shell
+  files or login keys are written to, while the guard runs. A changed system
   program is found by `rasd audit`, not by the guard. Firewall rules aren't watched.
 - A package with a name that looks like a known one is not told from any other.
 - It tells, and never blocks. If you confirm a build without looking, the warning may come too
@@ -141,7 +185,8 @@ A clean scan isn't proof of a clean system. Malware with root can hide from it.
   run already.
 - It doesn't see attacks on the network that leave nothing here: small or firewalled port scans,
   someone reading traffic on an open Wi-Fi, a fake access point with the same name, or password and
-  key guessing that never logs in. `cargo test --test network` shows what it does catch, in a
+  key guessing that never logs in. A scan of this computer is seen only by how many connections it refused,
+  so Rasd can't say who it was or which ports, and one during heavy traffic to itself can be missed. `cargo test --test network` shows what it does catch, in a
   simulated network that needs no root.
 - What is already there when it first runs counts as known. `rasd audit` looks at that.
 - Without [`rasd-setup`](../README.md#install), it looks once a second. So it misses programs that end sooner and
@@ -154,7 +199,8 @@ A clean scan isn't proof of a clean system. Malware with root can hide from it.
 - A port is told of once per program, and only if it stays open for five seconds. Left out are ports that
   only this computer can reach, ports that only hear group messages, such as mDNS, and UDP ports from the
   range that the kernel picks from, which includes WireGuard's usual 51820. `rasd exposed` lists them all.
-  Whether a firewall is in the way only root may know.
+  Only root may read the firewall's rules. With the firewall part of `rasd setup`, a port that it keeps out is
+  said to be blocked, but still told of. What it does with what containers publish isn't judged.
 - Tunnels are recognized by the program's name and command. One that was renamed isn't, nor
   `RemoteForward` in SSH's settings, `tailscale funnel` in the background, or a program that calls out on its own.
 - Pairings need BlueZ to be running. A USB device that copies the numbers of a known one is taken for it. Thunderbolt

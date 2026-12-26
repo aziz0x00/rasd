@@ -1,6 +1,7 @@
 //! Watches the places from which programs get started again after a restart or a new login.
 
-use super::Guard;
+use super::cause::Suspect;
+use super::{Guard, settings};
 use super::log::{plain, short};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -14,6 +15,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 pub const CHECK: &str = "Startup";
+const SHELL_FILE: &str = "shell startup file";
 const MAX_FILE: u64 = 1 << 20;
 const MAX_DEPTH: usize = 3;
 /// How long after a new unit switching it on counts as a part of the same change.
@@ -275,7 +277,12 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
     for (path, print) in files.into_iter().chain(links) {
         let name = path.to_string_lossy();
         let old = g.log.memory.get("file", &name).map(String::from);
+        let shell = place.what == SHELL_FILE;
         if old.as_deref() == Some(print.as_str()) {
+            // Files that were known before their lines were remembered.
+            if shell && g.log.memory.get("lines", &name).is_none() {
+                remember_lines(g, path, &name);
+            }
             continue;
         }
         if !g.learning && !(first && old.is_none()) {
@@ -295,9 +302,17 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
                 if let Some(program) = started_by(path) {
                     text += &format!(", which starts {program}");
                 }
-                let told = match is_ours(path) {
+                let writer = g.writer(path);
+                text += &written(writer.as_ref().map(|w| (&w.0, w.1.as_str())));
+                // An alias or a setting added to a shell file runs nothing.
+                let settings_only = shell && only_settings(g, path, &name);
+                let told = match is_ours(path, g.log.dir().parent()) || settings_only {
                     true => g.note(CHECK, &format!("{name} {print}"), text),
-                    false => g.report_again(CHECK, text),
+                    // Whoever wrote it is shown as the cause, and changes nothing else.
+                    false => match writer {
+                        Some(w) => g.blaming(w.0, |g| g.report_again(CHECK, text)),
+                        None => g.report_again(CHECK, text),
+                    },
                 };
                 if !told {
                     continue;
@@ -308,6 +323,9 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
             }
         }
         g.log.memory.set("file", &name, print);
+        if shell {
+            remember_lines(g, path, &name);
+        }
     }
     // Forget what is gone, so that it counts as new if it comes back.
     let names: BTreeSet<String> = now.keys().map(|p| plain(&p.to_string_lossy())).collect();
@@ -315,9 +333,38 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
         let own_folder = Path::new(&name) != place.path && g.log.memory.get("file", &name).is_some_and(|v| v.starts_with("closed folder "));
         if Path::new(&name).starts_with(&place.path) && !names.contains(&name) && !own_folder {
             g.log.memory.remove("file", &name);
+            g.log.memory.remove("lines", &name);
         }
     }
     if later { Outcome::Later } else { Outcome::Done }
+}
+
+/// The lines of a shell file that may run something, in their order, each by a few letters.
+fn active_lines(path: &Path) -> Option<String> {
+    // A file of one's own is often a link into a folder of them.
+    let bytes = read(&fs::canonicalize(path).ok()?)?;
+    // Nothing can be said about one that is too long to read to its end.
+    if bytes.len() as u64 >= MAX_FILE {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let mark = |l: &str| Sha256::digest(l.as_bytes())[..12].iter().map(|b| format!("{b:02x}")).collect::<String>();
+    // Only what the shell takes for space, so that nothing hides behind another kind of it.
+    let lines = text.lines().map(|l| l.trim_matches([' ', '\t'])).filter(|l| !settings::runs_nothing(l));
+    Some(lines.map(mark).collect::<Vec<_>>().join(" "))
+}
+
+fn remember_lines(g: &mut Guard, path: &Path, name: &str) {
+    if let Some(lines) = active_lines(path) {
+        g.log.memory.set("lines", name, &lines);
+    }
+}
+
+/// Whether what could run something in a shell file is the same, in the same order, as when it was
+/// last seen. A file that is new has nothing of the kind.
+fn only_settings(g: &Guard, path: &Path, name: &str) -> bool {
+    let before = g.log.memory.get("lines", name).unwrap_or_default();
+    active_lines(path).is_some_and(|now| now == before)
 }
 
 /// A folder that only root can look into still tells when a file in it was added, renamed or removed.
@@ -405,13 +452,21 @@ fn switches_on_reported(g: &mut Guard, path: &Path) -> bool {
         && fs::canonicalize(path).is_ok_and(|unit| g.reported_units.contains_key(&unit))
 }
 
-/// Whether this is one of Rasd's own services, to the letter, or a link to one. A name alone would
-/// be easy to borrow.
-fn is_ours(path: &Path) -> bool {
+/// Whether this is one of Rasd's own services, to the letter, or a link to one, or the guard's
+/// settings as setup last wrote them. A name alone would be easy to borrow. `kept` is where Rasd
+/// keeps what it wrote.
+fn is_ours(path: &Path, kept: Option<&Path>) -> bool {
+    if path.ends_with(crate::agent::SETTINGS.trim_start_matches('/')) {
+        let wrote = kept.and_then(|d| read(&d.join(crate::agent::WRITTEN)));
+        return wrote.is_some() && wrote == read(path);
+    }
     let units = [
         include_str!("../../contrib/rasd-recorder.service"),
         include_str!("../../contrib/rasd-setup@.service"),
         include_str!("../../contrib/rasd-vet.service"),
+        include_str!("../../contrib/rasd-guard@.service"),
+        include_str!("../../contrib/rasd-firewall@.service"),
+        include_str!("../../contrib/rasd-firewall@.timer"),
     ];
     let text = fs::canonicalize(path).ok().and_then(|p| read(&p));
     text.is_some_and(|t| units.iter().any(|u| u.as_bytes() == t))
@@ -529,6 +584,15 @@ fn apk_changes(folder: &Path) -> Option<(bool, String)> {
     Some((true, paths.map(|(_, path)| format!("/{path}\n")).collect()))
 }
 
+/// Who wrote a file and what they were run by, to end a finding with.
+pub fn written(writer: Option<(&Suspect, &str)>) -> String {
+    match writer.map(|(who, above)| (who.path.as_deref(), above)) {
+        Some((Some(by), above)) => format!(", written by {by}{above}"),
+        Some((None, above)) if !above.is_empty() => format!(", written by a process that ended{above}"),
+        _ => String::new(),
+    }
+}
+
 /// The program that a unit, scheduled job or desktop entry starts. Only the program is named,
 /// because arguments can hold passwords.
 pub fn started_by(path: &Path) -> Option<String> {
@@ -547,6 +611,24 @@ pub fn started_by(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn knows_what_setup_wrote() {
+        let top = std::env::temp_dir().join(format!("rasd-setup-wrote-{}", std::process::id()));
+        let (conf, kept) = (top.join("etc/rasd/guard.conf"), top.join("state"));
+        std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(&conf, "agent opencode /usr/bin/opencode\n").unwrap();
+        assert!(!super::is_ours(&conf, Some(&kept)));
+        std::fs::write(kept.join(crate::agent::WRITTEN), "agent opencode /usr/bin/opencode\n").unwrap();
+        assert!(super::is_ours(&conf, Some(&kept)));
+        std::fs::write(&conf, "agent opencode /usr/bin/opencode\nallow /tmp/x\n").unwrap();
+        assert!(!super::is_ours(&conf, Some(&kept)));
+        let unit = top.join("rasd-firewall@.timer");
+        std::fs::write(&unit, include_str!("../../contrib/rasd-firewall@.timer")).unwrap();
+        assert!(super::is_ours(&unit, None));
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
     use super::*;
 
     #[test]
@@ -568,6 +650,26 @@ mod tests {
         check(&mut g, &place, false);
         assert!(g.found()[0].contains("which starts %h/.x"));
         let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn notes_settings_and_tells_of_commands() {
+        let mut g = Guard::for_test("lines");
+        let dir = g.log.dir().parent().unwrap().join("home");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(".bashrc");
+        fs::write(&file, "[[ $- != *i* ]] && return\neval \"$(x)\"\n").unwrap();
+        let place = Place { path: file.clone(), what: SHELL_FILE };
+        check(&mut g, &place, false);
+        let mut set = |text: &str| {
+            fs::write(&file, text).unwrap();
+            check(&mut g, &place, false);
+            g.found().len()
+        };
+        assert_eq!(set("[[ $- != *i* ]] && return\neval \"$(x)\"\nalias ll='ls -l'\n"), 0);
+        // What was there, in another order, is something else.
+        assert_eq!(set("eval \"$(x)\"\n[[ $- != *i* ]] && return\nalias ll='ls -l'\n"), 1);
+        assert_eq!(set("eval \"$(x)\"\n[[ $- != *i* ]] && return\ntrue\n"), 2);
     }
 
     #[test]

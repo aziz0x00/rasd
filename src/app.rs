@@ -44,7 +44,7 @@ const SHELLS: &[&str] = &[
 ];
 
 /// Commands that only run another command.
-const WRAPPERS: &[&str] = &[
+pub(crate) const WRAPPERS: &[&str] = &[
     "sudo", "doas", "su", "env", "nohup", "time", "timeout", "nice", "ionice", "setsid", "stdbuf",
     "systemd-run", "uwsm", "uwsm-app", "login",
 ];

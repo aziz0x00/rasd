@@ -74,6 +74,7 @@ pub fn start(dir: &Path, uid: u32) -> Result<Vec<String>, Error> {
         ("Network use per app", crate::net::kernel::load(&btf)),
         ("Seeing every program start", crate::guard::starts::load(&btf)),
         ("Seeing keys and passwords being read", crate::guard::opens::load(&btf)),
+        ("Seeing who changes startup files", crate::guard::opens::load_writes(&btf)),
     ] {
         match part {
             Ok(p) => parts.push(p),

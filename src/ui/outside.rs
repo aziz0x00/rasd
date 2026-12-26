@@ -4,6 +4,7 @@
 use crate::guard::plain;
 use crate::ways::bluetooth::{self, Adapter};
 use crate::ways::network::{self, Network};
+use crate::ways::firewall::{self, Access, Firewall};
 use crate::ways::ports::{self, Owner, Owners, Reach};
 use crate::ways::tunnels::{Tunnel, Tunnels};
 use crate::ways::usb;
@@ -24,12 +25,23 @@ pub struct Port {
     pub port: u16,
     pub addr: String,
     pub reach: Reach,
+    /// Whether the firewall lets others in. Nothing for a port that only this computer gets to.
+    pub access: Option<Access>,
     pub owner: Owner,
+}
+
+impl Port {
+    /// What is said of who can reach it.
+    pub fn word(&self) -> &'static str {
+        self.access.map_or(self.reach.name(), Access::name)
+    }
 }
 
 #[derive(Clone, Default)]
 pub struct Ways {
     pub ports: Vec<Port>,
+    /// Whether a firewall is on, if that is known.
+    pub firewall: Option<bool>,
     pub tunnels: Vec<Tunnel>,
     pub network: Option<Network>,
     /// The name of each adapter, and nothing about one that doesn't answer.
@@ -89,17 +101,26 @@ impl Looker {
         // Without an answer, what was known before is better than nothing.
         if let Ok(open) = ports::open() {
             self.owners.refresh(&open);
+            let (rules, links) = (Firewall::read(), firewall::links());
+            self.ways.firewall = rules.as_ref().and_then(|r| r.on(&links));
             let mut all: Vec<Port> = Vec::new();
             for p in &open {
                 let addr = if p.addr.is_unspecified() { "any".into() } else { p.addr.to_string() };
-                let port = Port { tcp: p.tcp, port: p.port, addr, reach: p.reach, owner: self.owners.of(p) };
-                // One that listens on both IPv4 and IPv6 is there twice.
-                if !all.contains(&port) {
-                    all.push(port);
+                let access = (p.reach != Reach::Local).then(|| rules.as_ref().map_or(Access::Unknown, |r| r.of(p, &links)));
+                let port = Port { tcp: p.tcp, port: p.port, addr, reach: p.reach, access, owner: self.owners.of(p) };
+                // One that listens on both IPv4 and IPv6 is there twice, and is as open as the
+                // more open of the two.
+                let same = |a: &&mut Port| (a.tcp, a.port, &a.addr, a.reach, &a.owner) == (port.tcp, port.port, &port.addr, port.reach, &port.owner);
+                match all.iter_mut().find(same) {
+                    Some(there) => there.access = there.access.max(access),
+                    None => all.push(port),
                 }
             }
-            let place = |r: Reach| [Reach::Network, Reach::Discovery, Reach::Temporary, Reach::Local].iter().position(|o| *o == r);
-            all.sort_by(|a, b| (place(a.reach), !a.tcp, a.port, &a.addr).cmp(&(place(b.reach), !b.tcp, b.port, &b.addr)));
+            let place = |p: &Port| {
+                let reach = [Reach::Network, Reach::Discovery, Reach::Temporary, Reach::Local].iter().position(|o| *o == p.reach);
+                (p.access.is_none(), std::cmp::Reverse(p.access), reach, !p.tcp, p.port)
+            };
+            all.sort_by(|a, b| (place(a), &a.addr).cmp(&(place(b), &b.addr)));
             self.ways.ports = all;
         }
         self.ways.tunnels = self.tunnels.look();

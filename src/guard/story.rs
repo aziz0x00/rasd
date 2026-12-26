@@ -51,6 +51,8 @@ pub struct Tale {
     pub text: String,
     /// Whether it is told, or only noted.
     pub alert: bool,
+    /// Whether it is bad enough to pause the program: it used keys and talks to the internet.
+    pub pause: bool,
 }
 
 /// A program, by the id of the process that the others come from.
@@ -59,6 +61,9 @@ pub type Root = i32;
 #[derive(Default)]
 pub struct Stories {
     actors: HashMap<Root, Actor>,
+    /// When logs or the shell's history were last found emptied. Nobody can tell by whom, so it
+    /// weighs on whatever else is going on.
+    pub wiped: Option<f64>,
 }
 
 impl Stories {
@@ -108,6 +113,9 @@ impl Stories {
         let looked = tools.len() >= MANY;
         // Looking around alone is what people and their tools do when something doesn't work.
         let alert = a.used && a.talks.is_some() || a.read.len() >= 2 || looked && (!a.read.is_empty() || a.odd);
+        // Weighs only where the rest isn't enough, and what comes after it is still news.
+        let wiped = !alert && a.used && !a.read.is_empty() && self.wiped.is_some_and(|at| now - at < FORGET);
+        let alert = alert || wiped;
         if !alert && !looked {
             return None;
         }
@@ -122,12 +130,17 @@ impl Stories {
         if let Some(to) = a.talks {
             did.push(format!("talks to {to}"));
         }
+        if wiped {
+            did.push("logs or shell history were emptied meanwhile".into());
+        }
         let kinds: Vec<&str> = a.read.keys().map(|k| k.what()).collect();
-        let key = format!("{} {}{}", a.name, kinds.join(","), if looked { " looked" } else { "" });
+        let marks = [(looked, " looked"), (wiped, " wiped")].iter().filter(|m| m.0).map(|m| m.1).collect::<String>();
+        let key = format!("{} {}{marks}", a.name, kinds.join(","));
         let advice = if alert { ". If you didn't expect that, stop it and change what it read" } else { "" };
         let last = did.pop().unwrap_or_default();
         let did = if did.is_empty() { last } else { format!("{} and {last}", did.join(", ")) };
-        Some(Tale { key, text: format!("{} {did}{advice}", a.name), alert })
+        let pause = a.used && a.talks.is_some();
+        Some(Tale { key, text: format!("{} {did}{advice}", a.name), alert, pause })
     }
 }
 
@@ -136,6 +149,15 @@ mod tests {
     use super::*;
 
     const TO: &str = "9.9.9.9:443";
+
+    #[test]
+    fn emptied_traces_weigh_and_do_not_hide_what_follows() {
+        let mut s = Stories { wiped: Some(0.0), ..Default::default() };
+        let read = s.read(1, "x.py", false, Kind::Ssh, "id", false, 1.0).unwrap();
+        let talked = s.talks(1, "203.0.113.1:80".parse().unwrap(), 2.0).unwrap();
+        assert!(read.alert && read.text.contains("emptied meanwhile"), "{}", read.text);
+        assert!(talked.alert && talked.key != read.key && talked.text.contains("talks to"), "{}", talked.text);
+    }
 
     #[test]
     fn joins_signs() {

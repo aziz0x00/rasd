@@ -1,5 +1,6 @@
 //! Which files hold keys and passwords, and which programs have a reason to read them.
 
+use super::managers;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -84,7 +85,8 @@ fn usual(kind: Kind) -> &'static [&'static str] {
             "sshd-auth", "git", "gpg-agent", "gcr-ssh-agent", "gnome-keyring-daemon", "ksshaskpass", "seahorse",
         ],
         Kind::Cloud => &["aws", "gcloud", "gcloud.py", "kubectl", "helm", "k9s", "terraform", "tofu", "az", "doctl", "eksctl", "docker"],
-        Kind::Token => &["git", "git-credential-store", "gh", "npm", "pnpm", "yarn", "bun", "cargo", "pip", "uv", "twine", "ftp"],
+        // Package managers as well, which `signs_in` knows.
+        Kind::Token => &["git", "git-credential-store", "gh", "twine", "ftp"],
         Kind::Browser => BROWSER,
         Kind::Vault => &["gnome-keyring-daemon", "gpg", "gpg2", "gpg-agent", "keyboxd", "pass", "kwalletd5", "kwalletd6", "seahorse"],
         Kind::Wallet => &["bitcoind", "bitcoin-qt"],
@@ -118,7 +120,8 @@ pub fn is_usual(kind: Kind, path: &str, comm: &str) -> bool {
     let in_node = (name == "node" || name.ends_with(".js") || name.ends_with(".cjs")) && ["npm", "pnpm", "yarn"].contains(&comm);
     // Rust's tools lie in the home folder, where `rustup` puts them.
     let cargo = kind == Kind::Token && name == "cargo" && path.contains("/.rustup/toolchains/");
-    cargo || is_packaged(path) && (ANY.contains(&name) || of.contains(&name) || in_node && of.contains(&comm))
+    let signs_in = |n: &str| kind == Kind::Token && managers::ALL.iter().any(|m| m.signs_in && m.names.iter().any(|one| one.split(' ').next() == Some(n)));
+    cargo || is_packaged(path) && (ANY.contains(&name) || of.contains(&name) || signs_in(name) || in_node && signs_in(comm))
 }
 
 /// Whether this is a program that copies or searches everything.

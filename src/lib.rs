@@ -6,6 +6,7 @@ pub mod audit;
 pub mod codec;
 pub mod container;
 pub mod disks;
+pub mod evidence;
 pub mod guard;
 pub mod kernel;
 pub mod machine;
@@ -22,6 +23,7 @@ pub mod tell;
 pub mod time;
 pub mod ui;
 pub mod units;
+pub mod verdict;
 pub mod vet;
 pub mod ways;
 

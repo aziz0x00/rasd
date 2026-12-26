@@ -160,8 +160,8 @@ fn scan_as_root(s: &System, closed: Vec<PathBuf>, unread: &[PathBuf]) -> (Vec<We
 /// Says that nothing keeps the network out, if there is something to get to.
 fn firewall(found: &[Weak], filters: Option<bool>) -> Option<Weak> {
     let ports = found.iter().filter(|w| w.key.starts_with("port ")).count();
-    let on = filters == Some(true) || filters.is_none() && system::firewall_service().is_some();
-    (ports > 0 && !on).then(|| Weak {
+    // Nothing is said when the rules weren't read.
+    (ports > 0 && filters == Some(false)).then(|| Weak {
         key: "firewall".into(),
         level: Level::Weak,
         what: format!("no firewall is on, and {ports} {} open to the network", if ports == 1 { "port is" } else { "ports are" }),
@@ -354,7 +354,8 @@ fn run(dir: &Path, brief: bool) -> Done {
         }
     }
     let as_root = root.is_some();
-    let filters = root.as_ref().and_then(|r| r.1);
+    // Without root, what rasd setup leaves to read says it.
+    let filters = root.as_ref().and_then(|r| r.1).or_else(|| crate::ways::firewall::Firewall::read()?.on(&crate::ways::firewall::links()));
     if as_root {
         if scan.missed.iter().any(|m| m.starts_with(SSH)) {
             scan.missed.retain(|m| !m.starts_with(SSH));

@@ -11,6 +11,7 @@ use crate::net::counters::Counters;
 use crate::store::{Store, default_dir};
 use crate::time;
 use crate::vet;
+use crate::ways::firewall;
 use std::env;
 use std::error::Error;
 use std::fs;
@@ -23,6 +24,10 @@ const PROGRAMS: [&str; 4] = ["rasd", "rasd-recorder", "rasd-setup", "rasd-vet"];
 const RECORDER: &str = include_str!("../contrib/rasd-recorder.service");
 const STEADY: &str = include_str!("../contrib/rasd-guard@.service");
 const KERNEL: &str = include_str!("../contrib/rasd-setup@.service");
+const RULES_SERVICE: &str = include_str!("../contrib/rasd-firewall@.service");
+const RULES_TIMER: &str = include_str!("../contrib/rasd-firewall@.timer");
+/// Where the copies that belong to root are put. They are never taken as the newest.
+const ROOTS_BIN: &str = "/usr/local/bin";
 const VET: &str = include_str!("../contrib/rasd-vet.service");
 const NAMES: &str = include_str!("../contrib/49-rasd.rules");
 const RULE: &str = "/etc/polkit-1/rules.d/49-rasd.rules";
@@ -72,7 +77,20 @@ impl Work {
         }
     }
 
+    /// Keeps what is about to be written into the guard's settings, so that the guard can tell
+    /// its own setup from somebody else's change.
+    fn keep(&self) {
+        let Work::Write(path, text) = self else { return };
+        if path == agent::SETTINGS
+            && let Some(dir) = crate::store::default_dir()
+        {
+            // Without it the guard only tells of one change too many.
+            let _ = fs::create_dir_all(&dir).and_then(|()| fs::write(dir.join(agent::WRITTEN), text));
+        }
+    }
+
     fn do_it(&self) -> Result<(), String> {
+        self.keep();
         match self {
             Work::Write(path, text) => {
                 let path = Path::new(path);
@@ -170,6 +188,46 @@ fn on_path(dir: &Path) -> bool {
     env::var_os("PATH").is_some_and(|p| env::split_paths(&p).any(|d| d == dir))
 }
 
+/// The folder whose programs are set up. That is the one of the copy that runs, unless it is root's:
+/// that one may lack some of them or be older, so that the person's own install is taken, if any.
+fn source(here: &Path, home: &Path) -> PathBuf {
+    if here != Path::new(ROOTS_BIN) {
+        return here.into();
+    }
+    let complete = |d: &PathBuf| PROGRAMS.iter().all(|p| d.join(p).is_file());
+    let changed = |d: &PathBuf| fs::metadata(d.join("rasd")).and_then(|m| m.modified()).ok();
+    [".cargo/bin", ".local/bin"].map(|d| home.join(d)).into_iter().filter(complete).max_by_key(changed).unwrap_or_else(|| here.into())
+}
+
+/// Copies a program that root is to run, unless it is that very file already.
+fn copy_for_root(from: &str, to: &str) -> Option<Work> {
+    let same = fs::canonicalize(from).ok().zip(fs::canonicalize(to).ok()).is_some_and(|(a, b)| a == b);
+    (!same).then(|| Work::run(&["install", "-Dm755", from, to]))
+}
+
+/// What a failure means and what to do now. `why` is the error itself, which is shown with it.
+pub fn explain(id: &str, why: &str) -> String {
+    let unit = match id {
+        "recorder" => "--user -u rasd-recorder",
+        "network" => "-u 'rasd-setup@*'",
+        "firewall" => "-u 'rasd-firewall@*'",
+        "steady" => "-u 'rasd-guard@*'",
+        "vet" => "-u rasd-vet",
+        _ => "-e",
+    };
+    let has = |words: &[&str]| words.iter().any(|w| why.contains(w));
+    match () {
+        _ if has(&["root wasn't given"]) => "Root wasn't given, so nothing changed. Run rasd setup again and type your password.".into(),
+        _ if has(&["neither sudo nor doas"]) => "Install sudo or doas, then run rasd setup again.".into(),
+        _ if has(&["programs weren't installed"]) => "It was not tried. Fix Programs first, then run rasd setup again.".into(),
+        _ if has(&["No space left"]) => "The disk is full. Free some space, then run rasd setup again.".into(),
+        _ if has(&["Read-only file system", "Permission denied"]) => "It may not write there. Check that folder, then run rasd setup again.".into(),
+        _ if has(&["cannot stat", "No such file"]) => "A file it needs is missing. Install Rasd again, then run rasd setup.".into(),
+        _ if has(&["Job for", "Failed to ", "Unit "]) => format!("Its service didn't start. journalctl {unit} says why."),
+        _ => "A command failed. Run rasd setup again. If it fails the same way, report this error.".into(),
+    }
+}
+
 fn succeeds(command: &[&str]) -> bool {
     let quiet = Command::new(command[0]).args(&command[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
     quiet.is_ok_and(|s| s.success())
@@ -193,8 +251,9 @@ impl Place {
             return Err(format!("Unexpected user name {user:?}"));
         }
         let exe = env::current_exe().map_err(|e| e.to_string())?;
-        let here = exe.parent().ok_or("Can't tell where rasd is")?.to_path_buf();
-        let bin = if on_path(&here) { here.clone() } else { home.join(".local/bin") };
+        let runs = exe.parent().ok_or("Can't tell where rasd is")?;
+        let here = source(runs, &home);
+        let bin = if here != runs || on_path(&here) { here.clone() } else { home.join(".local/bin") };
         Ok(Place { home, user, here, bin })
     }
 
@@ -323,6 +382,17 @@ impl Place {
             off: Vec::new(),
         };
 
+        let timer = format!("rasd-firewall@{}.timer", self.user);
+        let timed = systemd && succeeds(&["systemctl", "is-enabled", &timer]);
+        // The same program serves the network per app part.
+        let helper = "/usr/local/bin/rasd-setup";
+        // Held against the one that comes with this, which the first part installs before these run.
+        let current = [self.here.join("rasd-setup"), bin("rasd-setup").into()].iter().find_map(|p| fs::read(p).ok()).is_none_or(|b| fs::read(helper).is_ok_and(|a| a == b));
+
+        // The firewall part runs the same program, so it stays while that one is on.
+        let mut remove = vec!["rm", "-f", "/etc/systemd/system/rasd-setup@.service"];
+        remove.extend((!timed).then_some(helper));
+
         let network = {
             let unit = "/etc/systemd/system/rasd-setup@.service";
             let service = format!("rasd-setup@{}", self.user);
@@ -330,13 +400,13 @@ impl Place {
             let on = counters.is_on();
             let other = !on && counters.is_for_another();
             // An older version's part in the kernel tells less.
-            let old = on && !opens::is_on(Path::new(kernel::DIR));
+            let old = on && (!opens::sees_writes(Path::new(kernel::DIR)) || !current);
             Part {
                 id: "network",
                 name: "Network per app",
                 gives: "which app sends and receives what, and who reads your keys",
                 question: if old { "Update Rasd's part in the kernel?" } else { "Count network use per app?" },
-                what: "Only the kernel sees which app sends what, every program that starts, and who reads files with keys. \
+                what: "Only the kernel sees which app sends what, every program that starts, and who reads files with keys or changes what starts programs. \
                        A few small eBPF programs keep note there. They are loaded each time the computer starts, and nothing keeps running as root.",
                 needs: &["4 KB of kernel memory per process"],
                 without: "There is no network use per app, the guard misses programs that end within a second, and it doesn't \
@@ -351,17 +421,51 @@ impl Place {
                     _ if !Path::new("/sys/kernel/btf/vmlinux").exists() => State::Missing("This kernel has no BTF, which it needs".into()),
                     _ => State::Off,
                 },
-                on: vec![
-                    // Owned by root, so that nothing running as the user can replace a program that root runs.
-                    Work::run(&["install", "-Dm755", &bin("rasd-setup"), "/usr/local/bin/rasd-setup"]),
+                // Owned by root, so that nothing running as the user can replace a program that root runs.
+                on: copy_for_root(&bin("rasd-setup"), helper).into_iter().chain([
                     Work::Write(unit.into(), KERNEL.into()),
                     Work::run(&["systemctl", "daemon-reload"]),
                     Work::run(&["systemctl", "enable", &service]),
                     Work::run(&["systemctl", "restart", &service]),
-                ],
+                ]).collect(),
                 off: vec![
                     Work::run(&["systemctl", "disable", "--now", &service]),
-                    Work::run(&["rm", "-f", unit, "/usr/local/bin/rasd-setup"]),
+                    Work::run(&remove),
+                ],
+            }
+        };
+
+        let firewall = {
+            let service = "/etc/systemd/system/rasd-firewall@.service";
+            let timer_unit = "/etc/systemd/system/rasd-firewall@.timer";
+            Part {
+                id: "firewall",
+                name: "Firewall",
+                gives: "whether others can reach your open ports",
+                question: "Tell which ports the firewall blocks?",
+                what: "Only root can read the firewall's rules. A timer reads them once a minute, leaves them for you to \
+                       read, and exits. Rasd then shows each open port as open or blocked. It changes no rule.",
+                needs: &["your password", "one short program as root each minute"],
+                without: "Open ports show as unknown, as nothing tells whether the firewall lets others in.",
+                root: true,
+                runs: true,
+                usual: true,
+                state: match () {
+                    _ if !systemd => without_systemd(),
+                    _ if timed && current => State::On,
+                    _ => State::Off,
+                },
+                on: copy_for_root(&bin("rasd-setup"), helper).into_iter().chain([
+                    Work::Write(service.into(), RULES_SERVICE.into()),
+                    Work::Write(timer_unit.into(), RULES_TIMER.into()),
+                    Work::run(&["systemctl", "daemon-reload"]),
+                    Work::run(&["systemctl", "enable", &timer]),
+                    Work::run(&["systemctl", "restart", &timer]),
+                    Work::run(&["systemctl", "start", &format!("rasd-firewall@{}.service", self.user)]),
+                ]).collect(),
+                off: vec![
+                    Work::run(&["systemctl", "disable", "--now", &timer]),
+                    Work::run(&["rm", "-f", service, timer_unit, firewall::RULES]),
                 ],
             }
         };
@@ -391,16 +495,14 @@ impl Place {
                     _ if enabled && same => State::On,
                     _ => State::Off,
                 },
-                on: vec![
-                    Work::run(&["install", "-Dm755", &bin("rasd-recorder"), recorder]),
-                    Work::run(&["install", "-Dm755", &bin("rasd"), rasd]),
+                on: [copy_for_root(&bin("rasd-recorder"), recorder), copy_for_root(&bin("rasd"), rasd)].into_iter().flatten().chain([
                     Work::Write(unit.into(), STEADY.into()),
                     // It fails where there was none, which is as good.
                     Work::run(&["sh", "-c", &format!("systemctl --user {} disable --now rasd-recorder || true", quote(&user))]),
                     Work::run(&["systemctl", "daemon-reload"]),
                     Work::run(&["systemctl", "enable", &service]),
                     Work::run(&["systemctl", "restart", &service]),
-                ],
+                ]).collect(),
                 off: vec![
                     Work::run(&["systemctl", "disable", "--now", &service]),
                     Work::run(&["rm", "-f", unit, recorder, rasd]),
@@ -477,20 +579,32 @@ impl Place {
                     _ if !systemd => without_systemd(),
                     _ => State::Off,
                 },
-                on: vec![
-                    Work::run(&["install", "-Dm755", &bin("rasd-vet"), "/usr/local/bin/rasd-vet"]),
+                on: copy_for_root(&bin("rasd-vet"), "/usr/local/bin/rasd-vet").into_iter().chain([
                     Work::Write(unit.into(), VET.into()),
                     Work::run(&["systemctl", "daemon-reload"]),
                     Work::run(&["systemctl", "enable", "rasd-vet"]),
                     Work::run(&["systemctl", "restart", "rasd-vet"]),
-                ],
+                ]).collect(),
                 off: vec![
                     Work::run(&["systemctl", "disable", "--now", "rasd-vet"]),
                     Work::run(&["rm", "-f", unit, "/usr/local/bin/rasd-vet"]),
                 ],
             }
         };
-        vec![programs, recorder, scan, network, bait, steady, names, vet, self.agent(0)]
+        let mut all = vec![programs, recorder, scan, network, firewall, bait, steady, names, vet, self.agent(0)];
+        // A copy of Rasd that came without one of the programs can't set up what needs it.
+        for part in all.iter_mut().filter(|p| p.state == State::Off) {
+            let needs: &[&str] = match part.id {
+                "network" | "firewall" => &["rasd-setup"],
+                "steady" => &["rasd", "rasd-recorder"],
+                "vet" => &["rasd-vet"],
+                _ => &[],
+            };
+            if let Some(lost) = needs.iter().find(|n| ![&self.here, &self.bin].iter().any(|d| d.join(n).exists())) {
+                part.state = State::Missing(format!("{lost} isn't installed. Install Rasd again, then run rasd setup"));
+            }
+        }
+        all
     }
 
     /// The agents to choose from. The one that is chosen comes first.
@@ -531,8 +645,7 @@ impl Place {
             part.state = State::Fixed(format!("Alerts are passed to {}. rasd agent changes that", now.text()));
         } else if let Some((a, program)) = found {
             (part.question, part.what, part.gives) = (a.question, a.what, a.name);
-            // One that can't be limited is never suggested.
-            part.usual = a.limited;
+            part.usual = true;
             part.state = match &now {
                 Choice::Agent { agent, .. } if agent.id == a.id => State::On,
                 _ => State::Off,
@@ -573,6 +686,7 @@ fn script(jobs: &[(&str, &[Work])]) -> String {
 
 /// Does what needs root. The terminal has to be free for the password.
 pub fn work_as_root(jobs: &[(&str, &[Work])]) -> Vec<Result<(), String>> {
+    jobs.iter().flat_map(|j| j.1).for_each(Work::keep);
     let all = |why: &str| jobs.iter().map(|_| Err(why.to_string())).collect();
     let Some(asker) = asker() else { return all("neither sudo nor doas is installed") };
     // In the arguments, and not as input, as the password may come from there.
@@ -634,7 +748,7 @@ pub fn plain() -> Result<(), Box<dyn Error>> {
         failed += done.is_err() as usize;
         match done {
             Ok(()) => println!("{}: {}", p.name, if on { "on" } else { "off" }),
-            Err(why) => println!("{}: failed, {why}", p.name),
+            Err(why) => println!("{}: failed. {}\n     {why}", p.name, explain(p.id, &why)),
         }
     };
     let ids: Vec<(&str, bool)> = chosen.iter().map(|c| (c.0.id, c.1)).collect();
@@ -705,6 +819,24 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
         }
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn roots_copy_takes_the_programs_from_the_persons_install() {
+        let home = env::current_dir().unwrap().join(format!("target/tmp/source {}", std::process::id()));
+        let cargo = home.join(".cargo/bin");
+        fs::create_dir_all(&cargo).unwrap();
+        assert_eq!(source(Path::new(ROOTS_BIN), &home), Path::new(ROOTS_BIN));
+        for name in PROGRAMS {
+            fs::write(cargo.join(name), "").unwrap();
+        }
+        assert_eq!(source(Path::new(ROOTS_BIN), &home), cargo);
+        // Any other copy installs itself.
+        assert_eq!(source(Path::new("/nowhere"), &home), Path::new("/nowhere"));
+        let program = cargo.join("rasd").display().to_string();
+        assert_eq!(copy_for_root(&program, &program), None);
+        assert!(copy_for_root(&program, "/nowhere/rasd").is_some());
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

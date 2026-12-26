@@ -10,9 +10,11 @@ use super::programs::{self, is_build, oddity, space, without_numbers};
 use super::{built, ways};
 use super::startup::{Owned, owner};
 use crate::kernel::bpf::{Reader, open_map};
+use crate::time;
 use crate::net::{APP_KEY, APP_VALUE, APPS, PEER_KEY, PEER_VALUE, PEERS, app_pin, peer_pin};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
@@ -61,7 +63,7 @@ fn is_far(addr: IpAddr) -> bool {
 }
 
 /// Whether an address is another computer at all.
-fn is_other(addr: IpAddr) -> bool {
+pub(super) fn is_other(addr: IpAddr) -> bool {
     let near = match addr {
         IpAddr::V4(a) => !a.is_link_local() && !a.is_broadcast() && !(a.is_private() && a.octets()[3] == 255),
         IpAddr::V6(a) => a.segments()[0] & 0xffc0 != 0xfe80,
@@ -114,7 +116,7 @@ fn peer(k: &[u8; PEER_KEY]) -> (Process, IpAddr, u16, bool) {
 /// Programs in containers come from an image, which the package manager knows nothing about.
 fn in_container(pid: i32) -> bool {
     if let (Some(own), Some(its)) = (space("self"), space(&pid.to_string())) {
-        return own != its;
+        return own != its && programs::contained(pid) != Some(false);
     }
     // Only root may know that of other users' processes.
     let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
@@ -160,6 +162,28 @@ pub(super) fn script_of(pid: i32) -> Option<String> {
     path.is_file().then(|| path.to_string_lossy().into_owned())
 }
 
+/// Where a link leads, if it was there before the program started. One that was put in its own
+/// place afterwards, to pass for a known program, is not followed.
+fn leads_to(path: &str, suspect: &Suspect) -> Option<String> {
+    let link = fs::symlink_metadata(path).ok().filter(|m| m.is_symlink())?;
+    let start = suspect.start.or_else(|| programs::started(suspect.pid))?;
+    let age = time::since_start() - start as f64 / crate::procfs::ticks_per_second().max(1) as f64;
+    (link.ctime() <= time::now() - age as i64 + 1).then(|| fs::canonicalize(path).ok())?.map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Whether a file was here as it is before the guard. A file system of the user's own can claim any
+/// age, and what an interpreter runs may be new.
+fn was_here(g: &Guard, path: &str) -> bool {
+    const FUSE: i64 = 0x6573_5546;
+    let Ok(at) = std::ffi::CString::new(path) else { return false };
+    // SAFETY: the path is NUL-terminated, and `s` is valid for writing.
+    let fuse = unsafe {
+        let mut s: libc::statfs = std::mem::zeroed();
+        libc::statfs(at.as_ptr(), &mut s) != 0 || s.f_type as i64 == FUSE
+    };
+    !fuse && !is_interpreter(path) && g.was_here(path)
+}
+
 /// Judges the first connection of a program. `ask` tells which package it belongs to, and `learning`
 /// is whether programs that no package installed are only remembered.
 fn judge(
@@ -169,11 +193,15 @@ fn judge(
     let place = if far { "the internet" } else { "a computer nearby" };
     let went = format!("connected to {place} for the first time, to {}", SocketAddr::from(to));
     let after = |told| if told { Outcome::Done } else { Outcome::Later };
+    // A link and the file that it leads to are one program.
+    let real = leads_to(path, &suspect);
+    let real = real.as_deref().unwrap_or(path);
     // Builds have another hash in their name each time.
-    let key = ways::steady(path);
+    let key = ways::steady(real);
     let parent = suspect.parent.as_ref().map_or("", |p| &p.1);
     // Older versions remembered it by the second.
-    let known = [&key, &without_numbers(path)].into_iter().find_map(|k| g.log.memory.get("connected", k));
+    let earlier = [&key, &ways::steady(path), &without_numbers(path)];
+    let known = earlier.into_iter().find_map(|k| g.log.memory.get("connected", k));
     let stamp = format!("built {}", built::changed(path).unwrap_or(0));
     // Not for what speaks for another: an interpreter that was compiled here runs any script.
     if known == Some(&stamp) && script.is_none() && suspect.from.is_none() {
@@ -183,7 +211,14 @@ fn judge(
     let known = known.map(|k| !k.starts_with("built"));
     if let Some(why) = oddity(path).filter(|_| !suspect.built && !is_build(path, None, parent)) {
         let text = format!("{path}, which no package installed, {why} and {went}");
-        return after(g.blaming(suspect, |g| g.report(CHECK, &format!("odd {key}"), text)));
+        // One that only exists in memory has no business anywhere.
+        let in_memory = path.starts_with("/memfd:");
+        return after(g.blaming(suspect, |g| {
+            if in_memory {
+                g.would_pause(CHECK, &text);
+            }
+            g.report(CHECK, &format!("odd {key}"), text)
+        }));
     }
     if !far {
         return Outcome::Later;
@@ -224,6 +259,13 @@ fn judge(
             Owned::Nobody => return Outcome::NoPackages,
             Owned::Unclear => return Outcome::Done,
             Owned::No if learning => "before",
+            // Not new, only quiet until now.
+            Owned::No if was_here(g, real) => {
+                if !g.note(CHECK, &key, format!("{path}, which was here before Rasd, {went}")) {
+                    return Outcome::Later;
+                }
+                "before"
+            }
             Owned::No => {
                 let text = format!("{path}, which no package installed, {went}");
                 if !g.blaming(suspect, |g| g.report_again(CHECK, text)) {
@@ -393,6 +435,27 @@ mod tests {
         assert!(is_at_home("/root/r.py") && !is_at_home("/opt/r.py"));
         assert!(g.found()[3].starts_with("/root/r.py, which /home/a/py/python runs"));
         assert!(is_interpreter("/usr/bin/node") && is_interpreter("/usr/bin/python3.13") && !is_interpreter("/usr/bin/python-build"));
+    }
+
+    #[test]
+    fn knows_what_was_there_and_where_links_lead() {
+        use std::os::unix::fs::symlink;
+        let mut g = Guard::for_test("there");
+        // Not in a folder for temporary files, which would be told of anyway.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/there-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (file, link) = (dir.join("tool"), dir.join("link"));
+        fs::write(&file, "x").unwrap();
+        symlink(&file, &link).unwrap();
+        g.log.memory.set("state", "since", &(time::now() + 100).to_string());
+        let to = ("9.9.9.9".parse().unwrap(), 443);
+        for path in [&file, &link] {
+            let me = Suspect::of(std::process::id() as i32);
+            judge(&mut g, me, path.to_str().unwrap(), None, to, false, |_| Owned::No);
+        }
+        // Old, so only noted, and once for both names.
+        assert_eq!((g.found().len(), g.noted().len()), (0, 1));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

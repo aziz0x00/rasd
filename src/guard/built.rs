@@ -8,6 +8,7 @@
 
 use super::Guard;
 use super::cause::Suspect;
+use super::managers::{self, Runs};
 use super::programs;
 use super::starts::Start;
 use crate::time;
@@ -27,11 +28,6 @@ const LINKERS: &[&str] = &[
 const DRIVERS: &[&str] = &["collect2", "rustc", "cc", "c++", "gcc", "g++", "clang", "clang++", "go"];
 /// Go's has a name that a tool for files has as well.
 const GO_LINKER: &str = "/pkg/tool/linux_";
-/// Programs that run what strangers wrote while they install or build it. The kernel keeps the first
-/// 15 bytes of a name.
-const INSTALLERS: &[&str] = &["build-script", "build_script", "npm", "npx", "pnpm", "yarn", "bun install", "bun add", "gem"];
-/// These as well, but they also run ordinary tools from folders for temporary files.
-const BUILDERS: &[&str] = &["pip", "uv", "rustc", "makepkg", "yay", "paru"];
 /// Parents looked at.
 const FAR: usize = 32;
 const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "fish", "python", "perl", "ruby", "node"];
@@ -68,10 +64,25 @@ impl Family {
         self.names.iter().map(String::as_str).find(|n| is_one(n, of))
     }
 
+    /// The first of them that runs what a manager of this kind does.
+    fn manager(&self, runs: Runs) -> Option<&str> {
+        // `npm install` may run `npm run`, so those are skipped and not taken as the answer.
+        let own = |n: &&str| !OWN.iter().any(|o| n.starts_with(o));
+        let all: Vec<&str> = managers::names(runs).collect();
+        self.names.iter().map(String::as_str).filter(own).find(|n| is_one(n, &all))
+    }
+
     /// The program among them that installs or builds what strangers wrote.
     pub fn installer(&self) -> Option<&str> {
-        // `npm install` may run `npm run`, so those are skipped and not taken as the answer.
-        self.names.iter().filter(|n| !OWN.iter().any(|o| n.starts_with(o))).map(String::as_str).find(|n| is_one(n, INSTALLERS))
+        self.manager(Runs::Scripts)
+    }
+
+    /// The same, or one that builds what strangers wrote. Those also run a person's own tools, so
+    /// this is only for what a build never has a reason to do, such as reading keys. `uv` isn't
+    /// among them, as `uv run` is how people run their own programs.
+    pub fn stranger(&self) -> Option<&str> {
+        // `cargo` and `uv` run a person's own programs for them, so they don't count here.
+        self.installer().or_else(|| self.any(&["makepkg", "pip", "rustc"]))
     }
 
     /// Whether a person or their tools started this. Something that left its parents behind may
@@ -83,7 +94,8 @@ impl Family {
             // Or a script, which is called by its name.
             && !matches!(self.names.as_slice(), [.., s, top] if top == "systemd" && (s.contains('.') || SHELLS.iter().any(|i| s.starts_with(i))))
             && self.installer().is_none()
-            && self.any(BUILDERS).is_none()
+            // `cargo` alone runs a person's own builds.
+            && self.any(&managers::names(Runs::Builds).filter(|n| *n != "cargo").collect::<Vec<_>>()).is_none()
     }
 }
 
@@ -229,6 +241,8 @@ mod tests {
         assert!(!family(&["cargo"], false).is_ordinary());
         assert_eq!(family(&["sh", "npm install x"], false).installer(), Some("npm install x"));
         assert_eq!(family(&["pip", "ninja", "npmish"], true).installer(), None);
+        assert_eq!(family(&["sh", "makepkg", "yay"], true).stranger(), Some("makepkg"));
+        assert_eq!(family(&["python3", "uv", "zsh"], true).stranger(), None);
     }
 
     #[test]

@@ -7,6 +7,19 @@ use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
+/// Starts a program that is grouped by what it is. Under a desktop app or in a terminal it would be
+/// counted as part of that one, so it gets a unit of its own and no terminal, where systemd allows.
+fn apart(program: &str) -> Command {
+    let unit = ["--user", "--scope", "--quiet", "--"];
+    let works = Command::new("systemd-run").args(unit).arg("true").stderr(Stdio::null()).status();
+    if !works.is_ok_and(|s| s.success()) {
+        return Command::new(program);
+    }
+    let mut command = Command::new("systemd-run");
+    command.args(unit).args(["setsid", "--wait", program]);
+    command
+}
+
 /// Runs a script from a file, so that its name becomes an app, and sums what the script and the
 /// other `apps` used.
 fn measure(name: &str, apps: &[&str], script: &str, millis: u64) -> [u64; APP_COLS] {
@@ -17,7 +30,7 @@ fn measure(name: &str, apps: &[&str], script: &str, millis: u64) -> [u64; APP_CO
     std::fs::write(&path, script).unwrap();
     let mut sampler = Sampler::new().unwrap();
     // A parent that Rasd treats as a boundary keeps this apart from the test runner.
-    let mut child = Command::new("bash")
+    let mut child = apart("bash")
         .args(["-c", "bash \"$0\" & wait"])
         .arg(&path)
         .current_dir(&dir)

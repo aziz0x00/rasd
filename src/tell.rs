@@ -6,10 +6,11 @@
 
 use crate::agent::{self, Choice};
 use crate::guard::{self, Cause, Finding};
-use crate::{say, time};
+use crate::verdict::{self, Looked, Verdict};
+use crate::{evidence, say, time};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,8 @@ const PER_RUN: usize = 20;
 /// What agents answered. It is started anew above this size.
 const ANSWERS: &str = "agent.log";
 const MAX_ANSWERS: u64 = 1 << 20;
+/// What Codex says beside its answer.
+const SAID: &str = "agent.err";
 
 /// All that is known about some alerts, as text for a person or an agent.
 pub fn report(dir: &Path, numbers: &[u64]) -> io::Result<String> {
@@ -64,6 +67,22 @@ pub fn report(dir: &Path, numbers: &[u64]) -> io::Result<String> {
     Ok(out)
 }
 
+/// What an agent is given: the report, and what Rasd reads for it about the files, as it can open
+/// none itself.
+fn told(dir: &Path, numbers: &[u64]) -> io::Result<String> {
+    let all = guard::numbered(dir)?;
+    let causes = guard::causes(dir);
+    let mut out = report(dir, numbers)?;
+    for (n, f) in all.iter().filter(|a| numbers.contains(&a.0)) {
+        let files = evidence::about(f, causes.get(&line(f)).and_then(|c| c.path.as_deref()));
+        if !files.is_empty() {
+            out += &format!("\nFiles of alert {n}, as they are now\n{files}");
+        }
+    }
+    // Some agents put a file in the place of its name after an @.
+    Ok(out.replace('@', "(at)"))
+}
+
 /// The line that a finding's cause is kept under.
 fn line(f: &Finding) -> String {
     format!("{}\t{}\t{}", f.ts, f.check, f.text)
@@ -73,6 +92,16 @@ fn line(f: &Finding) -> String {
 fn comes_from(cause: &Cause, pid: u32) -> bool {
     let pid = pid as i32;
     cause.pid == pid || cause.parents.iter().any(|p| p.pid == pid)
+}
+
+/// One run of what alerts are passed to.
+struct Run {
+    child: Child,
+    began: f64,
+    numbers: Vec<u64>,
+    session: String,
+    /// Where its answer starts in the answers.
+    from: u64,
 }
 
 /// Watches the list of alerts, and runs the command for those that are new.
@@ -88,8 +117,8 @@ pub struct Teller {
     waiting: BTreeSet<u64>,
     /// Not before this.
     due: f64,
-    /// The run under way, when it began, and which alerts it is about.
-    child: Option<(Child, f64, Vec<u64>)>,
+    /// The run under way.
+    child: Option<Run>,
     /// When the runs of the last day began.
     runs: Vec<f64>,
 }
@@ -122,22 +151,20 @@ impl Teller {
         self.read_choice();
         // Before the run is collected, so that what it raised is still known as its own.
         self.gather(now);
-        if let Some((child, began, numbers)) = &mut self.child {
+        if let Some(Run { child, began, .. }) = &mut self.child {
             if now - *began > LONGEST {
                 // SAFETY: the child leads a group of its own, and hasn't been collected.
                 unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             }
             match child.try_wait() {
                 Ok(None) => return,
-                Ok(Some(s)) if !s.success() => say(&format!("passing on alerts failed: {s}")),
-                Ok(Some(_)) => {
-                    if let Choice::Agent { agent, .. } = &self.choice {
-                        answered(agent.name, numbers, &self.dir.join(ANSWERS));
+                Ok(status) => {
+                    if let Some(run) = self.child.take() {
+                        self.ended(&run, status.is_some_and(|s| s.success()));
                     }
                 }
-                Err(_) => {}
+                Err(_) => self.child = None,
             }
-            self.child = None;
         }
         if matches!(self.choice, Choice::Nothing) {
             self.waiting.clear();
@@ -149,8 +176,8 @@ impl Teller {
             self.waiting.retain(|n| !numbers.contains(n));
             self.runs.push(now);
             self.due = now + APART;
-            match self.run(&numbers) {
-                Ok(child) => self.child = Some((child, now, numbers)),
+            match self.run(numbers, now) {
+                Ok(run) => self.child = Some(run),
                 Err(e) => say(&format!("can't pass on alerts: {e}")),
             }
         }
@@ -170,7 +197,7 @@ impl Teller {
             self.last = newest.saturating_sub(1);
             self.waiting.clear();
         }
-        let causes = self.child.as_ref().map(|c| (c.0.id(), guard::causes(&self.dir)));
+        let causes = self.child.as_ref().map(|c| (c.child.id(), guard::causes(&self.dir)));
         for (n, f) in all.iter().filter(|a| a.0 > self.last) {
             let own = causes.as_ref().is_some_and(|(pid, c)| c.get(&line(f)).is_some_and(|c| comes_from(c, *pid)));
             // Its own doing would start it again and again.
@@ -184,14 +211,19 @@ impl Teller {
         self.last = newest;
     }
 
-    fn run(&self, numbers: &[u64]) -> io::Result<Child> {
+    fn run(&self, numbers: Vec<u64>, now: f64) -> io::Result<Run> {
         // A file rather than a pipe, so that a command that never reads it holds nothing up.
         let input = self.dir.join("guard/told");
-        guard::write_private(&input, &report(&self.dir, numbers)?)?;
-        let Some(mut command) = self.choice.command(numbers, &self.dir.join("guard")) else {
+        let text = match self.choice {
+            Choice::Agent { .. } => told(&self.dir, &numbers)?,
+            _ => report(&self.dir, &numbers)?,
+        };
+        guard::write_private(&input, &text)?;
+        let Some((mut command, session)) = self.choice.command(&numbers, &self.dir.join("guard")) else {
             return Err(io::Error::other("nothing is chosen"));
         };
         command.stdin(fs::File::open(input)?).process_group(0);
+        let mut from = 0;
         // What an agent answers is kept. What a program of your own says goes to the journal.
         if let Choice::Agent { agent, .. } = &self.choice {
             let path = self.dir.join(ANSWERS);
@@ -201,18 +233,66 @@ impl Teller {
             let mut file = OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
             let list: Vec<String> = numbers.iter().map(u64::to_string).collect();
             io::Write::write_all(&mut file, format!("\n== {}, {}, alert {}\n", time::format(time::now()), agent.name, list.join(", ")).as_bytes())?;
+            from = file.metadata()?.len();
             command.stdout(file);
+            // Codex says there which session it made.
+            if session.is_empty() && agent.id == "codex" {
+                command.stderr(fs::File::create(self.dir.join(SAID))?);
+            }
         }
-        command.spawn()
+        Ok(Run { child: command.spawn()?, began: now, numbers, session, from })
+    }
+
+    /// Keeps what an agent decided, and says it on the desktop.
+    fn ended(&self, run: &Run, well: bool) {
+        let said = fs::read_to_string(self.dir.join(SAID)).unwrap_or_default();
+        let _ = fs::remove_file(self.dir.join(SAID));
+        if !well {
+            say(&format!("passing on alerts failed. {}", said.lines().last().unwrap_or_default()));
+            return;
+        }
+        let Choice::Agent { agent, session, .. } = &self.choice else { return };
+        let mut answer = Vec::new();
+        if let Ok(mut file) = fs::File::open(self.dir.join(ANSWERS)) {
+            let _ = file.seek(SeekFrom::Start(run.from)).and_then(|_| file.read_to_end(&mut answer));
+        }
+        let mut decided = verdict::read_answer(&String::from_utf8_lossy(&answer), &run.numbers);
+        let session_id = match run.session.is_empty() {
+            true => agent::said_session(&said).unwrap_or_default(),
+            false => run.session.clone(),
+        };
+        let folder = session.as_ref().map_or_else(|| agent::desk(&self.dir.join("guard")), |s| s.folder.clone());
+        let folder = folder.display().to_string();
+        let all = guard::numbered(&self.dir).unwrap_or_default();
+        let looked: Vec<(u64, i64, Looked)> = run
+            .numbers
+            .iter()
+            .filter_map(|n| {
+                let ts = all.iter().find(|a| a.0 == *n)?.1.ts;
+                let (verdict, note) = decided.remove(n).map_or((None, String::new()), |d| (Some(d.0), d.1));
+                let (agent, session, folder) = (agent.id.into(), session_id.clone(), folder.clone());
+                Some((*n, ts, Looked { verdict, agent, session, folder, note }))
+            })
+            .collect();
+        if let Err(e) = verdict::save(&self.dir, &looked) {
+            say(&format!("can't keep what {} said: {e}", agent.name));
+        }
+        answered(&looked);
     }
 }
 
-/// Says on the desktop that there is an answer to read.
-fn answered(name: &str, numbers: &[u64], log: &Path) {
-    let list: Vec<String> = numbers.iter().map(u64::to_string).collect();
-    let title = format!("Rasd: {name} looked at alert {}", list.join(", "));
+/// Says on the desktop what was decided, the worst first.
+fn answered(looked: &[(u64, i64, Looked)]) {
+    if cfg!(test) {
+        return;
+    }
+    let mut all: Vec<(Option<Verdict>, u64)> = looked.iter().map(|l| (l.2.verdict, l.0)).collect();
+    all.sort_by_key(|a| (std::cmp::Reverse(a.0), a.1));
+    let Some(&(worst, first)) = all.first() else { return };
+    let list: Vec<String> = all.iter().filter(|a| a.0 == worst).map(|a| a.1.to_string()).collect();
+    let title = format!("Rasd: alert {} {}", list.join(", "), worst.map_or("looked at", Verdict::text));
     let child = Command::new("notify-send")
-        .args(["-a", "Rasd", "--", &title, &format!("Read {}", log.display())])
+        .args(["-a", "Rasd", "--", &title, &format!("rasd talk {first}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -231,8 +311,8 @@ mod tests {
     }
 
     fn wait(t: &mut Teller) {
-        if let Some((child, ..)) = &mut t.child {
-            child.wait().unwrap();
+        if let Some(run) = &mut t.child {
+            run.child.wait().unwrap();
         }
     }
 
@@ -264,6 +344,29 @@ mod tests {
         t.look(100.0 + SETTLE + APART);
         wait(&mut t);
         assert_eq!(fs::read_to_string(dir.join("args")).unwrap(), "2 3\n4\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What an agent answers becomes a verdict on the alert, with the session to open again.
+    #[test]
+    fn keeps_what_the_agent_decided() {
+        let dir = std::env::temp_dir().join(format!("rasd-verdicts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude");
+        fs::write(&program, "#!/bin/sh\necho 'Alert 1: risk remains'\necho 'Stop it.'\n").unwrap();
+        fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let agent = agent::known("claude").unwrap();
+        let session = Some(agent::Session { id: "s-1".into(), folder: dir.clone() });
+        let mut t = Teller::with(&dir, Choice::Agent { agent, program, session });
+        add(&dir, "one");
+        t.look(100.0);
+        t.look(100.0 + SETTLE);
+        wait(&mut t);
+        t.look(100.0 + SETTLE + 1.0);
+        let got = verdict::all(&dir);
+        let l = got.values().next().unwrap();
+        assert_eq!((l.verdict, &*l.session, &*l.note), (Some(Verdict::Remains), "s-1", "Stop it."));
         let _ = fs::remove_dir_all(&dir);
     }
 }

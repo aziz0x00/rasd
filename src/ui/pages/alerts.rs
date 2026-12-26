@@ -1,6 +1,7 @@
 //! What the guard found.
 
 use super::*;
+use crate::verdict::Verdict;
 
 pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
     let t = ui.theme;
@@ -23,7 +24,13 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
     }
     c.put(left.x + 2, left.y, "time", t.dim);
     c.put(left.x + 20, left.y, "name", t.dim);
-    c.put(left.x + 22 + names, left.y, "reason", t.dim);
+    // What an agent decided has a column of its own, once one looked.
+    let decided = list.iter().flatten().any(|i| alerts.all[*i].looked.as_ref().is_some_and(|l| l.1.verdict.is_some()));
+    let verdicts = if decided { 14 } else { 0 };
+    if decided {
+        c.put(left.x + 22 + names, left.y, "verdict", t.dim);
+    }
+    c.put(left.x + 22 + names + verdicts, left.y, "reason", t.dim);
     left = left.down(1);
     if rows == 0 && ui.sieve(0).is_some() {
         super::unmatched(ui, c, left.x, left.y, left.w);
@@ -63,8 +70,16 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
             _ => c.put(x, y, &cut(&f.name, names), color),
         };
         let x = x + names + 2;
+        if let Some(v) = f.looked.as_ref().and_then(|l| l.1.verdict) {
+            let color = verdict_color(&t, v, f.cleared, on);
+            match v == Verdict::Remains && !f.cleared {
+                true => c.bold(x, y, v.text(), color),
+                false => c.put(x, y, v.text(), color),
+            };
+        }
+        let x = x + verdicts;
         let color = if f.serious && !f.cleared { t.warn } else if on || is_new { t.text } else { t.dim };
-        let w = left.x + left.w - x;
+        let w = (left.x + left.w - x).max(0);
         if on { c.slide(x, y, w, &f.reason, color) } else { c.put(x, y, &cut(&f.reason, w), color) };
     }
     mark(ui, c, Area { x: left.x + 20, w: left.w - 20, end: left.y + tall, ..left }, 0);
@@ -95,6 +110,34 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
                 }
             }
         }
+        if let Some((n, l)) = &f.looked {
+            right = right.down(1);
+            if let Some(v) = l.verdict
+                && right.tall() > 0 {
+                    c.put(right.x, right.y, "Verdict", t.dim);
+                    c.bold(right.x + label, right.y, v.text(), verdict_color(&t, v, f.cleared, true));
+                    right = right.down(1);
+                }
+            for line in over::wrap(&l.note, right.w - label) {
+                if right.tall() > 0 && !l.note.is_empty() {
+                    c.put(right.x + label, right.y, &line, t.text);
+                    right = right.down(1);
+                }
+            }
+            let talk = format!("rasd talk {n}");
+            for (name, value) in [("Session", &l.session), ("Talk to it", &talk)] {
+                if l.session.is_empty() {
+                    break;
+                }
+                for (i, line) in over::wrap(value, right.w - label).into_iter().enumerate() {
+                    if right.tall() > 0 {
+                        c.put(right.x, right.y, if i == 0 { name } else { "" }, t.dim);
+                        c.put(right.x + label, right.y, &line, t.text);
+                        right = right.down(1);
+                    }
+                }
+            }
+        }
         right = right.down(1);
     }
     // Silence must not be taken for a clean system, so what doesn't work is said, and only that.
@@ -114,5 +157,15 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
                 right = right.down(1);
             }
         }
+    }
+}
+
+/// Only a risk that is still there stands out.
+fn verdict_color(t: &crate::ui::Theme, v: Verdict, cleared: bool, on: bool) -> Rgb {
+    match v {
+        Verdict::Remains if !cleared => t.warn,
+        Verdict::Unsure if !cleared => t.text,
+        _ if on => t.text,
+        _ => t.dim,
     }
 }

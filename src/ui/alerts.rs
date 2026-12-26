@@ -3,6 +3,7 @@
 use super::data::midnight;
 use crate::disks;
 use crate::guard::{self, Cause, Finding};
+use crate::verdict::{self, Looked};
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -22,6 +23,8 @@ pub struct Alert {
     pub cleared: bool,
     /// The process behind it, if that was known.
     pub cause: Option<Cause>,
+    /// What an agent decided about it, with the alert's number.
+    pub looked: Option<(u64, Looked)>,
     /// The findings behind it.
     keys: Vec<String>,
 }
@@ -36,7 +39,7 @@ pub struct Alerts {
     pub seen: i64,
     cleared: HashSet<String>,
     /// When the files behind these were last changed.
-    changed: Option<[Option<SystemTime>; 4]>,
+    changed: Option<[Option<SystemTime>; 5]>,
 }
 
 /// Holds what was seen and cleared, next to the findings.
@@ -112,7 +115,7 @@ impl Alerts {
     /// Reads the files again if they changed.
     pub fn refresh(&mut self, dir: &Path, now: i64) {
         let time = |name| fs::metadata(dir.join("guard").join(name)).and_then(|m| m.modified()).ok();
-        let changed = Some(["findings", "status", guard::CAUSES, STATE].map(time));
+        let changed = Some(["findings", "status", guard::CAUSES, STATE, verdict::FILE].map(time));
         if self.changed == changed {
             return;
         }
@@ -129,11 +132,16 @@ impl Alerts {
         }
         self.all.clear();
         let mut causes = guard::causes(dir);
+        let mut looked = verdict::all(dir);
         for (n, f) in guard::numbered(dir).unwrap_or_default() {
             let cause = causes.remove(&line(&f));
             self.add(&f, cause);
             // What `rasd alerts` and an agent know it by.
-            self.all.last_mut().into_iter().for_each(|a| a.facts.push(("Number", n.to_string())));
+            let decided = looked.remove(&(n, f.ts)).map(|l| (n, l));
+            if let Some(a) = self.all.last_mut() {
+                a.facts.push(("Number", n.to_string()));
+                a.looked = decided;
+            }
         }
         self.sort();
     }
@@ -227,6 +235,7 @@ fn read(f: &Finding) -> Alert {
         serious: false,
         cleared: false,
         cause: None,
+        looked: None,
         keys: vec![line(f)],
     };
     if understand(f, &mut a).is_none() {
@@ -535,6 +544,19 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
             a.facts.extend(path.map(|p| ("File", p.to_string())));
             a.facts.push(("Detail", text.into()));
         }
+        "Tampering" => {
+            if let Some(rest) = text.strip_prefix("Protection lowered: ") {
+                let (_, setting) = rest.rsplit_once(" (")?;
+                set(setting.split(' ').next()?.into(), "protection lowered", true);
+                a.facts.push(("Detail", rest.into()));
+            } else if text.starts_with("The firewall ") {
+                set("firewall".into(), "switched off", true);
+            } else {
+                let path = text.strip_suffix(" was emptied or removed")?.split(' ').find(|w| w.starts_with('/'))?;
+                set(last(path), "emptied", false);
+                a.facts.push(("File", path.into()));
+            }
+        }
         disks::CHECK => {
             let (name, rest) = text.split_once(" gave no answer for ")?;
             let (secs, trim) = match rest.split_once("; ") {
@@ -564,6 +586,9 @@ mod tests {
         };
         for (check, text, name, reason, serious) in [
             ("Programs", "/tmp/a b/late was started from a folder for temporary files, started by zsh", "late", "temporary folder", false),
+            ("Tampering", "The shell history /home/a/.zsh_history was emptied or removed", ".zsh_history", "emptied", false),
+            ("Tampering", "The firewall no longer keeps new connections out", "firewall", "switched off", true),
+            ("Tampering", "Protection lowered: x (kernel.kptr_restrict went from 2 to 0)", "kernel.kptr_restrict", "protection lowered", true),
             ("Programs", "/memfd:x was started from memory, without a file", "x", "running from memory", true),
             ("Startup", "New service of yours: /home/me/.config/systemd/user/a.service, which starts /x", "a.service", "new service", false),
             ("Startup", "Changed list of keys that can log in: /home/me/.ssh/authorized_keys", "authorized_keys", "changed login key", true),
