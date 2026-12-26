@@ -25,6 +25,7 @@ Usage: rasd [command]
   rasd alone opens the full-screen interface. Press ? there for its keys.
 
   setup                  Turn on history, alerts and network use per app, or off again
+  remove                 Turn everything off and remove Rasd. Asks first, and keeps your history
   now                    What each app is using
   at <date> [hour[:min]] What each app used then, such as: rasd at 2025-11-14 21
   net [date [hour]]      Who each app talks to, now or in that hour
@@ -57,6 +58,7 @@ fn main() {
             if open { Ok(ui::run(store()?)?) } else { Ok(()) }
         }),
         ["setup"] | ["setup", "--plain"] => setup::plain(),
+        ["remove"] => setup::remove(),
         ["now"] => now(&mut out),
         ["at", when @ ..] if !when.is_empty() => at(&mut out, &when.join(" ")),
         ["net"] => net_now(&mut out),

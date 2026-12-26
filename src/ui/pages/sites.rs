@@ -97,10 +97,10 @@ mod tests {
         assert_eq!(site("router"), "router");
         let names = [
             "api.anthropic.com",
-            "0d044f88-ec61-4b93-bfbc-560f242d346d.frame.claudeusercontent.com",
+            "00000000-0000-4000-8000-000000000001.frame.claudeusercontent.com",
             "claude.ai",
             "mcp-proxy.anthropic.com",
-            "4eddff7e-5760-489c-bc1c-2bbc2090c6a8.frame.claudeusercontent.com",
+            "00000000-0000-4000-8000-000000000002.frame.claudeusercontent.com",
             "bridge.claudeusercontent.com",
         ];
         let row = |a: &str, b: &str| (a.to_string(), b.to_string());

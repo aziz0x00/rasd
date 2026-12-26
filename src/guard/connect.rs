@@ -412,23 +412,23 @@ mod tests {
         };
         const FAR: &str = "9.9.9.9";
         for (path, built) in [
-            ("/home/a/w/target/fast/harnessd", true),
-            ("/home/a/w/target/debug/deps/core-bd615813c59cd61a", true),
-            ("/home/a/w/target/debug/deps/core-52ef94953ef3ba78", true),
-            ("/tmp/claude-1000/s/585/scratchpad/walk", true),
+            ("/home/a/w/target/fast/server", true),
+            ("/home/a/w/target/debug/deps/app-0123456789abcdef", true),
+            ("/home/a/w/target/debug/deps/app-fedcba9876543210", true),
+            ("/tmp/agent-1000/scratchpad/walk", true),
         ] {
             assert_eq!(go(path, built, FAR, false), Outcome::Done);
         }
         assert_eq!(go("/home/a/w/target/fast/other", true, "192.168.1.9", false), Outcome::Later);
         // The names are right, but nobody compiled them.
-        go("/home/a/x/target/debug/deps/core-bd615813c59cd61a", false, FAR, false);
+        go("/home/a/x/target/debug/deps/app-0123456789abcdef", false, FAR, false);
         go("/tmp/x", false, FAR, true);
         go("/tmp/x", false, FAR, true);
         go("/home/a/.x/y", false, "192.168.1.9", false);
         go("/home/a/learned", false, FAR, true);
         assert_eq!(g.noted().len(), 3);
         assert_eq!(g.found(), [
-            "/home/a/x/target/debug/deps/core-bd615813c59cd61a, which no package installed, connected to the internet for the first time, to 9.9.9.9:443",
+            "/home/a/x/target/debug/deps/app-0123456789abcdef, which no package installed, connected to the internet for the first time, to 9.9.9.9:443",
             "/tmp/x, which no package installed, was started from a folder for temporary files and connected to the internet for the first time, to 9.9.9.9:443",
             "/home/a/.x/y, which no package installed, was started from a hidden folder and connected to a computer nearby for the first time, to 192.168.1.9:443",
         ]);

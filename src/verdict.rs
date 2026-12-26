@@ -12,7 +12,7 @@ use std::path::Path;
 /// Next to the findings.
 pub const FILE: &str = "verdicts";
 /// Characters of an agent's paragraph that are kept.
-const NOTE: usize = 300;
+const NOTE: usize = 500;
 /// Lines that are kept.
 const LINES: usize = 500;
 

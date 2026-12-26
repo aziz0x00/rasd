@@ -294,9 +294,9 @@ impl Canvas {
     pub fn blend(&mut self, from: &[Cell], p: f64) {
         for (to, from) in self.cells.iter_mut().zip(from) {
             if to != from {
-                let back = mix(from.b, to.b, p);
-                let start = if from.c == to.c { from.f } else { back };
-                (to.f, to.b) = (mix(start, to.f, p), back);
+                // Both halves of a cell in a chart fade at the same speed, or the chart would show stripes.
+                let start = if from.c == to.c { from.f } else { from.b };
+                (to.f, to.b) = (mix(start, to.f, p), mix(from.b, to.b, p));
             }
         }
     }
@@ -476,6 +476,12 @@ mod tests {
         let cells = at(0.0);
         // What stays doesn't flicker, and what is new comes out of the background.
         assert!(cells[0] == new.cells[0] && cells[1].c == 'c' && cells[1].f == t.back);
+        // A cell of one color stays one color on the way.
+        let mut c = Canvas::new(1, 1, t);
+        c.cells[0] = Cell { c: '▀', f: t.strong, b: t.strong, ..c.cells[0] };
+        let empty = Canvas::new(1, 1, t);
+        c.blend(&empty.cells, 0.5);
+        assert!(c.cells[0].f == c.cells[0].b && c.cells[0].f != t.strong);
     }
 
     #[test]

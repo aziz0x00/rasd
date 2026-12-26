@@ -2,7 +2,7 @@
 # Installs Rasd the way the README says, and turns every part on.
 . ./lib.sh
 cd ~ || exit 1
-tar xf rasd-x86_64-linux.tar.gz && cd rasd-x86_64-linux || exit 1
+tar xf rasd-x86_64-linux.tar.gz || exit 1
 
 # A made-up life, there before the guard is: keys, a browser, a project.
 mkdir -p ~/.ssh ~/.aws ~/.config/google-chrome/Default ~/.vscode/extensions ~/.claude ~/work
@@ -32,10 +32,10 @@ table inet bench {
 END
 
 started=$(date +%s)
-yes | ./rasd setup --plain
+yes | .local/bin/rasd setup --plain
 [ -d /run/systemd/system ] || {
-    # Without systemd, the recorder is started by hand, as docs/install.md says.
-    setsid ./rasd-recorder >~/recorder.log 2>&1 </dev/null &
+    # Without systemd, the recorder is started by hand.
+    setsid .local/bin/rasd-recorder >~/recorder.log 2>&1 </dev/null &
     sleep 1
 }
 wait_for 60 grep -q '^Programs' "$guard/status" && result install silent $(($(date +%s) - started)) setup || result install wrong 0 "the guard doesn't run"

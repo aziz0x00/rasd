@@ -60,7 +60,15 @@ fn open(pid: i32, fd: u32) -> String {
     fs::read_link(format!("/proc/{pid}/fd/{fd}")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-fn files(pid: i32) -> Vec<(u32, String)> {
+/// The other computers that a process is connected to.
+pub(super) fn peers(pid: i32) -> Vec<SocketAddr> {
+    let mut all: Vec<SocketAddr> = files(pid).iter().filter_map(|f| far_end(pid, &f.1, |_| true)).collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+pub(super) fn files(pid: i32) -> Vec<(u32, String)> {
     let all = fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten();
     let all = all.filter_map(|f| f.file_name().to_str()?.parse().ok()).take(MAX_FILES);
     all.map(|fd| (fd, open(pid, fd))).collect()

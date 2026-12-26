@@ -4,6 +4,7 @@
 //! tells. It never stops a program, and it can't prove that a system is clean. Malware that has
 //! root can hide from it.
 
+pub mod ask;
 pub mod bait;
 mod built;
 mod cause;

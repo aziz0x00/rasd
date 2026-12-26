@@ -199,7 +199,7 @@ pub fn is_packaged(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     #[test]
     fn finds_where_a_mounted_file_lies() {
@@ -250,28 +250,36 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Where it isn't allowed to anybody, there is nothing to test.
+    /// Acts out an attack, which the guard of the computer that this is built on would tell of. So
+    /// only `sh tests/vm.sh` runs it, as root in a machine of its own.
     #[test]
-    fn a_borrowed_name_is_not_believed() {
-        let dir = std::env::temp_dir().join(format!("rasd-borrowed-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let tool = dir.join("tool");
-        fs::copy(fs::canonicalize("/bin/sleep").unwrap(), &tool).unwrap();
-        let ls = fs::canonicalize("/bin/ls").unwrap();
-        let script = format!("mount --bind {} {} && exec {} 5", tool.display(), ls.display(), ls.display());
-        let mut child = Command::new("unshare").args(["-rm", "sh", "-c", &script]).stderr(Stdio::null()).spawn().unwrap();
+    #[ignore]
+    fn kernel_shows_a_borrowed_name() {
+        use std::os::unix::process::CommandExt;
+        let tool = Path::new("/tmp/tool");
+        fs::copy("/bin/busybox", tool).unwrap();
+        let mut c = Command::new("/bin/busybox");
+        c.args(["sh", "-c", "mount --bind /tmp/tool /bin/mount && exec -a sleep /bin/mount 5"]);
+        // SAFETY: only system calls, on nothing that the parent shares.
+        unsafe {
+            c.pre_exec(|| {
+                if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                fs::write("/proc/self/uid_map", "0 0 1")
+            });
+        }
+        let mut child = c.spawn().unwrap();
         let link = format!("/proc/{}/exe", child.id());
         let there = (0..40).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(50));
-            fs::read_link(&link).is_ok_and(|l| l == ls)
+            fs::read_link(&link).is_ok_and(|l| l == Path::new("/bin/mount"))
         });
         let found = exe(child.id() as i32);
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = fs::remove_dir_all(&dir);
-        if there {
-            assert_eq!(found.as_deref(), tool.to_str());
-        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(there);
+        assert_eq!(found.as_deref(), tool.to_str());
     }
 
     #[test]

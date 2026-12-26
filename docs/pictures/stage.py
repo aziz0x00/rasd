@@ -1,6 +1,6 @@
-"""A made-up computer for the pictures: its processes, sensors, disks, ports and devices.
+"""A made-up computer for the demo: its processes, sensors, disks, ports and devices.
 
-take.py starts this inside namespaces of its own, so nothing here touches the real system. It puts
+demo.py starts this inside namespaces of its own, so nothing here touches the real system. It puts
 made-up files over /proc, /sys, /etc, /run and /home, keeps them moving, and starts the real rasd.
 """
 
@@ -17,7 +17,7 @@ import sys
 import time
 from pathlib import Path
 
-HZ, CORES, UID, HOME = 100, 12, 1000, "/home/sam"
+HZ, CORES, UID, HOME = 100, 12, 1000, "/home/aziz"
 MEM = 32 << 20  # KiB
 UP = 6 * 86400 + 5 * 3600  # Seconds since the start
 DOCKER = "4f1c9a7be2d05c83" * 4
@@ -72,6 +72,13 @@ ALL = [
     (2934, 2905, "/usr/bin/postgres", "walwriter", 70, f"/system.slice/docker-{DOCKER}.scope", 0, 1.4, 22, 1, UP - 57, 0, 800),
     (7702, 2905, "/usr/bin/postgres", "app orders 172.18.0.4(51288) SELECT", 70, f"/system.slice/docker-{DOCKER}.scope", 0, 24, 174, 1, 1900, 2400, 0),
 ]
+# A package that is being installed while the demo runs, and what the guard says of it.
+INSTALL = [
+    (9396, 4180, "/usr/bin/npm", "install", UID, APP.format("ghostty"), 34818, 4, 72, 11, 9, 300, 900, 80, 4),
+    (9402, 9396, "/usr/bin/bash", "scripts/postinstall.sh", UID, APP.format("ghostty"), 34818, 6, 9, 1, 3, 40, 0, 2, 31),
+]
+FAR = (bytes([203, 0, 113, 9]), 4444)
+CALL = "/usr/bin/bash, which has no business on the internet, connected to the internet for the first time, to 203.0.113.9:4444"
 # Open ports: protocol, address, port, process
 PORTS = [
     ("tcp", "0.0.0.0", 22, 610), ("tcp", "0.0.0.0", 22000, 1344), ("udp", "0.0.0.0", 21027, 1344),
@@ -146,7 +153,7 @@ class Stage:
         self.held(d, 9, "socket:[88124]", 2)
         env = {
             "CARGO_HOME": HOME + "/.cargo", "CARGO_TERM_COLOR": "always", "EDITOR": "nvim", "HOME": HOME,
-            "LANG": "en_US.UTF-8", "PATH": "/usr/bin", "REGISTRY_TOKEN": "made-up", "SHELL": "/usr/bin/fish", "USER": "sam",
+            "LANG": "en_US.UTF-8", "PATH": "/usr/bin", "REGISTRY_TOKEN": "made-up", "SHELL": "/usr/bin/fish", "USER": "aziz",
         }
         self.put(f"{d}/environ", "".join(f"{k}={v}\0" for k, v in env.items()))
         mounts = "24 1 259:2 / / rw,relatime - ext4 /dev/nvme0n1p2 rw,discard\n"
@@ -180,8 +187,10 @@ class Stage:
             if kind == "keyboard":
                 self.put(f"{d}/input/input{i}/capabilities/key", "fffffffffffffffe\n")
                 self.link(f"sys/class/input/input{i}", f"/sys/devices/usb1/1-{i}/input/input{i}")
-        self.put("etc/passwd", f"root:x:0:0::/root:/bin/sh\nsam:x:{UID}:{UID}::{HOME}:/usr/bin/fish\npostgres:x:70:70::/:/bin/sh\n")
-        self.put("etc/group", f"root:x:0:\nsam:x:{UID}:\n")
+        self.put("etc/passwd", f"root:x:0:0::/root:/bin/sh\naziz:x:{UID}:{UID}::{HOME}:/usr/bin/fish\npostgres:x:70:70::/:/bin/sh\n")
+        self.put("run/rasd/firewall/rules", "#rasd nft\ntable inet filter {\n\tchain input {\n\t\ttype filter hook input priority 0; policy drop;\n"
+                 "\t\tct state 0x2,0x4 accept\n\t\tiif \"lo\" accept\n\t\ttcp dport { 22, 22000 } accept\n\t\tudp dport 21027 accept\n\t}\n}\n")
+        self.put("etc/group", f"root:x:0:\naziz:x:{UID}:\n")
         self.put("etc/resolv.conf", "nameserver 192.0.2.1\n")
         of = lambda v: {"type": "s", "data": v}
         device = lambda name, on, icon: {"org.bluez.Device1": {
@@ -276,6 +285,10 @@ class Stage:
         seat = sum(app.get(Path(exe).name, Path(exe).name).encode()) % 40 * 6  # As in demo.rs
         apps.append((key, struct.pack("=QQ4i16s", int(had[0]), int(had[1]), 1, 0, 0, 0, Path(exe).name[:15].encode())))
         for i in range(5):
+            if pid == 9402:
+                peers.append((struct.pack("=iHBBQ", pid, FAR[1], 0, 0, begun * (10**9 // HZ)) + bytes(10) + b"\xff\xff" + FAR[0],
+                              struct.pack("=QQ", int(had[0]), int(had[1]))))
+                break
             addr = bytes(10) + b"\xff\xff" + bytes([203, 0, 113, seat + i])
             peer = struct.pack("=iHBBQ", pid, 443, i == 1, 0, begun * (10**9 // HZ)) + addr
             peers.append((peer, struct.pack("=QQ", int(had[0]) >> i + 1, int(had[1]) >> i + 1)))
@@ -319,6 +332,18 @@ class Stage:
         self.put("sys/class/power_supply/BAT0/power_now", f"{int(38e6 + 5e6 * wave(8, t, 30))}\n", 20)
 
 
+def alert(guard, stage):
+    """Writes down a finding the way the recorder does, while Rasd is open."""
+    ts = int(time.time() + float(os.environ["STAGE_CLOCK"]))
+    line = f"{ts}\tConnections\t{CALL}"
+    parts = ["", 9402, stage.begun[9402], ts - 3, "", UID, "bash", "npm", "/usr/bin/bash",
+             9396, stage.begun[9396], "npm", 4180, stage.begun[4180], "fish", 4012, stage.begun[4012], "ghostty"]
+    with open(guard / "causes", "a") as f:
+        f.write(f"cause\t{line}\t" + "\t".join(map(str, parts)) + "\n")
+    with open(guard / "findings", "a") as f:
+        f.write(line + "\n")
+
+
 def causes(guard, stage):
     """The processes behind two of the findings: one that still runs, and one that has ended."""
     parents = {p[0]: (p[1], Path(p[2]).name if p[2] else p[3]) for p in ALL}
@@ -329,7 +354,7 @@ def causes(guard, stage):
             pid, start, begun, ended, path = 8120, stage.begun[8120], ts - 60, "", "/usr/bin/cloudflared"
             above = 4180
         elif "syncbot" in text:
-            pid, start, begun, ended, path = 7650, stage.begun[4180] - 9_000_000, ts - 2, ts + 41, "/home/sam/.local/bin/syncbot"
+            pid, start, begun, ended, path = 7650, stage.begun[4180] - 9_000_000, ts - 2, ts + 41, "/home/aziz/.local/bin/syncbot"
             above = 1290
         else:
             continue
@@ -356,7 +381,7 @@ enable*) touch $on/$2 ;;
 esac
 """
 SUDO = """#!/bin/sh
-printf '[sudo] password for sam: ' > /dev/tty; stty -echo < /dev/tty; read -r word < /dev/tty; stty echo < /dev/tty; echo > /dev/tty
+printf '[sudo] password for aziz: ' > /dev/tty; stty -echo < /dev/tty; read -r word < /dev/tty; stty echo < /dev/tty; echo > /dev/tty
 [ "$word" = no ] && exit 1
 exec "$@"
 """
@@ -364,11 +389,11 @@ exec "$@"
 
 def fresh(root):
     """A computer on which Rasd was only just unpacked."""
-    (root / "home/sam/rasd-x86_64-linux").mkdir()
+    (root / "home/aziz/rasd").mkdir()
     for name in ("rasd", "rasd-recorder", "rasd-setup", "rasd-vet"):
-        os.rename(root / "bin" / name, root / "home/sam/rasd-x86_64-linux" / name)
+        os.rename(root / "bin" / name, root / "home/aziz/rasd" / name)
     (root / "proc/self").mkdir(exist_ok=True)
-    (root / "proc/self/exe").symlink_to("/home/sam/rasd-x86_64-linux/rasd")
+    (root / "proc/self/exe").symlink_to("/home/aziz/rasd/rasd")
     fakes = {"systemctl": SYSTEMCTL, "sudo": SUDO, "pkcheck": "#!/bin/sh\n[ -e /etc/polkit-1/rules.d/49-rasd.rules ]\n"}
     for name, text in fakes.items():
         (root / "bin" / name).write_text(text)
@@ -379,6 +404,9 @@ def fresh(root):
 
 def main():
     root, themed, size = Path("/mnt/stage"), sys.argv[1], sys.argv[2]
+    demo = size == "demo"
+    if demo:
+        ALL.extend(INSTALL)
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     s = Stage(root)
     s.begun, s.cores = {}, [random.Random(i).uniform(2e6, 6e6) for i in range(CORES)]
@@ -386,9 +414,9 @@ def main():
     s.still()
     s.listen()
     s.move(0.0)
-    home = root / "home/sam"
+    home = root / "home/aziz"
     (home / ".config/rasd").mkdir(parents=True)
-    (home / ".config/rasd/config.toml").write_text(f'theme = "{themed}"\nmotion = false\n')
+    (home / ".config/rasd/config.toml").write_text(f'theme = "{themed}"\nmotion = {str(demo).lower()}\n')
     for name in ("src/lantern", ".local/state"):
         (home / name).mkdir(parents=True)
     new = size == "new"
@@ -401,7 +429,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
     if os.fork() == 0:
         # The commands have to be found before the files of the real system are covered.
-        os.environ.update(LD_PRELOAD="/mnt/stage/stage.so", HOME=HOME, USER="sam", PATH="/mnt/stage/bin:/usr/bin" + ":/home/sam/.local/bin" * new, STAGE_UID="1000", SHELL="/usr/bin/bash",
+        os.environ.update(LD_PRELOAD="/mnt/stage/stage.so", HOME=HOME, USER="aziz", PATH="/mnt/stage/bin:/usr/bin" + ":/home/aziz/.local/bin" * new, STAGE_UID="1000", SHELL="/usr/bin/bash",
                           RASD_DIR=HOME + "/.local/state/rasd", TERM="xterm-256color", COLORTERM="truecolor", LANG="C.UTF-8")
         covers = " && ".join(f"mount --bind /mnt/stage/{d} /{d}" for d in ("etc", "home", "run", "sys", "proc"))
         if new:
@@ -414,6 +442,9 @@ def main():
         now = time.monotonic()
         s.move(now - last)
         last = now
+        if demo and (root / "alert").exists():
+            (root / "alert").unlink()
+            alert(home / ".local/state/rasd/guard", s)
         if os.waitpid(-1, os.WNOHANG)[0]:
             break
 

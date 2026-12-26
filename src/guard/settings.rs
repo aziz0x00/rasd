@@ -15,7 +15,7 @@ const LOOKS: &[&str] = &["HISTSIZE", "HISTFILESIZE", "HISTCONTROL", "HISTIGNORE"
 const PROGRAMS: &[&str] = &["EDITOR", "VISUAL", "PAGER"];
 const ORDINARY: &[&str] = &["vi", "vim", "nvim", "nano", "emacs", "hx", "micro", "code", "less", "more", "most", "bat"];
 /// Folders of the home folder that programs are installed in.
-const BINS: &[&str] = &["bin", ".local/bin", ".cargo/bin", "go/bin", ".local/go/bin", ".bun/bin", ".npm-global/bin"];
+const BINS: &[&str] = &["bin", ".local/bin", ".cargo/bin", "go/bin", ".bun/bin", ".npm-global/bin"];
 
 /// The value of an assignment, without its quotes, if it is one word that runs nothing.
 fn value(text: &str) -> Option<&str> {

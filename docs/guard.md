@@ -1,9 +1,7 @@
 # The guard
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="pictures/alerts-dark.svg">
-  <img src="pictures/alerts-light.svg" width="100%" alt="The Alerts page: a package whose install script downloads and runs a program">
-</picture>
+**The guard is a work in progress.** It misses attacks, raises some false alarms, and its rules still change. It is mostly
+tested on Arch. [What it can't do](#what-it-cant-do) lists the gaps that are known.
 
 The recorder watches for a few things that malware does and ordinary use rarely does, and for
 disks that hang. Every check is a fixed rule. It shows a desktop notification and keeps a list for `rasd alerts`.
@@ -107,7 +105,7 @@ shows. Signs that come together, and strong ones, are alerts.
 
 ## Passing alerts to your agent
 
-An AI agent can look at each alert and decide whether it is a risk. `rasd setup` asks
+An AI agent can investigate each alert and decide whether it is a risk. `rasd setup` asks
 once, and suggests the one that you used last. To choose or change it later:
 
 ```sh
@@ -123,16 +121,27 @@ Each asks for your password once, and takes effect at once.
 The list of alerts then shows one verdict for each: **harmless**, **risk handled**, **unsure** or
 **risk remains**, and beside the alert a short paragraph on the risk, if there is one. A verdict is
 an opinion: it clears nothing and hides nothing. Beside it stands the agent's session, and
-`rasd talk <number>` opens that session, so that you can ask the agent about it. It can still only
-open no file there. The whole answers are kept in `~/.local/state/rasd/agent.log`.
+`rasd talk <number>` opens that session, so that you can ask the agent about it. It has no tools
+there either. The whole answers are kept in `~/.local/state/rasd/agent.log`.
 
 Alerts hold names and commands that an attacker may have chosen, and what an agent reads goes to the
 company behind its model. So Rasd starts each agent with no tools: it can open no file and run
-nothing, and that also holds in `rasd talk`. It gets the alert's details, and what Rasd reads about
-the files that the alert names: whether they are there, their size, owner and time, and the first
-lines of a program or unit file, or of a file in a temporary folder. Keys, password stores and
-histories are left out, as are lines that look like they hold a secret. That check goes by how a line
-looks, so it can miss one.
+nothing, and that also holds in `rasd talk`. It investigates by asking Rasd, in up to six rounds of
+a few questions each:
+
+- what an alert's process and those it started are, what they are connected to and which files they
+  have open (names, paths and addresses, never their arguments)
+- the newest alerts
+- any folder's names, or any file
+
+Of a file it gets whether it is there, its size, owner and time, and the start of it where it is a
+program, a unit file, a shell's startup file or a file in a temporary folder. Keys, password stores
+and histories are left out, as are lines that look like they hold a secret. That check goes by how a
+line looks, so it can miss one. Folders that hold keys aren't listed. Every question only reads, and
+whatever a fooled agent writes, it gets nothing else.
+
+Alerts of the same program that follow within half an hour go to the same session, the first three
+without the ten minutes' wait.
 
 Claude Code, OpenCode, Codex and pi can be started like this, and are the ones that Rasd knows. A
 session that you name to be added to already holds what was said in it. A program of your own is not
@@ -215,7 +224,8 @@ A clean scan isn't proof of a clean system. Malware with root can hide from it.
 - System programs used as intended, such as `curl` sending a file, look like ordinary use.
 - What only root can read is not watched, except that the part in the kernel tells when root's shell
   files or login keys are written to, while the guard runs. A changed system
-  program is found by `rasd audit`, not by the guard. Firewall rules aren't watched.
+  program is found by `rasd audit`, not by the guard. Of the firewall, it only tells when that stops keeping
+  new connections out, and only if you turned on the firewall part of `rasd setup`.
 - A package with a name that looks like a known one is not told from any other.
 - It tells, and never blocks. If you confirm a build without looking, the warning may come too
   late. Packages of programming languages are read after they arrive, when their scripts may have

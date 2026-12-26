@@ -374,9 +374,9 @@ mod tests {
         let guard = units.join("rasd-guard@.service");
         fs::write(&guard, SYSTEM_UNITS[0].1).unwrap();
         assert!(startup(&s, &Packages::default()).is_empty());
-        fs::create_dir(units.join("rasd-guard@aziz.service.d")).unwrap();
+        fs::create_dir(units.join("rasd-guard@sam.service.d")).unwrap();
         assert_eq!(startup(&s, &Packages::default()).len(), 1);
-        fs::remove_dir(units.join("rasd-guard@aziz.service.d")).unwrap();
+        fs::remove_dir(units.join("rasd-guard@sam.service.d")).unwrap();
         fs::write(&guard, format!("{}ExecStartPre=/dev/shm/x\n", SYSTEM_UNITS[0].1)).unwrap();
         assert_eq!(startup(&s, &Packages::default()).len(), 1);
         let _ = fs::remove_dir_all(dir);

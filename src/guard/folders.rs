@@ -4,14 +4,23 @@
 //! A new program there that goes by the name of one of the system's is told. Any other is only
 //! noted, as people and their tools put programs there all the time.
 
-use super::{Guard, built};
+use super::{Guard, built, programs};
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub const CHECK: &str = "Commands";
-const HOME: &[&str] = &[".local/bin", "bin", ".cargo/bin", ".bun/bin", "go/bin", ".local/go/bin", ".npm-global/bin"];
+const HOME: &[&str] = &[".local/bin", "bin", ".cargo/bin", ".bun/bin", "go/bin", ".npm-global/bin"];
+/// Variables that name a folder of programs, or one that has them in `bin`. A person can have moved
+/// them, and only what they run knows where to.
+const MOVED: &[(&str, &str)] = &[
+    ("GOBIN", ""), ("GOPATH", "bin"), ("CARGO_HOME", "bin"), ("BUN_INSTALL", "bin"), ("PNPM_HOME", ""), ("NPM_CONFIG_PREFIX", "bin"),
+];
+/// Folders that are watched at most.
+const MOST: usize = 32;
+/// Seconds between two looks for such variables.
+const EVERY: f64 = 300.0;
 const SYSTEM: &[&str] = &["usr/local/bin", "usr/local/sbin"];
 /// Seconds that a new file is left alone, as it may still be written.
 const SETTLE: i64 = 2;
@@ -20,12 +29,28 @@ pub struct Folders {
     dirs: Vec<PathBuf>,
     /// Where the system's own programs are.
     usr: PathBuf,
+    home: PathBuf,
+    /// When to look for moved folders again.
+    next: f64,
+}
+
+/// The folders under `home` that the variables of a process name.
+fn moved(variables: &[u8], home: &Path) -> Vec<PathBuf> {
+    let mut all = Vec::new();
+    for one in variables.split(|b| *b == 0) {
+        let Some((name, value)) = std::str::from_utf8(one).ok().and_then(|v| v.split_once('=')) else { continue };
+        let Some((_, inside)) = MOVED.iter().find(|m| m.0 == name) else { continue };
+        // Go takes several.
+        let folders = value.split(':').map(|f| Path::new(f).join(inside).components().collect::<PathBuf>());
+        all.extend(folders.filter(|f| f.starts_with(home) && f != home && !f.components().any(|c| c.as_os_str() == "..")));
+    }
+    all
 }
 
 impl Folders {
     pub fn new(root: &Path, home: &Path) -> Self {
         let dirs = HOME.iter().map(|d| home.join(d)).chain(SYSTEM.iter().map(|d| root.join(d))).collect();
-        Folders { dirs, usr: root.join("usr") }
+        Folders { dirs, usr: root.join("usr"), home: home.into(), next: 0.0 }
     }
 
     /// Whether this goes by the name of a command of the system, and is another program.
@@ -35,7 +60,26 @@ impl Folders {
         real.exists() && !fs::canonicalize(path).is_ok_and(|to| fs::canonicalize(&self.usr).is_ok_and(|usr| to.starts_with(usr)))
     }
 
-    pub fn look(&self, g: &mut Guard) {
+    /// Adds the folders that somebody moved. Once known, they stay watched.
+    fn add_moved(&mut self, g: &Guard) {
+        let known = g.log.memory.names("watched");
+        let mut new: Vec<PathBuf> = known.iter().filter_map(|k| k.strip_prefix("commands ")).map(PathBuf::from).collect();
+        for pid in programs::pids().unwrap_or_default() {
+            new.extend(moved(&fs::read(format!("/proc/{pid}/environ")).unwrap_or_default(), &self.home));
+        }
+        for dir in new {
+            if self.dirs.len() < MOST && !self.dirs.contains(&dir) {
+                self.dirs.push(dir);
+            }
+        }
+    }
+
+    pub fn look(&mut self, g: &mut Guard) {
+        let now = crate::time::awake();
+        if now >= self.next {
+            self.next = now + EVERY;
+            self.add_moved(g);
+        }
         for dir in &self.dirs {
             // Also when the folder isn't there, so that one that turns up later is news.
             let first = g.first_look(&format!("commands {}", dir.display()));
@@ -95,6 +139,13 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn finds_moved_folders() {
+        let of = |v: &str| moved(v.as_bytes(), Path::new("/home/a"));
+        assert_eq!(of("PATH=/x\0GOPATH=/home/a/code/go/:/opt/go\0GOBIN=/home/a/b\0"), ["/home/a/code/go/bin", "/home/a/b"].map(PathBuf::from));
+        assert!(of("GOBIN=/home/a\0GOPATH=/home/a/../b\0GOBIN=\0").is_empty());
+    }
+
+    #[test]
     fn tells_of_what_stands_in_for_a_command() {
         let mut g = Guard::for_test("folders");
         let top = g.log.dir().parent().unwrap().join("tree");
@@ -108,7 +159,7 @@ mod tests {
         for name in ["git", "curl", "ls"] {
             program(root.join("usr/bin").join(name));
         }
-        let folders = Folders::new(&root, &home);
+        let mut folders = Folders::new(&root, &home);
         // The folder isn't there at first.
         folders.look(&mut g);
         fs::create_dir_all(&bin).unwrap();

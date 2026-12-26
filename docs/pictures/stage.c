@@ -1,6 +1,6 @@
 // Stands between rasd and the few parts of the system that can't be made up with plain files: the
 // clock, the size of a disk, the kernel's network counts and the Bluetooth adapter.
-// Only take.py uses it, with LD_PRELOAD.
+// Only demo.py uses it, with LD_PRELOAD.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>

@@ -1,0 +1,16 @@
+name: Bug
+description: A crash, a wrong number, a false alarm or a missed attack.
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: For an alert, paste `rasd alerts <number>`. Take out names, paths and addresses that are private.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Distribution, terminal and `rasd --version`
+    validations:
+      required: true

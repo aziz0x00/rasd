@@ -34,7 +34,7 @@ start_guard() {
     elif has_systemd; then
         systemctl --user start rasd-recorder
     else
-        setsid "$HOME/rasd-x86_64-linux/rasd-recorder" >>~/recorder.log 2>&1 </dev/null &
+        setsid "$HOME/.local/bin/rasd-recorder" >>~/recorder.log 2>&1 </dev/null &
     fi
     wait_for 60 grep -q '^Programs' "$guard/status"
     sleep 3

@@ -989,7 +989,7 @@ mod tests {
     #[test]
     fn lists_the_worst_first_and_keeps_the_rest_a_step_away() {
         let adb = Weak {
-            key: "change /opt/x aziz".into(),
+            key: "change /opt/x sam".into(),
             what: "you can change /opt/x, and so /opt/x/adb, which adb.service runs as root".into(),
             ..weak("", Level::Serious)
         };

@@ -212,15 +212,16 @@ mod tests {
         let top = std::env::temp_dir().join(format!("rasd-tampering-files-{}", std::process::id()));
         let (root, home) = (top.join("root"), top.join("home"));
         let [log, other] = ["var/log/auth.log", "var/log/syslog"].map(|p| root.join(p));
-        let aslr = root.join("proc/sys/kernel/randomize_va_space");
+        // Not the one for random addresses: writing to a file of that name is noted wherever it lies.
+        let scope = root.join("proc/sys/kernel/yama/ptrace_scope");
         let history = home.join(".bash_history");
-        for f in [&log, &other, &aslr, &history] {
+        for f in [&log, &other, &scope, &history] {
             fs::create_dir_all(f.parent().unwrap()).unwrap();
         }
         for f in [&log, &other, &history] {
             fs::write(f, "x".repeat(500)).unwrap();
         }
-        fs::write(&aslr, "2\n").unwrap();
+        fs::write(&scope, "2\n").unwrap();
         let mut t = Tampering::new(&root, &home);
         assert!(!t.look_at_traces(&mut g));
         t.look_at_protections(&mut g);
@@ -230,7 +231,7 @@ mod tests {
         fs::rename(&other, root.join("var/log/syslog.1")).unwrap();
         fs::write(&other, "").unwrap();
         fs::remove_file(&log).unwrap();
-        fs::write(&aslr, "0\n").unwrap();
+        fs::write(&scope, "0\n").unwrap();
         assert!(t.look_at_traces(&mut g));
         t.look_at_protections(&mut g);
         t.look_at_protections(&mut g);
@@ -238,7 +239,7 @@ mod tests {
         assert_eq!(noted.len(), 2, "{noted:?}");
         assert!(noted[0].contains("auth.log") && noted[1].contains(".bash_history"), "{noted:?}");
         let found = g.found();
-        assert!(found.len() == 1 && found[0].contains("randomize_va_space went from 2 to 0"), "{found:?}");
+        assert!(found.len() == 1 && found[0].contains("ptrace_scope went from 2 to 0"), "{found:?}");
 
         // Emptied, and written to again before the next look.
         fs::write(&history, "x".repeat(900)).unwrap();

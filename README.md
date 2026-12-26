@@ -1,93 +1,172 @@
-# Rasd
+<div align="center">
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+    <img src="docs/logo-light.svg" width="480" alt="rasd (رصد)">
+  </picture>
+</p>
 
 **Monitors your Linux system, and guards it.**
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/top-dark.svg">
-  <img src="docs/pictures/top-light.svg" width="100%" alt="Rasd in a terminal: the Home page, then open ports and traffic, then the alerts, then the process behind an alert">
-</picture>
+See what every app uses, now and at any hour in the past.<br>
+Get an alert when something shady is happening.
 
-**Monitoring.** CPU per core, memory, swap, disks, network, temperatures and GPU, live. Every process as a list or a tree, to sort,
-filter, signal and renice, with its threads, connections and open files. Rasd also adds processes up per app, and a small recorder keeps the
-history: every second for a day, every minute for a month, every hour for good.
+<p><img src="docs/pictures/demo.webp" width="100%" alt="Rasd in a terminal: processes, open ports and a year of history, then an alert that opens the program behind it"></p>
 
-**Security.** See every open port, tunnel and connection, with the app behind it. Rasd alerts you when something risky happens, such
-as a new SSH key, a program running from `/tmp`, or an install script that pipes a download into a shell.
+</div>
 
-It runs in the terminal with Vim-style keys, and covers what you'd open htop or btop for. The name, رصد, is Arabic for observing.
+The monitor is ready for daily use. The guard is a [work in progress](#progress-so-far). The name, رصد, is Arabic for observing.
 
 ## Install
 
-**1. Get the programs.** Download them (static, for any x86-64 distribution):
-
 ```sh
-curl -LO https://github.com/aziz0x00/rasd/releases/latest/download/rasd-x86_64-linux.tar.gz
-curl -LO https://github.com/aziz0x00/rasd/releases/latest/download/rasd-x86_64-linux.tar.gz.sha256
-sha256sum -c rasd-x86_64-linux.tar.gz.sha256
-tar xf rasd-x86_64-linux.tar.gz && cd rasd-x86_64-linux
+curl -L https://github.com/aziz0x00/rasd/releases/latest/download/rasd-x86_64-linux.tar.gz |
+  tar xz -C ~
 ```
 
-or build them, with [Rust](https://rustup.rs) 1.88 or later and a C compiler:
+This unpacks the programs into `~/.local/bin`, on any x86-64 Linux. To build them instead, with [Rust](https://rustup.rs) and a C
+compiler:
 
 ```sh
 cargo install --locked --git https://github.com/aziz0x00/rasd
 ```
 
-**2. Open it.** It is a live monitor right away, with nothing to set up:
+| Command | |
+|---|---|
+| `rasd` | opens the monitor, without root. `?` lists the keys |
+| <code>rasd&nbsp;setup</code> | turns on history, the guard and your agent, and shows each command before it runs |
+| <code>rasd&nbsp;remove</code> | removes Rasd and keeps your history |
+
+- **Command not found?** Run `~/.local/bin/rasd setup`, or `~/.cargo/bin/rasd setup` if you built it. It shows the line your shell needs.
+- **To update,** install again and run `rasd setup`.
+
+## Monitor
+
+Every item on screen opens: from an app to its processes, connections and files.
+
+☑️ available · 🕒 planned
+
+| | Rasd | htop 3.5 | btop 1.4 |
+|---|:---:|:---:|:---:|
+| Live CPU, memory, disks and network | ☑️ | ☑️ | ☑️ |
+| Process tree, filter, signals, priority | ☑️ | ☑️ | ☑️ |
+| Built-in themes | ☑️ | ☑️ | ☑️ |
+| History of any hour | ☑️ | | |
+| Network use per app | ☑️ | | |
+| Open ports and their apps | ☑️ | | |
+| Custom theme files | 🕒 | | ☑️ |
+| Custom layout | 🕒 | ☑️ | ☑️ |
+| NVIDIA, AMD and Intel GPU graphs | 🕒 | | ☑️ |
+| System calls of a process | 🕒 | ☑️ | |
+| CPU cores of a process | 🕒 | ☑️ | |
+| macOS and BSD | 🕒 | ☑️ | ☑️ |
+
+- **Themes:** your terminal's colors (default), rasd, paper, gruvbox, catppuccin, nord and tokyo-night. Press `,` to change.
+- **History:** every second for a day, every minute for a month, every hour for good. 20 years take about 70 MB.
+- **Cost:** recording takes about 5 MB of memory and 1% of one CPU thread.
+
+## Guard
+
+The guard flags suspicious activity on the laptop, and on its ways in: network, open ports, Bluetooth and USB. Each alert names what
+happened, which program did it, and what started that program. The guard itself blocks nothing.
+
+**Your agent (optional).** Add your agent in `rasd setup`. On each alert, an agent session:
+
+- investigates what happened
+- defends, if it's a real attack
+- remediates what it can
+- tells you what needs you
+
+Open the session with `rasd talk <alert>`.
+
+### Progress so far
+
+☑️ done, with an alert in every test · 🟡 partial · 🕒 planned
+
+| Detects | Tests with an alert | Known gaps |
+|---|:---:|---|
+| New autostart: services, timers, shell files, login keys | ☑️ 46 of 46 | edits inside folders closed to users |
+| New rights: administrators, `sudo` rules, SUID | ☑️ 20 of 20 | edits inside `/etc/sudoers.d` |
+| Network attacks: false routers and DNS servers, port scans | ☑️ 12 of 12 | attacks already under way on the first visit |
+| Unknown programs online, remote shells, open ports | 🟡 9 of 10 | renamed tunnels, misused system tools |
+| Theft of keys, browser logins and passwords | 🟡 12 of 13 | renamed key files |
+| Malicious packages and extensions | 🟡 21 of 22 | look-alike names, disguised scripts |
+| Hidden and disguised programs | 🟡 5 of 8 | programs only in a temporary or hidden folder |
+| Tampering with logs, firewall and system programs | 🟡 3 of 6 | changed system programs |
+| Attacks on the guard | 🟡 5 of 6 | malware with root |
+| Wi-Fi that lost its encryption | 🟡 unit tests | copied access points |
+| New Bluetooth and USB devices | 🟡 unit tests | copied USB devices |
+| Mass deletion or encryption of files | 🕒 | |
+
+| Responds | Status | Known gaps |
+|---|:---:|---|
+| Agent investigates | ☑️ | not measured by the tests |
+| Agent tells you what needs you | ☑️ | not measured by the tests |
+| Agent defends and remediates | 🕒 | |
+| Guard freezes a program | 🕒 | |
+
+## Methodology
+
+### Design
+
+| Design | Reason |
+|---|---|
+| eBPF programs record program starts, connections, changed rights and opened key files | Polling misses processes that end within a second |
+| Fixed rules on behavior, without signatures or a trained model | New malware has no signature, and each alert traces back to a rule |
+| Programs identified by device and inode, as the kernel ran them | Names and paths can be forged |
+| Alerts for strong or combined signs, a quiet list for single weak ones | Ordinary work gives weak signs all day |
+| Root only to load the eBPF programs, by default | A process that keeps root is a target |
+
+### Tests
+
+| Set | Source | Attacks | Ordinary use | Environment |
+|---|---|---|---|---|
+| Laptop | this project | 131, covering 49 [MITRE ATT&CK](https://attack.mitre.org) techniques | 72 activities, such as updates, builds and backups | Arch |
+| Network | this project | 12, such as false routers, address spoofing and port scans | 11 events, such as a VPN and a router restart | simulated router, laptop and attacker |
+| [Atomic Red Team](https://github.com/redcanaryco/atomic-red-team) | Red Canary | 125 | | Arch |
+| Independent | run by OpenCode, unseen by the guard's developers | 🕒 | 🕒 | Arch |
+
+- **Machines:** QEMU/KVM virtual machines without internet, with a release build set up by `rasd setup`. The network set runs the guard
+  alone.
+- **Attacks:** each leaves the traces of an attack, without real malware, and runs once. In the network set, three tests set the false DHCP
+  server's result directly, and one uses a made-up login record.
+- **Success:** an alert that names the right cause within 330 s, or 16 s in the network set.
+- **False alarm:** any alert during ordinary use.
+
+### Results
+
+🕒 work in progress
+
+| Set | Attacks | Alert | Quiet list | Missed | Not run | False alarms | Median time | Slowest |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| Laptop | 131 | 121 | 8 | 2 | 0 | 2 of 72 | 1 s | 157 s |
+| Network | 12 | 12 | 0 | 0 | 0 | 0 of 11 | 4 s | 8.5 s |
+| Atomic Red Team, older version of Rasd | 125 | 30 | 6 | 68 | 21 | | | |
+| Atomic Red Team, current version | 🕒 | | | | | | | |
+| Independent | 🕒 | | | | | | | |
+
+- **Bias:** the rules were tuned on this project's tests, so those score far higher than the public ones.
+- **False alarms:** both were new services made by the user.
+- **Date:** 26 December 2026. Debian, Fedora, openSUSE and Alpine were tested only with an older version.
+
+This project's tests are in [`bench/guest`](bench/guest) and [`tests/network.rs`](tests/network.rs). To repeat them, with QEMU:
 
 ```sh
-./rasd    # rasd, if you built it
+sh contrib/release.sh && bench/run arch network
 ```
 
-**3. Set up the rest.** History, alerts and network use per app need something that runs in the background. `./rasd setup`,
-or `S` inside Rasd, shows each part as a switch, with the commands it would run next to it. One button turns on
-what most people want:
+## Privacy
 
-| Part | What it adds | Root |
-|---|---|---|
-| Programs | `rasd` works in any folder | no |
-| History and alerts | a small recorder, which also runs the guard | no |
-| First scan | the weak spots and odd things that are there already | no |
-| Network per app | who sends and receives what, every program that starts, and who reads your keys | yes |
-| Firewall | which open ports the firewall lets others reach | yes |
-| Bait files | two fake keys that give away whoever looks for keys | no |
-| Hard to stop | the guard runs as a service that only root can stop | yes |
-| Names of hosts | `github.com` next to its address | yes |
-| Downloaded scripts | a `curl … \| bash` that does what malware does is stopped | yes |
+- **Local:** all data stays on your computer, and other users can't read it.
+- **Not recorded in the history:** command arguments and the contents of traffic.
+- **With an agent:** alerts, and what the agent looks at, go to the company behind its model. Rasd filters out secrets by pattern, which
+  can miss some.
+- **Online:** Rasd only asks the AUR about your AUR packages. `aur off` in `/etc/rasd/guard.conf` stops that.
 
-Each part says what it takes and which commands it runs. Nothing happens before you confirm all of it, you type your
-password once, and running it again turns parts off.
+## Contribute
 
-`1` to `5` switch pages, `enter` goes in, `esc` goes out, `/` filters, `:` jumps to any app, PID, port or time, and `?` shows
-all keys. For scripts, `rasd now`, `rasd net`, `rasd exposed` and others print plain text.
+[Report a false alarm, a missed attack or a bug](https://github.com/aziz0x00/rasd/issues/new/choose), or pick a
+[first task](CONTRIBUTING.md#first-tasks), alone or with a coding agent.
 
-[Servers, updates, removing it, and doing it by hand](docs/install.md)
-
-## How it works
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/how-dark.svg">
-  <img src="docs/pictures/how-light.svg" width="100%" alt="The recorder reads /proc, /sys and the counters that rasd-setup leaves in the kernel, and writes files in your home. The rasd command shows the present from Linux and the past from those files.">
-</picture>
-
-- **Cost.** The recorder takes about 4 MB of memory and 1% of one thread. Twenty years of history take about 70 MB.
-- **Privacy.** The history stays on your computer, readable only by you. Command arguments and the contents of traffic are never
-  stored. Rasd goes online only to ask the AUR about your AUR packages, and you can [turn that off](docs/guard.md#settings).
-
-## What it can't do
-
-- The guard warns, and never blocks. It follows fixed rules and isn't an antivirus. What was there when it first ran counts as known, so [scan once](docs/guard.md#what-was-there-already). A clean scan is no proof of a clean system.
-- Malware with root can hide from it, and malware running as you can stop it.
-- Without the eBPF step, there is no network use per app, and programs that end within a second go unseen.
-- Disk use per app is only known for your own processes.
-
-## More
-
-- [The interface](docs/interface.md): every page, key, filter, theme and command
-- [The guard](docs/guard.md): all it watches, all it misses, and `rasd-vet`, which reads `curl … | bash` before it runs
-- [How it works](docs/how-it-works.md): apps, history, network use, privacy and costs
-
-## License
-
-MIT. The programs that `rasd-setup` loads into the kernel are dual-licensed MIT/GPL, as the kernel requires.
-The pictures show the real Rasd on a made-up computer, taken by `docs/pictures/take.py`.
+MIT license. The eBPF programs are MIT and GPL, as the kernel requires.

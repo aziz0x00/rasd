@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Measures what the guard notices, in throwaway virtual machines. See README.md next to this."""
+"""Measures what the guard notices, in throwaway virtual machines that reach neither the internet nor this computer.
+
+It needs QEMU with KVM, bsdtar, 15 GB of disk and 5 GB of free memory, or 2.5 GB with --one. Images come from the
+distributions, checked against the published checksums. They and the results are kept in target/bench.
+
+caught: an alert, and after how long. noted: only in the quiet list. missed: nothing. wrong: an alert during ordinary
+use, or while setting up. skipped: the system wouldn't let the trace be made.
+"""
 
 import argparse
 import hashlib
@@ -214,12 +221,22 @@ def measure(system, keep, one):
 
 
 def network():
-    """The network is simulated by the tests of the project, without a virtual machine."""
-    print("network: cargo test", flush=True)
-    command = ["cargo", "test", "-q", "--test", "network", "--", "--nocapture"]
-    out = subprocess.run(command, cwd=HERE.parent, capture_output=True, text=True)
-    (WORK / "network.log").write_text(out.stdout + out.stderr)
-    found = [l for l in out.stdout.splitlines() if re.match(r"(attack|ordinary)\t", l) and l.count("\t") >= 3]
+    """Attacks on a simulated network: tests/network.rs, built here and run in a machine of its own."""
+    build = subprocess.run(["cargo", "test", "--test", "network", "--no-run", "--message-format=json"], cwd=HERE.parent, check=True, stdout=subprocess.PIPE, text=True)
+    program = Path(re.findall(r'"executable":"([^"]*/network-[^"]*)"', build.stdout)[-1])
+    disk = WORK / "network.run.qcow2"
+    m = Machine("arch", disk, prepared("arch"), online=False)
+    try:
+        m.put(program)
+        print("network: 12 attacks and 11 ordinary events, about 4 min", flush=True)
+        # The test keeps its files in the folder that it was built in.
+        run = f"sudo install -d -o {USER} {program.parents[2] / 'tmp'}; sudo modprobe -a veth bridge dummy; ./{program.name} --nocapture --test-threads=1"
+        out = m.ssh(run, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.decode(errors="replace")
+    finally:
+        m.end()
+        disk.unlink(missing_ok=True)
+    (WORK / "network.log").write_text(out)
+    found = [m[1] for l in out.splitlines() if (m := re.search(r"\b((attack|ordinary)\t.*\t.*\t.*)", l))]
     (WORK / "network.tsv").write_text("".join(l + "\t" * (4 - l.count("\t")) + "\n" for l in found))
 
 

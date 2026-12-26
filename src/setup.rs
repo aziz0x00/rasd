@@ -17,6 +17,7 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::os::unix::process::CommandExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -35,6 +36,21 @@ const STEADY_BIN: &str = "/usr/local/lib/rasd";
 const VET: &str = include_str!("../contrib/rasd-vet.service");
 const NAMES: &str = include_str!("../contrib/49-rasd.rules");
 const RULE: &str = "/etc/polkit-1/rules.d/49-rasd.rules";
+/// All that root's parts put anywhere, for when one of them is off but left something.
+const LEFT: [&str; 12] = [
+    "/etc/systemd/system/rasd-setup@.service",
+    "/etc/systemd/system/rasd-firewall@.service",
+    "/etc/systemd/system/rasd-firewall@.timer",
+    STEADY_UNIT,
+    "/etc/systemd/system/rasd-vet.service",
+    STEADY_BIN,
+    "/usr/local/bin/rasd-setup",
+    "/usr/local/bin/rasd-vet",
+    "/usr/local/bin/rasd-recorder",
+    "/usr/local/bin/rasd",
+    "/etc/rasd",
+    RULE,
+];
 const RESOLVED: &str = "/run/systemd/resolve/io.systemd.Resolve.Monitor";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,6 +325,20 @@ impl Place {
         size(&a).is_some() && size(&a) == size(&b) && fs::read(a).ok() == fs::read(b).ok()
     }
 
+    /// Whether the recorder runs since before its program was replaced. Which file it runs can't be
+    /// asked, as it keeps that to itself.
+    fn recorder_is_old(&self) -> bool {
+        let shown = Command::new("systemctl").args(["--user", "show", "--timestamp=unix", "-P", "ExecMainStartTimestamp", "rasd-recorder"]).output();
+        let since = shown.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().strip_prefix('@')?.parse::<i64>().ok());
+        let placed = fs::metadata(self.bin.join("rasd-recorder")).map(|m| m.ctime()).ok();
+        since.zip(placed).is_some_and(|(since, placed)| placed > since)
+    }
+
+    fn recorder_unit(&self) -> PathBuf {
+        let config = env::var_os("XDG_CONFIG_HOME").filter(|c| !c.is_empty());
+        config.map_or_else(|| self.home.join(".config"), PathBuf::from).join("systemd/user/rasd-recorder.service")
+    }
+
     /// Whether the programs are where the other parts take them from.
     pub fn is_installed(&self) -> bool {
         PROGRAMS.iter().all(|p| self.bin.join(p).exists())
@@ -353,9 +383,7 @@ impl Place {
         };
 
         let recorder = {
-            let config = env::var_os("XDG_CONFIG_HOME").filter(|c| !c.is_empty());
-            let config = config.map_or_else(|| self.home.join(".config"), PathBuf::from);
-            let unit = config.join("systemd/user/rasd-recorder.service").display().to_string();
+            let unit = self.recorder_unit().display().to_string();
             // systemd reads % and quotes in this line as its own.
             let text = RECORDER.replace("%h/.cargo/bin/rasd-recorder", &format!("\"{}\"", bin("rasd-recorder").replace('%', "%%")));
             let enabled = systemd && succeeds(&["systemctl", "--user", "is-enabled", "rasd-recorder"]);
@@ -374,6 +402,7 @@ impl Place {
                 usual: true,
                 state: match is_recording() {
                     _ if steady => State::Fixed("It runs as a service that only root can stop".into()),
+                    true if enabled && self.recorder_is_old() => State::Old,
                     true if enabled => State::On,
                     true => State::Fixed("A recorder that you started yourself is running".into()),
                     false if systemd => State::Off,
@@ -683,10 +712,10 @@ impl Place {
         Part {
             id: "agent",
             name: "Your agent",
-            gives: "looks at each alert for you",
+            gives: "investigates each alert for you",
             question: "Let an agent look at alerts?",
-            what: "An AI agent can read each alert, and say whether it is harmful and what to do. The alert goes to \
-                   the company behind its model.",
+            what: "An AI agent can investigate each alert, and tell you whether it is harmful and how to recover. \
+                   What it looks at goes to the company behind its model.",
             needs: &["one setting, written by root"],
             without: "Alerts are shown and listed. rasd agent can set this up later.",
             root: true,
@@ -844,6 +873,70 @@ pub fn plain() -> Result<(), Box<dyn Error>> {
         0 => Ok(()),
         n => Err(format!("{n} of them failed; run rasd setup again once that is fixed").into()),
     }
+}
+
+/// Turns everything off and takes the programs away, after asking once. The history stays.
+pub fn remove() -> Result<(), Box<dyn Error>> {
+    let place = Place::find()?;
+    let parts = place.parts();
+    let off = |p: &&Part| p.is_on() && !p.off.is_empty();
+    let left: Vec<&str> = LEFT.into_iter().filter(|f| Path::new(f).exists()).collect();
+    let sweep = [Work::Run(["rm", "-rf"].iter().chain(&left).map(|f| f.to_string()).collect()), Work::run(&["systemctl", "daemon-reload"])];
+    // The settings go as a whole, with who looks at alerts.
+    let mut root: Vec<(&str, &[Work])> = parts.iter().filter(off).filter(|p| p.root && p.id != "agent").map(|p| (p.id, p.work(false))).collect();
+    if !left.is_empty() {
+        root.push(("files", &sweep));
+    }
+    let unit = place.recorder_unit();
+    let mut own = Vec::new();
+    // Turning off the guard that is hard to stop brings this one back, so that it goes after it.
+    if unit.exists() {
+        own.push(Work::run(&["systemctl", "--user", "disable", "--now", "rasd-recorder"]));
+        own.push(Work::run(&["rm", "-f", &unit.display().to_string()]));
+    }
+    own.extend(parts.iter().filter(off).filter(|p| p.id == "bait").flat_map(|p| p.work(false).to_vec()));
+    let programs: Vec<String> = PROGRAMS.iter().map(|p| place.bin.join(p)).filter(|p| p.exists()).map(|p| p.display().to_string()).collect();
+    if !programs.is_empty() {
+        // Cargo keeps a list of what it installed.
+        let cargos = place.home.join(".cargo/bin");
+        if place.bin != cargos {
+            own.push(Work::Run(["rm", "-f"].map(String::from).into_iter().chain(programs).collect()));
+        }
+        if cargos.join("rasd").exists() {
+            own.push(Work::run(&["cargo", "uninstall", "rasd"]));
+        }
+        // The licenses, which the release puts there.
+        let shared = place.home.join(".local/share/rasd");
+        if shared.exists() {
+            own.push(Work::run(&["rm", "-r", &shared.display().to_string()]));
+        }
+    }
+    if root.is_empty() && own.is_empty() {
+        println!("Nothing of Rasd is installed. Delete {} to be rid of it.", place.here.display());
+        return Ok(());
+    }
+    println!("This turns everything off and removes Rasd:");
+    root.iter().flat_map(|j| j.1).for_each(|w| println!("  # {}", w.text()));
+    own.iter().for_each(|w| println!("  $ {}", w.text()));
+    if !ask("Remove Rasd?", false)? {
+        return Ok(());
+    }
+    let mut failed: Vec<String> = Vec::new();
+    if !root.is_empty() {
+        failed.extend(work_as_root(&root).into_iter().filter_map(Result::err));
+    }
+    // Without root nothing else goes, or what is left would run without its programs.
+    if failed.is_empty() {
+        failed.extend(own.iter().filter_map(|w| work(std::slice::from_ref(w)).err()));
+    }
+    if !failed.is_empty() {
+        return Err(format!("not all of it is gone; run rasd remove again once this is fixed:\n  {}", failed.join("\n  ")).into());
+    }
+    println!("Rasd is removed.");
+    if let Some(dir) = default_dir().filter(|d| d.exists()) {
+        println!("Its history stays, until you delete it: rm -r {}", quote(&dir.display().to_string()));
+    }
+    Ok(())
 }
 
 /// Enter means the capital letter. No answer at all, as without a terminal, means no.
