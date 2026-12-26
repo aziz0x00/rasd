@@ -262,7 +262,12 @@ pub fn quiet(dir: &Path) -> io::Result<Vec<Finding>> {
     Ok(read_in(&dir.join("guard"), QUIET)?.into_iter().map(|f| f.1).collect())
 }
 
-/// Reads back what would have been paused, oldest first.
+/// Writes down what came of a pause, from outside of the guard.
+pub fn add_pause(dir: &Path, f: &Finding) -> io::Result<()> {
+    append(&dir.join("guard"), PAUSES, &format!("{}\t{}\t{}\n", f.ts, plain(&f.check), plain(&f.text)))
+}
+
+/// Reads back what was paused or would have been, oldest first.
 pub fn paused(dir: &Path) -> io::Result<Vec<Finding>> {
     Ok(read_in(&dir.join("guard"), PAUSES)?.into_iter().map(|f| f.1).collect())
 }

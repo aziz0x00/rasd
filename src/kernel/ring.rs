@@ -103,6 +103,11 @@ impl Ring {
         entries
     }
 
+    /// How many entries there are that haven't been read.
+    pub fn waiting(&self) -> u64 {
+        self.count().map_or(0, |c| c.saturating_sub(self.read))
+    }
+
     /// Which setup is read, and how far, for a later reader to go on from.
     pub fn position(&self) -> Option<(u64, u64)> {
         self.tables.as_ref().map(|t| (t.id.1, self.read)).or(self.before)

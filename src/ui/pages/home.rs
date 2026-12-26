@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::disks::Space;
+use crate::sensors::State;
 use crate::row::{CPU, CPUS, MEM, NET_RX, NET_TX, READ, SYS_COLS, WRITE};
 use crate::time;
 use crate::ui::data::{DAY, HOUR, TRAIL, Task, hour_of, midnight, share};
@@ -166,9 +167,28 @@ fn facts(ui: &Ui) -> Vec<(&'static str, String, Option<f64>, Rgb)> {
         all.push(("Temperature", format!("{slowed}{heat:.0}°C"), None, if m.slowed { t.warn } else { t.hot(t.strong, heat, HOT) }));
     }
     all.extend(m.gpu.map(|v| ("GPU", whole(v * 100.0), Some(v), t.strong)));
-    all.extend(m.power.map(|w| ("Power", format!("{w:.1} W"), None, t.strong)));
+    if let Some(b) = m.battery {
+        let (state, rate, until) = match b.state {
+            State::Draining => ("on battery", "Power", "left"),
+            State::Charging => ("charging", "Charge rate", "to go"),
+            State::Plugged => ("plugged in", "", ""),
+        };
+        all.push(("Battery", format!("{:.0}% {state}", b.level * 100.0), Some(b.level), t.strong));
+        all.extend(b.watts.map(|w| {
+            let time = b.hours.map(|h| format!(" · {} {until}", span(h))).unwrap_or_default();
+            (rate, format!("{w:.1} W{time}"), None, t.strong)
+        }));
+    }
     all.extend(m.fan.map(|f| ("Fan", format!("{f} rpm"), None, t.strong)));
     all
+}
+
+fn span(hours: f64) -> String {
+    let minutes = (hours * 60.0).round() as u64;
+    match minutes / 60 {
+        0 => format!("{minutes}m"),
+        h => format!("{h}h {:02}m", minutes % 60),
+    }
 }
 
 fn machine(ui: &Ui, c: &mut Canvas, a: Area) {

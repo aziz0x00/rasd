@@ -41,6 +41,15 @@ const START_FOLDERS: &[&str] = &[
     "cron.weekly", "cron.monthly", "sudoers.d", "pam.d", "environment.d", "rules.d",
 ];
 
+/// Folders whose files come and go, so that many lost there mean nothing.
+const FLEETING: &[&str] = &[
+    ".cache", "Cache", "Code Cache", "GPUCache", "CacheStorage", "node_modules", "target", ".git", "__pycache__", ".venv", "venv",
+    "build", "dist", ".next", ".tox", ".npm", ".cargo", ".rustup", ".gradle", ".m2", "pnpm", "Trash", "containers", ".mozilla",
+    "google-chrome", "chromium", "BraveSoftware", ".terraform", "tmp",
+];
+/// Seconds that a file must have lain there as it is to count as lost.
+const LASTING: i32 = 600;
+
 const IS_FILE: u32 = 1;
 const IS_FOLDER: u32 = 2;
 /// The longest name that is compared, with its end.
@@ -72,6 +81,8 @@ const CHANGES_AT: i16 = EXE + 12;
 const LOSS: i32 = 2;
 /// If it is code that was loaded.
 const LOAD: i32 = 3;
+/// If the file is gone, and nothing was put in its place.
+const ERASED: i32 = 4;
 /// Where the files of the process start, which for a container is a place of its own.
 const ROOT: i16 = EXE + 16;
 const ROOT_DEVICE: i16 = ROOT + 8;
@@ -83,6 +94,8 @@ const DEEP_NAMES: i16 = SIZE as i16 - 8;
 const DEEP: usize = 12;
 const RIGHTS_SIZE: usize = SIZE + DEEP * NAME;
 const RIGHTS_PLACES: u32 = 256;
+/// Lost files are noted in the same way, but there can be many at once.
+const LOST_PLACES: u32 = 1024;
 
 fn pin(dir: &Path) -> PathBuf {
     dir.join(format!("opens-{PLACES}-{SIZE}"))
@@ -108,6 +121,14 @@ fn rights_count_pin(dir: &Path) -> PathBuf {
     dir.join("rights-count")
 }
 
+fn lost_pin(dir: &Path) -> PathBuf {
+    dir.join(format!("lost-{LOST_PLACES}-{RIGHTS_SIZE}"))
+}
+
+fn lost_count_pin(dir: &Path) -> PathBuf {
+    dir.join("lost-count")
+}
+
 /// What is noted.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hook {
@@ -130,12 +151,36 @@ enum Hook {
     Move,
     /// Somebody's own code loaded into a program of root's, by `LD_PRELOAD` for example.
     Load,
+    /// One of the user's files that had lain there for a while deleted, replaced by another, or
+    /// opened to be written.
+    Erase,
+    Displace,
+    Rewrite,
 }
 
 impl Hook {
     /// Whether it is about a file that lends the rights of its owner.
     fn is_rights(self) -> bool {
         matches!(self, Hook::Chmod | Hook::Capability | Hook::Create | Hook::Link | Hook::Move)
+    }
+
+    /// Whether it is about files that somebody may miss.
+    fn is_mass(self) -> bool {
+        matches!(self, Hook::Erase | Hook::Displace | Hook::Rewrite)
+    }
+
+    /// The size of an entry, and how many there is room for.
+    fn room(self) -> (usize, u32) {
+        match self {
+            _ if self.is_mass() => (RIGHTS_SIZE, LOST_PLACES),
+            _ if self.is_rights() => (RIGHTS_SIZE, RIGHTS_PLACES),
+            _ => (SIZE, PLACES),
+        }
+    }
+
+    /// Whether the names of all folders are noted.
+    fn is_deep(self) -> bool {
+        self.is_rights() || self.is_mass()
     }
 
     /// Whether it is about the file of a program that runs.
@@ -146,9 +191,9 @@ impl Hook {
     /// The function in the kernel, and how many arguments it takes.
     fn function(self) -> (&'static str, usize) {
         match self {
-            Hook::Read | Hook::Write => ("security_file_open", 1),
-            Hook::Delete => ("security_inode_unlink", 2),
-            Hook::Rename | Hook::Replace | Hook::Move => ("security_inode_rename", 5),
+            Hook::Read | Hook::Write | Hook::Rewrite => ("security_file_open", 1),
+            Hook::Delete | Hook::Erase => ("security_inode_unlink", 2),
+            Hook::Rename | Hook::Replace | Hook::Move | Hook::Displace => ("security_inode_rename", 5),
             Hook::Chmod => ("security_path_chmod", 2),
             Hook::Capability => ("security_inode_setxattr", 6),
             Hook::Create => ("security_inode_create", 3),
@@ -199,13 +244,20 @@ pub(crate) fn load_rights(btf: &Btf) -> Result<Part, Error> {
     noted(btf, &hooks, &[], &[], [name(rights_count_pin(at)), name(rights_pin(at))])
 }
 
+/// Starts noting which files of the user's are lost.
+pub(crate) fn load_lost(btf: &Btf) -> Result<Part, Error> {
+    let name = |p: PathBuf| p.file_name().unwrap_or_default().to_owned();
+    let at = Path::new("");
+    let hooks = [(Hook::Erase, "lost-deletes"), (Hook::Displace, "lost-replaces"), (Hook::Rewrite, "lost-writes")];
+    noted(btf, &hooks, &[], FLEETING, [name(lost_count_pin(at)), name(lost_pin(at))])
+}
+
 fn noted(
     btf: &Btf, hooks: &[(Hook, &'static str)], files: &[&str], folders: &[&str], [count_name, ring_name]: [OsString; 2],
 ) -> Result<Part, Error> {
     let names = bpf::create_private_table("rasd_names", NAME, 4, (files.len() + folders.len()).max(1) as u32, false)?;
     let seen = bpf::create_private_table("rasd_seen", 24, 4, SEEN, true)?;
-    let rights = hooks.iter().any(|h| h.0.is_rights());
-    let (size, places) = if rights { (RIGHTS_SIZE, RIGHTS_PLACES) } else { (SIZE, PLACES) };
+    let (size, places) = hooks.first().map_or((SIZE, PLACES), |h| h.0.room());
     let ring = bpf::create_array("rasd_opens", size, places)?;
     let count = bpf::create_array("rasd_opened", 8, 1)?;
 
@@ -310,18 +362,20 @@ fn program(btf: &Btf, hook: Hook, [names, seen, ring, count]: [&OwnedFd; 4]) -> 
         a.load(U64, R7, R7, at("file", "f_inode")?);
         a.load(U32, R2, R7, at("inode", "i_uid")?);
         a.if_not_zero(R2, out);
-    } else if hook.is_loss() {
-        let [result, dentry] = if hook == Hook::Delete { [16, 8] } else { [40, 24] };
+    } else if hook.is_loss() || matches!(hook, Hook::Erase | Hook::Displace) {
+        let [result, dentry] = if matches!(hook, Hook::Delete | Hook::Erase) { [16, 8] } else { [40, 24] };
         a.load(U64, R2, R1, result);
         a.if_not_zero(R2, out);
         a.load(U64, R9, R1, dentry);
         a.load(U64, R8, R9, at("dentry", "d_inode")?);
         a.if_zero(R8, out);
-        // While a program runs, the count of who writes to its file is below zero, so that nobody can.
-        a.load(U32, R1, R8, at("inode", "i_writecount.counter")?);
-        a.if_any_bit(R1, i32::MIN, lends);
-        a.jump(out);
-        a.place(lends);
+        if hook.is_loss() {
+            // While a program runs, the count of who writes to its file is below zero, so that nobody can.
+            a.load(U32, R1, R8, at("inode", "i_writecount.counter")?);
+            a.if_any_bit(R1, i32::MIN, lends);
+            a.jump(out);
+            a.place(lends);
+        }
     } else if hook == Hook::Rename {
         a.load(U64, R2, R1, 40);
         a.if_not_zero(R2, out);
@@ -376,6 +430,34 @@ fn program(btf: &Btf, hook: Hook, [names, seen, ring, count]: [&OwnedFd; 4]) -> 
         a.load(U64, R9, R9, at("file", "f_path.dentry")?);
     }
 
+    if hook.is_mass() {
+        const FILE_KIND: u32 = 0o100000;
+        // In memory, on another computer, or made by a program, where looking at a file could take
+        // forever: tmpfs, FUSE, NFS and both of SMB.
+        const ELSEWHERE: [u32; 5] = [0x0102_1994, 0x6573_5546, 0x6969, 0xfe53_4d42, 0xff53_4d42];
+        a.load(U16, R1, R8, at("inode", "i_mode")?);
+        a.mask(R1, KIND);
+        a.if_u32_is_not(R1, FILE_KIND, out);
+        // The system's own files are its package manager's.
+        a.load(U32, R1, R8, at("inode", "i_uid")?);
+        a.if_zero(R1, out);
+        a.load(U64, R1, R8, at("inode", "i_sb")?);
+        a.load(U64, R1, R1, at("super_block", "s_magic")?);
+        for kind in ELSEWHERE {
+            a.if_u32_is(R1, kind, out);
+        }
+        // When the file or anything about it last changed. Unlike its other times, this one can't be
+        // set back. Changing a file's rights or name does make it new. The half minute between the two clocks doesn't matter.
+        let changed = ["i_ctime_sec", "__i_ctime.tv_sec", "i_ctime.tv_sec"].into_iter().find_map(|m| at("inode", m).ok());
+        let changed = changed.ok_or_else(|| Error::Unsupported("it doesn't tell the age of a file".into()))?;
+        a.call(Helper::KtimeGetTaiNs);
+        a.divide(R0, 1_000_000_000);
+        a.load(U64, R1, R8, changed);
+        a.subtract_other(R0, R1);
+        a.add(R0, -LASTING);
+        a.if_not_positive(R0, out);
+    }
+
     for i in 0..(DEPTH * NAME / 8) as i16 {
         a.store_value(U64, FP, NAMES_AT + 8 * i, 0);
     }
@@ -389,7 +471,30 @@ fn program(btf: &Btf, hook: Hook, [names, seen, ring, count]: [&OwnedFd; 4]) -> 
         a.load(U64, R7, R7, at("dentry", "d_parent")?);
     }
 
-    if hook.is_rights() || hook.is_loss() || hook == Hook::Load {
+    if hook.is_mass() {
+        const ONE: i16 = NAMES_AT - 96;
+        for i in 1..DEEP {
+            let mut name = NAMES_AT + (i * NAME) as i16;
+            if i >= DEPTH {
+                name = ONE;
+                for w in 0..(NAME / 8) as i16 {
+                    a.store_value(U64, FP, ONE + 8 * w, 0);
+                }
+                a.copy(R1, FP);
+                a.add(R1, ONE as i32);
+                a.set(R2, NAME as i32);
+                a.load(U64, R3, R7, at("dentry", "d_name.name")?);
+                a.call(Helper::ProbeReadKernelStr);
+                a.load(U64, R7, R7, at("dentry", "d_parent")?);
+            }
+            a.map(R1, names.as_raw_fd());
+            a.copy(R2, FP);
+            a.add(R2, name as i32);
+            a.call(Helper::MapLookup);
+            a.if_not_zero(R0, out);
+        }
+        a.jump(record);
+    } else if hook.is_rights() || hook.is_loss() || hook == Hook::Load {
         a.jump(record);
     } else {
         // The file's own name, or that of one of the two folders above.
@@ -424,11 +529,15 @@ fn program(btf: &Btf, hook: Hook, [names, seen, ring, count]: [&OwnedFd; 4]) -> 
         if hook == Hook::Load {
             // Once is enough for each program that a process runs.
             a.store_value(U32, FP, SEEN_KEY + 4, 1);
-        } else if hook != Hook::Read {
+        } else if hook != Hook::Read && !hook.is_mass() {
             // The upper half of the clock changes every four seconds.
             a.call(Helper::KtimeGetNs);
             a.store(U64, FP, TIME, R0);
             a.load(U32, R1, FP, TIME + 4);
+            if hook == Hook::Rename {
+                // What was just written under another name gets its real one only now.
+                a.add(R1, i32::MIN);
+            }
             a.store(U32, FP, SEEN_KEY + 4, R1);
         }
         let mut file = R8;
@@ -466,7 +575,7 @@ fn program(btf: &Btf, hook: Hook, [names, seen, ring, count]: [&OwnedFd; 4]) -> 
     a.set(R1, 1);
     a.atomic_fetch_add(R0, 0, R1);
     a.copy(R2, R1);
-    a.mask(R2, if hook.is_rights() { RIGHTS_PLACES } else { PLACES } as i32 - 1);
+    a.mask(R2, hook.room().1 as i32 - 1);
     a.store(U32, FP, KEY, R2);
     a.add(R1, 1);
     a.store(U64, FP, MINE, R1);
@@ -517,6 +626,7 @@ fn program(btf: &Btf, hook: Hook, [names, seen, ring, count]: [&OwnedFd; 4]) -> 
     a.store_value(U32, R6, CHANGES_AT, match hook {
         Hook::Delete | Hook::Replace => LOSS,
         Hook::Load => LOAD,
+        Hook::Erase => ERASED,
         _ => i32::from(hook == Hook::Rename),
     });
     if hook == Hook::Write {
@@ -541,7 +651,7 @@ fn program(btf: &Btf, hook: Hook, [names, seen, ring, count]: [&OwnedFd; 4]) -> 
     a.load(U64, R7, R7, at("file", "f_path.dentry")?);
     note_file(&mut a, btf, R7, R6, [EXE, EXE_DEVICE])?;
     let mut end = SIZE as i16 - 8;
-    if hook.is_rights() {
+    if hook.is_deep() {
         a.copy(R7, R9);
         for i in 0..DEEP {
             a.copy(R1, R6);
@@ -586,13 +696,16 @@ pub struct Open {
     pub loss: bool,
     /// Whether it is code that isn't root's, and a program of root's loaded it.
     pub load: bool,
+    /// Whether the file was deleted.
+    pub erased: bool,
     /// The file that the process ran then. It can run another one since.
     pub exe: Id,
     /// Where its files started.
     pub root: Id,
 }
 
-/// A file that was made to lend the rights of its owner.
+/// A file that was made to lend the rights of its owner, or one that was lost.
+#[derive(Clone)]
 pub struct Lent {
     pub by: Open,
     /// Its name and those of the folders above. They end where its filesystem does.
@@ -601,7 +714,7 @@ pub struct Lent {
 
 impl Lent {
     /// Where it lay, if that can be said: its filesystem can have several places, or none.
-    fn places(&self) -> Vec<PathBuf> {
+    pub fn places(&self) -> Vec<PathBuf> {
         let Some(end) = self.names.iter().position(|n| n == "/") else { return Vec::new() };
         let within: PathBuf = self.names[..end].iter().rev().collect();
         identity::places_on(self.by.device, &Path::new("/").join(within))
@@ -640,6 +753,7 @@ fn parse(b: &[u8]) -> Open {
         changes: ring::four(b, CHANGES_AT) != 0,
         loss: ring::four(b, CHANGES_AT) == LOSS as u32,
         load: ring::four(b, CHANGES_AT) == LOAD as u32,
+        erased: ring::four(b, CHANGES_AT) == ERASED as u32,
         exe: Id { device: ring::four(b, EXE_DEVICE), inode: ring::eight(b, EXE) },
         root: Id { device: ring::four(b, ROOT_DEVICE), inode: ring::eight(b, ROOT) },
     }
@@ -647,7 +761,7 @@ fn parse(b: &[u8]) -> Open {
 
 /// Whether the kernel notes all that this version reads.
 pub fn sees_all(dir: &Path) -> bool {
-    [pin(dir), written_pin(dir), rights_pin(dir)].iter().all(|p| bpf::open_map(p).is_ok())
+    [pin(dir), written_pin(dir), rights_pin(dir), lost_pin(dir)].iter().all(|p| bpf::open_map(p).is_ok())
 }
 
 /// Reads what the kernel noted.
@@ -679,7 +793,7 @@ impl Opens {
     }
 }
 
-/// Reads which files were made to lend rights.
+/// Reads which files were made to lend rights, or were lost.
 pub struct Rights(Ring);
 
 impl Rights {
@@ -687,13 +801,22 @@ impl Rights {
         Rights(Ring::new(rights_pin(dir), rights_count_pin(dir), RIGHTS_SIZE, RIGHTS_PLACES))
     }
 
+    pub fn lost(dir: &Path) -> Self {
+        Rights(Ring::new(lost_pin(dir), lost_count_pin(dir), RIGHTS_SIZE, LOST_PLACES))
+    }
+
     pub fn ring(&mut self) -> &mut Ring {
         &mut self.0
     }
 
     pub fn read(&mut self) -> Vec<Lent> {
+        self.read_all().unwrap_or_default()
+    }
+
+    /// `None` if the kernel doesn't note them.
+    pub fn read_all(&mut self) -> Option<Vec<Lent>> {
         let names = |e: &[u8]| std::array::from_fn(|i| ring::text(e, DEEP_NAMES + (i * NAME) as i16, NAME as i16));
-        self.0.read().unwrap_or_default().iter().map(|e| Lent { by: parse(e), names: names(e) }).collect()
+        Some(self.0.read()?.iter().map(|e| Lent { by: parse(e), names: names(e) }).collect())
     }
 
     pub fn missed(&self) -> u64 {
@@ -822,6 +945,47 @@ mod tests {
         if given.is_ok_and(|s| s.success()) {
             assert_eq!(rights.read()[0].path(), at("plain"));
         }
+        crate::kernel::stop(dir).unwrap();
+    }
+
+    /// Needs root, as above.
+    #[test]
+    #[ignore]
+    fn kernel_notes_lost_files() {
+        let dir = Path::new("/run/rasd-test");
+        let problems = crate::kernel::start(dir, 0).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        // Not the kind of filesystem that `/tmp` has. The clock is set ahead, so that the files are old.
+        let home = Path::new("/home/sam");
+        fs::create_dir_all(home).unwrap();
+        assert!(std::process::Command::new("/bin/mount").args(["-t", "ramfs", "ramfs", "/home/sam"]).status().unwrap().success());
+        fs::create_dir_all(home.join("docs")).unwrap();
+        fs::create_dir_all(home.join("app/node_modules/a/b/c/d/e")).unwrap();
+        let names = ["docs/a", "docs/b", "docs/c", "docs/read", "app/node_modules/a/b/c/d/e/f", "docs/new"];
+        let make = |n: &&str| {
+            fs::write(home.join(n), "x").unwrap();
+            std::os::unix::fs::chown(home.join(n), Some(1000), None).unwrap();
+        };
+        names[..5].iter().for_each(make);
+        // SAFETY: a valid time.
+        unsafe {
+            let mut now: libc::timespec = std::mem::zeroed();
+            libc::clock_gettime(libc::CLOCK_REALTIME, &mut now);
+            now.tv_sec += 3600;
+            assert_eq!(libc::clock_settime(libc::CLOCK_REALTIME, &now), 0);
+        }
+        make(&names[5]);
+        fs::write(home.join("other"), "y").unwrap();
+        let mut lost = Rights::lost(dir);
+        lost.read();
+        fs::remove_file(home.join(names[0])).unwrap();
+        fs::write(home.join(names[1]), "y").unwrap();
+        fs::rename(home.join("other"), home.join(names[2])).unwrap();
+        fs::read(home.join(names[3])).unwrap();
+        fs::remove_file(home.join(names[4])).unwrap();
+        fs::remove_file(home.join(names[5])).unwrap();
+        let all: Vec<_> = lost.read().iter().map(|l| (l.names[0].clone(), l.by.erased)).collect();
+        assert_eq!(all, [("a".into(), true), ("b".into(), false), ("c".into(), false)]);
         crate::kernel::stop(dir).unwrap();
     }
 

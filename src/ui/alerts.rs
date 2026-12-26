@@ -25,6 +25,8 @@ pub struct Alert {
     pub cause: Option<Cause>,
     /// What an agent decided about it, with the alert's number.
     pub looked: Option<(u64, Looked)>,
+    /// If its program is paused and waits for an answer, by what that is known.
+    pub held: Option<String>,
     /// The findings behind it.
     keys: Vec<String>,
 }
@@ -39,7 +41,7 @@ pub struct Alerts {
     pub seen: i64,
     cleared: HashSet<String>,
     /// When the files behind these were last changed.
-    changed: Option<[Option<SystemTime>; 5]>,
+    changed: Option<[Option<SystemTime>; 6]>,
 }
 
 /// Holds what was seen and cleared, next to the findings.
@@ -48,6 +50,13 @@ const STATE: &str = "seen";
 impl Alert {
     pub fn fact(&self, name: &str) -> Option<&str> {
         self.facts.iter().find(|f| f.0 == name).map(|f| &*f.1)
+    }
+
+    /// Shows that its program is paused.
+    fn waits(&mut self, h: &guard::pause::Held) {
+        (self.held, self.serious) = (Some(h.id.clone()), true);
+        self.reason = "paused, waits for you".into();
+        self.facts.insert(0, ("Paused", format!("all {} of its processes. Press c to let it go on, or E to end it", h.all.len())));
     }
 
     pub fn key(&self) -> &str {
@@ -115,7 +124,7 @@ impl Alerts {
     /// Reads the files again if they changed.
     pub fn refresh(&mut self, dir: &Path, now: i64) {
         let time = |name| fs::metadata(dir.join("guard").join(name)).and_then(|m| m.modified()).ok();
-        let changed = Some(["findings", "status", guard::CAUSES, STATE, verdict::FILE].map(time));
+        let changed = Some(["findings", "status", guard::CAUSES, STATE, verdict::FILE, guard::pause::HELD].map(time));
         if self.changed == changed {
             return;
         }
@@ -133,6 +142,7 @@ impl Alerts {
         self.all.clear();
         let mut causes = guard::causes(dir);
         let mut looked = verdict::all(dir);
+        let mut held = guard::pause::held(dir);
         for (n, f) in guard::numbered(dir).unwrap_or_default() {
             let cause = causes.remove(&line(&f));
             self.add(&f, cause);
@@ -141,7 +151,16 @@ impl Alerts {
             if let Some(a) = self.all.last_mut() {
                 a.facts.push(("Number", n.to_string()));
                 a.looked = decided;
+                if let Some(at) = held.iter().position(|h| h.is_about(&f)) {
+                    a.waits(&held.remove(at));
+                }
             }
+        }
+        // There can be one without an alert, such as when there were too many of them.
+        for h in held {
+            let mut a = read(&Finding { ts: h.ts, check: h.check.clone(), text: h.text.clone() });
+            a.waits(&h);
+            self.all.push(a);
         }
         self.sort();
     }
@@ -165,7 +184,7 @@ impl Alerts {
     }
 
     fn sort(&mut self) {
-        self.all.sort_by_key(|a| (a.cleared, std::cmp::Reverse(a.ts)));
+        self.all.sort_by_key(|a| (a.held.is_none(), a.cleared, std::cmp::Reverse(a.ts)));
     }
 
     /// How many are neither cleared nor seen, and whether one of them is serious.
@@ -197,17 +216,26 @@ impl Alerts {
     /// Clears an alert, or brings it back.
     pub fn clear(&mut self, dir: &Path, i: usize) -> io::Result<()> {
         let Some(alert) = self.all.get_mut(i) else { return Ok(()) };
-        alert.cleared = !alert.cleared;
+        // One that waits for an answer stays in sight.
+        alert.cleared = !alert.cleared && alert.held.is_none();
         self.sort();
         self.save(dir)
     }
 
     pub fn clear_these(&mut self, dir: &Path, these: &[usize]) -> io::Result<()> {
         for i in these {
-            self.all[*i].cleared = true;
+            self.all[*i].cleared = self.all[*i].held.is_none();
         }
         self.sort();
         self.save(dir)
+    }
+
+    /// Lets what is paused go on, or ends it.
+    pub fn answer(&mut self, dir: &Path, i: usize, go_on: bool) -> io::Result<()> {
+        let Some(id) = self.all.get(i).and_then(|a| a.held.as_deref()) else { return Ok(()) };
+        let done = guard::pause::answer(dir, id, go_on);
+        self.changed = None;
+        done
     }
 
     fn save(&mut self, dir: &Path) -> io::Result<()> {
@@ -236,6 +264,7 @@ fn read(f: &Finding) -> Alert {
         cleared: false,
         cause: None,
         looked: None,
+        held: None,
         keys: vec![line(f)],
     };
     if understand(f, &mut a).is_none() {
@@ -268,6 +297,15 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
         (a.name, a.reason, a.serious) = (name, reason.into(), serious);
     };
     match f.check.as_str() {
+        "Lost files" => {
+            let text = text.strip_prefix("Something let a paused program go on without your answer, and it was paused again: ").unwrap_or(text);
+            let (at, reason, serious) = [(" overwrote ", "encrypts your files", true), (" deleted ", "deletes your files", true), (" changed ", "changes your files", false)]
+                .into_iter()
+                .find_map(|(verb, reason, serious)| Some((text.find(verb)?, reason, serious)))?;
+            set(last(&text[..at]), reason, serious);
+            a.facts.push(("Program", text[..at].into()));
+            a.facts.push(("Detail", text[at + 1..].into()));
+        }
         "Programs" if text.contains(" passed itself off as ") => {
             let (path, claimed) = text.split_once(" passed itself off as ")?;
             set(last(path), "borrowed name", true);
@@ -595,6 +633,7 @@ mod tests {
             ("Tampering", "The shell history /home/a/.zsh_history was emptied or removed", ".zsh_history", "emptied", false),
             ("Tampering", "The firewall no longer keeps new connections out", "firewall", "switched off", true),
             ("Tampering", "Protection lowered: x (kernel.kptr_restrict went from 2 to 0)", "kernel.kptr_restrict", "protection lowered", true),
+            ("Lost files", "/home/a/x.py deleted 150 of your files within a minute in /home/a/b", "x.py", "deletes your files", true),
             ("Programs", "/home/a/x passed itself off as /usr/bin/ssh", "x", "borrowed name", true),
             ("Programs", "/memfd:x was started from memory, without a file", "x", "running from memory", true),
             ("Startup", "New service of yours: /home/me/.config/systemd/user/a.service, which starts /x", "a.service", "new service", false),
@@ -639,6 +678,26 @@ mod tests {
         ] {
             assert_eq!(of(check, text), (name.into(), reason.into(), serious), "{text}");
         }
+    }
+
+    #[test]
+    fn answers_for_what_is_paused() {
+        let dir = std::env::temp_dir().join(format!("rasd-paused-{}", std::process::id()));
+        let guard = dir.join("guard");
+        fs::create_dir_all(guard.join("held")).unwrap();
+        let text = "/home/a/x.py deleted 150 of your files within a minute";
+        fs::write(guard.join("findings"), format!("5\tLost files\t{text}\t1\n9\tDisks\tsda gave no answer for 12 s\t2\n")).unwrap();
+        // Of a process that can't exist, so that the answer reaches nobody.
+        fs::write(guard.join("held/a"), format!("{}\n5\nLost files\n{text}\n99999999 1\n", guard::boot())).unwrap();
+        let mut alerts = Alerts::default();
+        alerts.refresh(&dir, 10);
+        assert_eq!((alerts.all[0].name.as_str(), alerts.all[0].held.as_deref()), ("x.py", Some("a")));
+        alerts.clear(&dir, 0).unwrap();
+        assert!(!alerts.all[0].cleared && alerts.all[1].held.is_none());
+        alerts.answer(&dir, 0, true).unwrap();
+        alerts.refresh(&dir, 10);
+        assert!(alerts.all.iter().all(|a| a.held.is_none()) && alerts.all[1].reason == "deletes your files");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

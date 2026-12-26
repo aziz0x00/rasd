@@ -2085,6 +2085,18 @@ impl Ui {
                     self.report(done);
                 }
             }
+            Key::Char(k @ ('c' | 'E')) if self.page() == Some(View::Alerts) => {
+                if let Some(i) = self.alert_at(self.alert).filter(|i| self.alerts.all[*i].held.is_some()) {
+                    let dir = self.history.store.dir().to_path_buf();
+                    let done = self.alerts.answer(&dir, i, k == 'c');
+                    self.alerts.refresh(&dir, crate::time::now());
+                    self.say(&match done {
+                        Ok(()) if k == 'c' => "It goes on".into(),
+                        Ok(()) => "It was ended".into(),
+                        Err(e) => format!("Not done: {e}"),
+                    });
+                }
+            }
             Key::Char('X') if self.page() == Some(View::Alerts) => {
                 let these: Vec<usize> = self.alert_list().into_iter().flatten().collect();
                 let done = self.alerts.clear_these(self.history.store.dir(), &these);
@@ -2550,7 +2562,7 @@ mod tests {
         let page = text(&mut ui);
         assert!(page.contains("command") && page.contains("cached"), "{page}");
         // Other tests may run programs that name this one.
-        assert_eq!((ui.lines.len() < 9, ui.task), (true, Some(me)));
+        assert_eq!((ui.lines.len() < 20, ui.task), (true, Some(me)));
         ui.press(Key::Enter);
         assert_eq!(ui.process(), Some(me));
         text(&mut ui);

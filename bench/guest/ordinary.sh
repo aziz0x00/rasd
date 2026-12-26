@@ -73,6 +73,10 @@ use "a development server" 'cd site && timeout 15 python3 -m http.server 8080 --
 printf '#include <stdlib.h>\nint main(void){return system("curl -fsS http://203.0.113.1:8000/ -o /dev/null");}\n' >~/work/c/net.c
 use "a program of my own that goes online" 'cd c && cc net.c -o net && ./net && sleep 10'
 use "users and passwords" 'sudo useradd -r -s /usr/sbin/nologin svc 2>/dev/null || sudo adduser -S svc; echo "sam:made-up-1" | sudo chpasswd'
+old_files ~/work/repo ~/work/prose ~/work/old ~/work/web/node_modules ~/work/moved ~/work/packed
+use "many files at once" "(cd repo && git init -q && git add . && git commit -qm one && git switch -qc two && sed -i s/Note/Page/ */*.txt && git commit -qam two && git switch -q - ); sed -i 's/readable/legible/; s/Note/Letter/' prose/*/*.txt; rm -rf web/node_modules; mv moved elsewhere; tar czf packed.tgz packed; sleep 3"
+(sleep 1; echo 'rm -rf ~/work/old'; sleep 4; echo exit) | script -qc 'bash --norc -i' /dev/null >/dev/null 2>&1
+false_alarms "a folder deleted by hand"
 . ./ordinary-more.sh
 . ./ordinary-agent.sh
 # What only shows up in the slower rounds, which come every five minutes.

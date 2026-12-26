@@ -36,7 +36,10 @@ Usage: rasd [command]
   alerts                 What the guard found, and what it is able to check
   alerts <number>...     All that is known about these alerts
   alerts quiet           What it noticed that means little by itself
-  alerts paused          What it would have paused. It pauses nothing yet
+  alerts paused          What it would have paused. or did pause, and what came of it
+  alerts continue <n>    Let the program behind this alert go on, if it is paused
+  alerts end <n>         End it instead, with all that it started
+  alerts restore <name>  Put back a file that your agent set aside
   agent                  Which AI agent looks at new alerts
   agent <name> [session] Choose it, such as: rasd agent claude. off stops it
   agent run <program>    Pass alerts to a program of your own instead
@@ -70,8 +73,15 @@ fn main() {
         ["alerts"] => alerts(&mut out),
         ["alerts", "quiet"] => quiet(&mut out),
         ["alerts", "paused"] => paused(&mut out),
+        ["alerts", "continue", number] => answer(&mut out, number, true),
+        ["alerts", "end", number] => answer(&mut out, number, false),
+        ["alerts", "restore", id] => default_dir()
+            .ok_or_else(|| "no home directory; set RASD_DIR".into())
+            .and_then(|dir| guard::defend::restore(&dir, id))
+            .map(|said| out += &format!("{said}\n"))
+            .map_err(Into::into),
         ["agent"] => agents(&mut out),
-        ["agent", "off"] => choose(Choice::Nothing),
+        ["agent", "off"] => choose(Choice::Nothing, None),
         ["agent", "run", program, args @ ..] => own_program(program, args),
         ["agent", name] => agent_for(name, None),
         ["agent", name, session] => agent_for(name, Some(session)),
@@ -445,8 +455,31 @@ fn paused(out: &mut String) -> Done {
     list(out, &paused, &format!("{}/guard/pauses", dir.display()));
     *out += match paused.is_empty() {
         true => "Nothing would have been paused yet.\n",
-        false => "\nNothing was paused. This is a record of what would have been.\n",
+        false if guard::pause::is_on() => "",
+        false => "\nPausing is off, so this is a record of what would have been paused. rasd setup turns it on.\n",
     };
+    waiting(out, &dir);
+    Ok(())
+}
+
+/// What is paused now and waits for an answer.
+fn waiting(out: &mut String, dir: &std::path::Path) {
+    let numbers = guard::numbered(dir).unwrap_or_default();
+    for h in guard::pause::held(dir) {
+        let n = numbers.iter().rev().find(|(_, f)| h.is_about(f)).map_or(h.id.clone(), |a| a.0.to_string());
+        *out += &format!("\nPaused until you answer: {}\n  rasd alerts continue {n}    lets it go on\n  rasd alerts end {n}    ends it\n", h.text);
+    }
+}
+
+fn answer(out: &mut String, number: &str, go_on: bool) -> Done {
+    let dir = default_dir().ok_or("no home directory; set RASD_DIR")?;
+    let number = number.trim_start_matches('#');
+    let all = guard::numbered(&dir)?;
+    let finding = all.iter().find(|a| a.0.to_string() == number).map(|a| &a.1);
+    let held = guard::pause::held(&dir).into_iter().find(|h| h.id == number || finding.is_some_and(|f| h.is_about(f)));
+    let held = held.ok_or("nothing is paused for this alert")?;
+    guard::pause::answer(&dir, &held.id, go_on)?;
+    *out += if go_on { "It goes on.\n" } else { "It was ended.\n" };
     Ok(())
 }
 
@@ -484,7 +517,13 @@ fn agent_for(name: &str, session: Option<&str>) -> Done {
     if session.is_some() {
         println!("Alert text becomes part of that session. When you work in it later, with your usual rights, the agent still has it in mind.");
     }
-    choose(Choice::Agent { agent: a, program, session })
+    // Without a terminal nothing is asked, and it stays as it was.
+    let defend = match std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        true => Some(setup::ask(setup::DEFEND, true)?),
+        // And a yes that was given for one agent isn't one for another.
+        false => (!matches!(Choice::current(), Choice::Agent { agent, .. } if agent.id == a.id)).then_some(false),
+    };
+    choose(Choice::Agent { agent: a, program, session }, defend)
 }
 
 fn own_program(program: &str, args: &[&str]) -> Done {
@@ -493,13 +532,13 @@ fn own_program(program: &str, args: &[&str]) -> Done {
     if choice.changeable() {
         println!("Safer where only root writes, such as /usr/local/bin.");
     }
-    choose(choice)
+    choose(choice, None)
 }
 
 /// Writes the choice where only root can.
-fn choose(choice: Choice) -> Done {
+fn choose(choice: Choice, defend: Option<bool>) -> Done {
     println!("This is kept in {}, which only root can write.", agent::SETTINGS);
-    setup::choose_agent(&choice)?;
+    setup::choose_agent(&choice, defend)?;
     println!("New alerts are passed to {}.", choice.text());
     if !store()?.is_recording() {
         println!("It takes effect once the recorder runs: see rasd setup.");
@@ -552,6 +591,7 @@ fn alerts(out: &mut String) -> Done {
     if found.is_empty() {
         *out += "Nothing found by the checks below. That doesn't prove the system is clean.\n";
     }
+    waiting(out, &dir);
     let noted = guard::quiet(&dir)?.len();
     if noted > 0 {
         *out += &format!("\n{noted} weaker signs were only noted. To see them: rasd alerts quiet\n");

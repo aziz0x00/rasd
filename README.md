@@ -7,10 +7,9 @@
   </picture>
 </p>
 
-**Monitors your Linux system, and guards it.**
+**Monitors your system, and guards it.**
 
-See what every app uses, now and at any hour in the past.<br>
-Get an alert when something shady is happening.
+When something shady happens, you and your agent get an alert.
 
 <p><img src="docs/pictures/demo.webp" width="100%" alt="Rasd in a terminal: processes, open ports and a year of history, then an alert that opens the program behind it"></p>
 
@@ -20,12 +19,14 @@ The monitor is ready for daily use. The guard is a [work in progress](#progress-
 
 ## Install
 
+For Linux, on x86-64:
+
 ```sh
 curl -L https://github.com/aziz0x00/rasd/releases/latest/download/rasd-x86_64-linux.tar.gz |
   tar xz -C ~
 ```
 
-This unpacks the programs into `~/.local/bin`, on any x86-64 Linux. To build them instead, with [Rust](https://rustup.rs) and a C
+This unpacks the programs into `~/.local/bin`. To build them instead, with [Rust](https://rustup.rs) and a C
 compiler:
 
 ```sh
@@ -43,7 +44,7 @@ cargo install --locked --git https://github.com/aziz0x00/rasd
 
 ## Monitor
 
-Every item on screen opens: from an app to its processes, connections and files.
+See what every app uses, now and at any hour in the past. Every item on screen opens: from an app to its processes, connections and files.
 
 ☑️ available · 🕒 planned
 
@@ -69,7 +70,7 @@ Every item on screen opens: from an app to its processes, connections and files.
 ## Guard
 
 The guard flags suspicious activity on the laptop, and on its ways in: network, open ports, Bluetooth and USB. Each alert names what
-happened, which program did it, and what started that program. The guard itself blocks nothing.
+happened, which program did it, and what started that program. By default, the guard blocks nothing.
 
 **Your agent (optional).** Add your agent in `rasd setup`. On each alert, an agent session:
 
@@ -78,7 +79,8 @@ happened, which program did it, and what started that program. The guard itself 
 - remediates what it can
 - tells you what needs you
 
-Open the session with `rasd talk <alert>`.
+To defend, it can only freeze a program or set a new file aside, and only if you said yes when you added it. You undo either
+with `rasd alerts continue` or `rasd alerts restore`. Open the session with `rasd talk <alert>`.
 
 ### Progress so far
 
@@ -86,8 +88,8 @@ Open the session with `rasd talk <alert>`.
 
 | Detects | Tests with an alert | Known gaps |
 |---|:---:|---|
-| New autostart: services, timers, shell files, login keys | ☑️ 46 of 46 | edits inside folders closed to users |
-| New rights: administrators, `sudo` rules, SUID | ☑️ 20 of 20 | edits inside `/etc/sudoers.d` |
+| New autostart: services, timers, shell files, login keys | ☑️ 46 of 46 | files overwritten in place in folders closed to users: quiet list |
+| New rights: administrators, `sudo` rules, SUID | ☑️ 20 of 20 | files overwritten in place in `/etc/sudoers.d`: quiet list |
 | Network attacks: false routers and DNS servers, port scans | ☑️ 12 of 12 | attacks already under way on the first visit |
 | Unknown programs online, remote shells, open ports | 🟡 9 of 10 | renamed tunnels, misused system tools |
 | Theft of keys, browser logins and passwords | 🟡 12 of 13 | renamed key files |
@@ -97,14 +99,14 @@ Open the session with `rasd talk <alert>`.
 | Attacks on the guard | 🟡 5 of 6 | malware with root |
 | Wi-Fi that lost its encryption | 🟡 unit tests | copied access points |
 | New Bluetooth and USB devices | 🟡 unit tests | copied USB devices |
-| Mass deletion or encryption of files | 🕒 | |
+| Mass deletion or encryption of files | ☑️ 3 of 3 | fewer than 100 files a minute, network drives |
 
 | Responds | Status | Known gaps |
 |---|:---:|---|
 | Agent investigates | ☑️ | not measured by the tests |
 | Agent tells you what needs you | ☑️ | not measured by the tests |
-| Agent defends and remediates | 🕒 | |
-| Guard freezes a program | 🕒 | |
+| Agent defends and remediates | 🟡 if you say yes | freezes and sets new files aside, nothing else; not measured |
+| Guard freezes a program that deletes or encrypts many files, until you answer | 🟡 off by default | up to 240 of 2,000 files lost first, all of them if tiny |
 
 ## Methodology
 

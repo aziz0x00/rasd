@@ -38,7 +38,7 @@ const KEYS: [(&str, &[(&str, &str)]); 7] = [
         ("/ @", "one user"),
     ]),
     ("Process", &[("tab", "tree, or the rest"), ("h l", "switch the rest")]),
-    ("Alerts", &[("x", "clear"), ("X", "clear all")]),
+    ("Alerts", &[("x", "clear"), ("X", "clear all"), ("c", "let a paused one go on"), ("E", "end a paused one")]),
 ];
 /// How many of them go into the first of two columns.
 const FIRST: usize = 3;

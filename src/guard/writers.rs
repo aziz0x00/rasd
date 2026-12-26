@@ -90,6 +90,15 @@ pub fn of_root(o: &Open, home: &Path) -> Option<(&'static str, PathBuf)> {
     (folder == ".ssh" && is_home(1)).then(|| (what, home.join(folder).join(file)))
 }
 
+/// Whether what was written lies right in one of these folders, which only root can look into.
+/// Gives where it is.
+pub fn in_closed(o: &Open, folder: &Path) -> Option<PathBuf> {
+    let meta = fs::metadata(folder).ok()?;
+    let is_it = o.folders[0] == meta.ino() && folder.file_name().is_some_and(|n| *n == *o.names[1]);
+    // The kernel keeps the start of a long name.
+    is_it.then(|| folder.join(if o.names[0].len() < 31 { o.names[0].clone() } else { format!("{}…", o.names[0]) }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,6 +122,10 @@ mod tests {
         assert_eq!(found(open([".bashrc", "root", "x"], [top, 1])), None);
         assert_eq!(found(open(["notes", "root", "x"], [ino(&home), top])), None);
         assert_eq!(found(open(["authorized_keys", ".ssh", "sam"], [1, top])), None);
+        // One in a folder that nobody else can look into.
+        let rules = |names, folder| in_closed(&open(names, [folder, 1]), &home.join(".ssh"));
+        assert_eq!(rules(["x", ".ssh", "root"], ino(&home.join(".ssh"))), Some(home.join(".ssh/x")));
+        assert_eq!((rules(["x", ".ssh", "root"], top), rules(["x", "y", ".ssh"], ino(&home.join(".ssh")))), (None, None));
         fs::remove_dir_all(home.parent().unwrap()).unwrap();
     }
 

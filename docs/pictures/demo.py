@@ -2,8 +2,8 @@
 """Records the moving picture in the README: python3 docs/pictures/demo.py
 
 The real rasd runs on the computer that stage.py makes up, and every frame it draws is kept with its
-time. Then a real Ghostty, on a display that nobody sees (display.c), shows one frame after the other
-and each is photographed. So a busy computer can't make it stutter.
+time. For that, time passes slower for it, so a busy computer can't make it stutter. Then a real Ghostty, on a display that nobody sees (display.c), shows one frame after the other
+and each is photographed.
 The keys that are pressed are drawn over the window.
 
 It needs a C compiler, util-linux, iproute2, Ghostty, Iosevka, grim, Pillow, and the headers of wlroots 0.20 and
@@ -60,6 +60,8 @@ KEYS = [
     (21.5, "\r", "Enter"), (24.3, "1", "1"),
 ]
 END = 26.5
+SLOW = 4  # How much slower time passes while recording
+RATE = 30  # Pictures a second. Browsers can't keep up with 60 of this size
 LABEL, DARK = 150, 0.8  # How high the label with the key is, and how little shows through it
 LEFT, BELOW = 44, 136  # Around it. Rasd's own line of keys stays free
 
@@ -84,8 +86,9 @@ def stage(built, bins):
     for name in ("rasd", "rasd-recorder", "rasd-setup", "rasd-vet"):
         shutil.copy(bins / name, stage / "bin")
     shift, boot = int(NOW.timestamp() - time.time()), 6 * 86400 + 5 * 3600 - int(time.clock_gettime(time.CLOCK_BOOTTIME))
+    env = f"STAGE_CLOCK={shift} STAGE_BOOT={boot} STAGE_SLOW={SLOW} STAGE_FROM={time.monotonic_ns()}"
     inside = (f"mount --bind {stage} /mnt && mkdir -p /mnt/stage; umount /mnt; mount -t tmpfs none /mnt && mkdir /mnt/stage && "
-              f"mount --bind {stage} /mnt/stage && STAGE_CLOCK={shift} STAGE_BOOT={boot} "
+              f"mount --bind {stage} /mnt/stage && {env} "
               f"exec python3 {HERE}/stage.py terminal demo /mnt/stage/bin/rasd")
     return stage, ["unshare", "-Urmn", "sh", "-c", inside]
 
@@ -101,8 +104,8 @@ def record():
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
     color = lambda c: "rgb:" + "/".join(c[i : i + 2] * 2 for i in (1, 3, 5))
     frames, data, start, keys = [], b"", None, list(KEYS)
-    while not start or time.monotonic() < start + END:
-        if start and keys and time.monotonic() >= start + keys[0][0]:
+    while not start or time.monotonic() / SLOW < start + END:
+        if start and keys and time.monotonic() / SLOW >= start + keys[0][0]:
             key = keys.pop(0)[1]
             if key == ALERT:
                 (made_up / "alert").touch()
@@ -115,10 +118,10 @@ def record():
             # It asks the terminal for its colors.
             named = [("11", BACK), ("10", TEXT), *((f"4;{i}", COLORS[i]) for i in range(1, 7))]
             os.write(fd, ("".join(f"\x1b]{n};{color(c)}\x1b\\" for n, c in named) + "\x1b[?62c").encode())
-            start = time.monotonic() + WARM_UP
+            start = time.monotonic() / SLOW + WARM_UP
         # Each frame ends by telling the terminal that it is whole.
         while (end := data.find(b"\x1b[?2026l")) >= 0:
-            frames.append((time.monotonic() - (start or time.monotonic()), data[: end + 8].decode("utf-8", "replace")))
+            frames.append((time.monotonic() / SLOW - (start or time.monotonic() / SLOW), data[: end + 8].decode("utf-8", "replace")))
             data = data[end + 8 :]
     os.kill(pid, signal.SIGKILL)
     os.close(fd)
@@ -163,15 +166,15 @@ def show(folder, shots):
 
 
 class Hints:
-    """The key that is pressed, at the bottom left for a moment. Each press makes it a bit smaller for a blink."""
+    """The key that is pressed, at the bottom left for a moment. Pressed again, it counts: ×2, ×3."""
 
-    IN, OUT, STAY, DOWN = 0.05, 0.25, 0.85, 0.22
+    IN, OUT, STAY = 0.05, 0.25, 1.15
 
     def __init__(self):
         from PIL import ImageFont
         path, index = subprocess.run(["fc-match", "-f", "%{file}\n%{index}", "Iosevka Term:semibold"],
                                      check=True, capture_output=True, text=True).stdout.split("\n")
-        self.font = ImageFont.truetype(path, round(LABEL * 0.5), index=int(index))
+        self.font, self.small = (ImageFont.truetype(path, round(LABEL * size), index=int(index)) for size in (0.5, 0.28))
         self.shown = []
         for when, _, key in KEYS:
             if not key:
@@ -182,7 +185,7 @@ class Hints:
                 self.shown.append((key, [when]))
 
     def at(self, t):
-        """What to show at this time: the key, how much of it, and how far down it is."""
+        """What to show at this time: the key, how much of it, and how often it was pressed."""
         for i, (key, presses) in enumerate(self.shown):
             begin = presses[0] - self.IN
             end = presses[-1] + self.STAY
@@ -190,26 +193,25 @@ class Hints:
                 end = min(end, self.shown[i + 1][1][0] - self.IN)
             if begin < t < end:
                 there = min((t - begin) / self.IN, (end - t) / self.OUT, 1.0)
-                last = max((p for p in presses if p <= t), default=None)
-                down = 0.0 if last is None else max(0.0, 1 - (t - last) / self.DOWN)
-                return key, round(there, 2), round(down * 10) / 10  # Fewer steps make a smaller file
+                return key, round(there, 2), max(1, sum(p <= t for p in presses))
         return None
 
     def draw(self, window, what):
         """Puts the key on a picture of the window."""
         from PIL import Image, ImageDraw
-        key, there, down = what
+        key, there, count = what
         wide, high = max(LABEL, round(self.font.getlength(key) + LABEL * 0.6)), LABEL
         shape = Image.new("L", (wide * 4, high * 4))
         ImageDraw.Draw(shape).rounded_rectangle((0, 0, wide * 4 - 1, high * 4 - 1), LABEL * 0.6, fill=round(255 * DARK))
         label = Image.new("RGBA", (wide, high), "#0b0d11")
         label.putalpha(shape.resize((wide, high), Image.LANCZOS))
-        ImageDraw.Draw(label).text((wide / 2, high / 2 + LABEL * 0.18), key, font=self.font, fill="#ffffff", anchor="ms")
-        size = 1 - 0.1 * down
-        label = label.resize((round(wide * size), round(high * size)), Image.LANCZOS)
+        pen = ImageDraw.Draw(label)
+        pen.text((wide / 2, high / 2 + LABEL * 0.18), key, font=self.font, fill="#ffffff", anchor="ms")
+        if count > 1:
+            pen.text((wide - LABEL * 0.09, high * 0.36), f"×{count}", font=self.small, fill="#ffffff", anchor="rs")
         label.putalpha(label.getchannel("A").point(lambda a: round(a * there)))
         window = window.convert("RGBA")
-        window.alpha_composite(label, (LEFT + (wide - label.width) // 2, SIZE[1] - BELOW - (high + label.height) // 2))
+        window.alpha_composite(label, (LEFT, SIZE[1] - BELOW - high))
         return window.convert("RGB")
 
 
@@ -222,23 +224,15 @@ def pack(folder, shots, out):
     corners = big.resize(SIZE, Image.LANCZOS)
     hints = Hints()
     windows = [(round(max(0.0, times[int(n.stem)]) * 1000), n) for n in sorted(shots.glob("*.png"))]
-    # 60 a second for the keys, on top of the frames that Rasd drew
-    moments = {t for t, _ in windows}
-    for tick in range(round(END * 60)):
-        t = round(tick * 1000 / 60)
-        if hints.at(tick / 60) != hints.at((tick - 1) / 60) and all(abs(t - m) >= 8 for m in moments):
-            moments.add(t)
     kept, starts, w = [], [], 0
-    for t in sorted(moments):
-        while w + 1 < len(windows) and windows[w + 1][0] <= t:
+    for tick in range(round(END * RATE)):
+        t = tick * 1000 / RATE
+        while w + 1 < len(windows) and windows[w + 1][0] <= t + 1:
             w += 1
         now = windows[w][1], hints.at(t / 1000)
-        # What nobody could see is left out.
-        if kept and t - starts[-1] < 8:
-            kept[-1] = now
-        elif not kept or now[1] != kept[-1][1] or now[0].read_bytes() != kept[-1][0].read_bytes():
+        if not kept or now[1] != kept[-1][1] or now[0].read_bytes() != kept[-1][0].read_bytes():
             kept.append(now)
-            starts.append(t)
+            starts.append(round(t))
     lengths = [b - a for a, b in zip(starts, [*starts[1:], round(END * 1000)])]
 
     def pictures():

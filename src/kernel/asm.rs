@@ -32,6 +32,7 @@ pub enum Helper {
     ProbeReadUserStr = 114,
     ProbeReadKernelStr = 115,
     CurrentTask = 158,
+    KtimeGetTaiNs = 208,
 }
 
 #[derive(Clone, Copy)]
@@ -93,6 +94,12 @@ impl Asm {
     }
     pub fn add_other(&mut self, dst: Reg, src: Reg) {
         self.put(0x0f, dst, src as u8, 0, 0);
+    }
+    pub fn subtract_other(&mut self, dst: Reg, src: Reg) {
+        self.put(0x1f, dst, src as u8, 0, 0);
+    }
+    pub fn divide(&mut self, dst: Reg, by: i32) {
+        self.put(0x37, dst, 0, 0, by);
     }
     pub fn shift_right(&mut self, dst: Reg, bits: i32) {
         self.put(0x77, dst, 0, 0, bits);

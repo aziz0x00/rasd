@@ -1,7 +1,7 @@
 //! What the whole computer is doing right now, beyond what the history keeps.
 
 use crate::procfs::{arc_kib, fields, page_kib, value};
-use crate::sensors::{self, Gpu};
+use crate::sensors::{Battery, self, Gpu};
 use std::sync::mpsc::Receiver;
 use std::collections::VecDeque;
 use std::fs;
@@ -48,8 +48,7 @@ pub struct Machine {
     pub slowed: bool,
     /// How busy the graphics card is, from 0 to 1.
     pub gpu: Option<f64>,
-    /// What the computer draws from its battery, in watts.
-    pub power: Option<f64>,
+    pub battery: Option<Battery>,
     /// Turns per minute of the fastest fan.
     pub fan: Option<u64>,
 }
@@ -69,8 +68,8 @@ pub struct Machinist {
     slowed: VecDeque<(f64, u64)>,
     gpu: Gpu,
     fans: Vec<PathBuf>,
-    power: Option<f64>,
-    powers: Receiver<Option<f64>>,
+    battery: Option<Battery>,
+    batteries: Receiver<Option<Battery>>,
 }
 
 impl Default for Machinist {
@@ -93,8 +92,8 @@ impl Machinist {
             slowed: VecDeque::new(),
             gpu: Gpu::new(),
             fans: sensors::fans(),
-            power: None,
-            powers: sensors::watch_power(),
+            battery: None,
+            batteries: sensors::watch_battery(),
         };
         m.look();
         m
@@ -166,8 +165,8 @@ impl Machinist {
         let since = self.slowed.front().map_or(slowed, |s| s.1);
         m.slowed = slowed.saturating_sub(since) as f64 >= HEAT * 1000.0 / 2.0;
         m.gpu = self.gpu.look(now);
-        self.power = self.powers.try_iter().last().unwrap_or(self.power);
-        m.power = self.power;
+        self.battery = self.batteries.try_iter().last().unwrap_or(self.battery);
+        m.battery = self.battery;
         m.fan = sensors::fastest(&self.fans);
         m
     }

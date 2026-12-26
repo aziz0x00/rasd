@@ -5,13 +5,15 @@
 
 use crate::agent::{self, Choice};
 use crate::audit;
-use crate::guard::{bait, opens};
+use crate::guard::defend;
+use crate::guard::{bait, opens, pause};
 use crate::kernel;
 use crate::net::counters::Counters;
 use crate::store::{Store, default_dir};
 use crate::time;
 use crate::vet;
 use crate::ways::firewall;
+use std::io::IsTerminal;
 use std::env;
 use std::error::Error;
 use std::fs;
@@ -655,7 +657,27 @@ impl Place {
                 ],
             }
         };
-        let mut all = vec![programs, recorder, scan, network, firewall, bait, steady, names, vet, self.agent()];
+        let pausing = {
+            let switch = pause::SWITCH;
+            Part {
+                id: "pause",
+                name: "Pause and ask",
+                gives: "stops what encrypts or deletes your files",
+                question: "Pause a program that destroys many files?",
+                what: "A program that deletes or encrypts 100 or more of your older files within a minute is paused with all \
+                       that it started, and Rasd asks whether it may go on. What you delete by hand, package managers and \
+                       system services are never paused. It needs the network per app part.",
+                needs: &["one file, written by root"],
+                without: "The guard only warns. rasd alerts paused shows what it would have paused.",
+                root: true,
+                runs: true,
+                usual: false,
+                state: if pause::is_on() { State::On } else { State::Off },
+                on: vec![Work::Write(switch.into(), pause::ON.into())],
+                off: vec![Work::run(&["rm", "-f", switch])],
+            }
+        };
+        let mut all = vec![programs, recorder, scan, network, firewall, bait, steady, names, vet, pausing, self.agent()];
         // A copy of Rasd that came without one of the programs can't set up what needs it.
         for part in all.iter_mut().filter(|p| matches!(p.state, State::Off | State::Old)) {
             let needs: &[&str] = match part.id {
@@ -791,14 +813,38 @@ pub fn work_as_root(jobs: &[(&str, &[Work])]) -> Vec<Result<(), String>> {
     jobs.iter().map(result).collect()
 }
 
+/// What setup asks when an agent is picked, and the answer that it suggests is yes.
+pub const DEFEND: &str = "May it freeze programs and set new files aside when it finds an attack?";
+
+/// Whether this writes the choice of an agent, which is then asked about.
+pub fn names_agent(work: &[Work]) -> bool {
+    work.iter().any(|w| matches!(w, Work::Write(_, text) if text.lines().any(|l| l.starts_with("agent "))))
+}
+
+/// Writes into a choice whether the agent may act.
+pub fn defending(work: &mut [Work], yes: bool) {
+    for w in work {
+        let Work::Write(_, text) = w else { continue };
+        let mut kept: String = text.lines().filter(|l| l.trim() != defend::SWITCH).map(|l| format!("{l}\n")).collect();
+        if yes {
+            kept += &format!("{}\n", defend::SWITCH);
+        }
+        *text = kept;
+    }
+}
+
 /// What keeps a choice of who looks at alerts.
 pub fn keeping(choice: &Choice) -> Vec<Work> {
     vec![Work::Write(agent::SETTINGS.into(), choice.written_into(&agent::read_settings()))]
 }
 
 /// Keeps another choice of agent, without the rest of the setup.
-pub fn choose_agent(choice: &Choice) -> Result<(), String> {
-    work_as_root(&[("agent", &keeping(choice))]).remove(0)
+pub fn choose_agent(choice: &Choice, defend: Option<bool>) -> Result<(), String> {
+    let mut work = keeping(choice);
+    if let Some(yes) = defend {
+        defending(&mut work, yes);
+    }
+    work_as_root(&[("agent", &work)]).remove(0)
 }
 
 /// The same questions as text, for a terminal without a full screen, and for scripts: each line of
@@ -808,6 +854,8 @@ pub fn plain() -> Result<(), Box<dyn Error>> {
     let parts = place.parts();
     println!("Rasd works without any of this. Each part adds something, and you choose which.");
     let mut chosen: Vec<(&Part, bool)> = Vec::new();
+    // The choice of an agent, with the answer to whether it may act.
+    let mut agent_work = Vec::new();
     for (i, p) in parts.iter().enumerate() {
         let now = match p.state {
             State::Old => ", on now, from an older version",
@@ -837,6 +885,13 @@ pub fn plain() -> Result<(), Box<dyn Error>> {
         }
         let question = if keep { "Turn it off?" } else { p.question };
         if ask(question, !keep && p.usual)? {
+            if p.id == "agent" && !keep {
+                agent_work = p.work(true).to_vec();
+                if names_agent(&agent_work) {
+                    // Only an answer that somebody types counts, not what a script feeds in.
+                    defending(&mut agent_work, io::stdin().is_terminal() && ask(DEFEND, true)?);
+                }
+            }
             chosen.push((p, !keep));
         }
     }
@@ -858,7 +913,9 @@ pub fn plain() -> Result<(), Box<dyn Error>> {
         tell(p, on, work(p.work(on)));
     }
     if !root.is_empty() {
-        let jobs: Vec<(&str, &[Work])> = root.iter().map(|(p, on)| (p.id, p.work(*on))).collect();
+        let of = |p: &Part, on: bool| -> Vec<Work> { if p.id == "agent" && on { agent_work.clone() } else { p.work(on).to_vec() } };
+        let works: Vec<Vec<Work>> = root.iter().map(|(p, on)| of(p, *on)).collect();
+        let jobs: Vec<(&str, &[Work])> = root.iter().zip(&works).map(|((p, _), w)| (p.id, w.as_slice())).collect();
         for ((p, on), done) in root.iter().zip(work_as_root(&jobs)) {
             tell(p, *on, done);
         }
@@ -940,7 +997,7 @@ pub fn remove() -> Result<(), Box<dyn Error>> {
 }
 
 /// Enter means the capital letter. No answer at all, as without a terminal, means no.
-fn ask(question: &str, usual: bool) -> io::Result<bool> {
+pub fn ask(question: &str, usual: bool) -> io::Result<bool> {
     print!("     {question} {} ", if usual { "[Y/n]" } else { "[y/N]" });
     io::stdout().flush()?;
     let mut answer = String::new();

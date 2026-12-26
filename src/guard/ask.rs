@@ -68,7 +68,7 @@ fn cause_of(dir: &Path, n: u64) -> Option<Cause> {
 }
 
 /// The process of an alert, if it still runs, and all that it started.
-fn family(cause: &Cause) -> Vec<i32> {
+pub(super) fn family(cause: &Cause) -> Vec<i32> {
     if !cause.runs() {
         return Vec::new();
     }
@@ -85,7 +85,7 @@ fn family(cause: &Cause) -> Vec<i32> {
     all
 }
 
-fn exe(pid: i32) -> String {
+pub(super) fn exe(pid: i32) -> String {
     fs::read_link(format!("/proc/{pid}/exe")).map_or_else(|_| programs::name(pid), |p| p.to_string_lossy().into_owned())
 }
 

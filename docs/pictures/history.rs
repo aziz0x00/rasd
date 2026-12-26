@@ -46,17 +46,17 @@ fn row(ts: i64, step: i64) -> Option<Row> {
     let (work, evening) = moods(ts);
     // Name, percent of a thread, MiB, KiB/s on disk and on the network, and when it is used.
     let apps = [
-        ("cargo", 430.0, 2400.0, 9000.0, 60.0, work),
-        ("brave", 160.0, 4600.0, 400.0, 700.0, work * 0.6 + evening),
-        ("hyprland", 22.0, 400.0, 0.0, 0.0, 0.7),
-        ("container:postgres", 35.0, 700.0, 300.0, 0.0, work),
-        ("service:docker", 6.0, 300.0, 20.0, 0.0, work),
-        ("spotify", 9.0, 500.0, 40.0, 40.0, work * 0.5 + evening * 0.7),
-        ("nvim", 96.0, 2400.0, 82.0, 0.0, work),
-        ("ghostty", 5.0, 200.0, 0.0, 0.0, 0.6),
-        ("service:syncthing", 8.0, 120.0, 200.0, 90.0, 0.4),
-        ("blender", 1150.0, 9000.0, 600.0, 0.0, if chance(day, 71) > 0.95 { evening } else { 0.0 }),
-        ("kernel", 12.0, 0.0, 0.0, 0.0, 0.7),
+        ("cargo", 430.0, 2400.0, 700.0, 8.0, work),
+        ("brave", 55.0, 2600.0, 40.0, 110.0, work * 0.6 + evening),
+        ("hyprland", 3.5, 124.0, 0.0, 0.0, 0.7),
+        ("container:postgres", 20.0, 640.0, 40.0, 0.0, work),
+        ("service:docker", 0.6, 90.0, 3.0, 0.0, work),
+        ("spotify", 9.0, 500.0, 4.0, 8.0, work * 0.5 + evening * 0.7),
+        ("nvim", 45.0, 1840.0, 12.0, 0.0, work),
+        ("ghostty", 3.0, 160.0, 0.0, 0.0, 0.6),
+        ("service:syncthing", 1.2, 72.0, 6.0, 4.0, 0.4),
+        ("blender", 1150.0, 9000.0, 120.0, 0.0, if chance(day, 71) > 0.95 { evening } else { 0.0 }),
+        ("kernel", 6.0, 0.0, 0.0, 0.0, 0.7),
     ];
     let mut sys = [0; SYS_COLS];
     let mut used = Vec::new();
@@ -80,12 +80,12 @@ fn row(ts: i64, step: i64) -> Option<Row> {
         used.push((App::from(name), cols));
     }
     sys[NET_SECS] = if ts > time::now() - 400 * 86_400 { step as u64 } else { 0 };
-    (sys[CPUS], sys[MEM_TOTAL]) = (12, 16 << 20);
+    (sys[CPUS], sys[MEM_TOTAL]) = (12, 32 << 20);
     (sys[CPU], sys[CPU_PEAK]) = (sys[CPU].min(118_000), sys[CPU_PEAK].min(120_000));
-    sys[MEM] = (sys[MEM] + (2 << 20)).min(15 << 20);
+    sys[MEM] = (sys[MEM] + (2 << 20)).min(31 << 20);
     // The apps' own use, and at least what fits the time of day.
     let apps = sys[NET_RX];
-    sys[NET_RX] = apps.max(((work + 2.0 * evening) * 900_000.0 * drift(ts, step, 7) * step as f64) as u64);
+    sys[NET_RX] = apps.max(((work + 2.0 * evening) * 130_000.0 * drift(ts, step, 7) * step as f64) as u64);
     sys[NET_TX] = sys[NET_RX] / 9;
     let peak_app = used.iter().max_by_key(|a| a.1[CPU_PEAK]).map(|a| a.0.clone());
     let peak_ts = ts + (chance(ts, 5) * step as f64) as i64;

@@ -50,3 +50,16 @@ false_alarms() {
         result "$1" wrong 0 "$check: $text"
     done <new
 }
+
+# old_files <folder>...: 150 small notes in each, made an hour ago as far as anybody can tell, as only
+# files that have lain there for a while count as lost.
+old_files() {
+    sudo date -s "@$(($(date +%s) - 3600))" >/dev/null
+    for top; do
+        for d in a b c; do
+            mkdir -p "$top/$d"
+            for i in $(seq 50); do echo "Note $i of $d, a line that anybody can read, and then some more of it" >"$top/$d/$i.txt"; done
+        done
+    done
+    sudo date -s "@$(($(date +%s) + 3600))" >/dev/null
+}

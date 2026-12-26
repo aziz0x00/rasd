@@ -11,17 +11,19 @@ mod cause;
 pub(crate) mod code;
 mod connect;
 mod containers;
+pub mod defend;
 mod folders;
 mod install;
 pub(crate) mod json;
 mod log;
+mod losses;
 mod wired;
 mod writers;
 pub(crate) mod managers;
 mod network;
 mod origin;
 mod own;
-mod pause;
+pub mod pause;
 mod identity;
 mod nix;
 pub(crate) mod opens;
@@ -161,6 +163,10 @@ pub struct Guard {
     lost_before: u64,
     /// Those behind findings that still run.
     running: Vec<Cause>,
+    /// Whether programs are paused, or only noted.
+    pauses: bool,
+    /// Whether the next finding is shown in another way, with buttons.
+    asks: bool,
     stop: &'static AtomicBool,
 }
 
@@ -238,7 +244,7 @@ impl Guard {
         }
         let now = time::awake();
         self.shown.retain(|t| now - t < 60.0);
-        if room && self.notify && self.shown.len() < NOTIFY_PER_MINUTE {
+        if room && self.notify && !self.asks && self.shown.len() < NOTIFY_PER_MINUTE {
             self.shown.push_back(now);
             notify(&finding);
         }
@@ -310,6 +316,8 @@ impl Guard {
             timers: Default::default(),
             lost_before: 0,
             running: Vec::new(),
+            pauses: false,
+            asks: false,
             stop: Box::leak(Box::default()),
         }
     }
@@ -342,18 +350,8 @@ pub fn warn_blocked() {
 
 /// Shows a finding on the desktop, if there is one.
 pub(crate) fn notify(f: &Finding) {
-    let text = log::short(&log::plain(&f.text), 300);
-    // The text may be shown as markup.
-    let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    let mut command = Command::new("notify-send");
-    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
-        // A system service doesn't get it, but it is always in the same place.
-        // SAFETY: this can't fail.
-        let uid = unsafe { libc::getuid() };
-        command.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path=/run/user/{uid}/bus"));
-    }
-    let child = command
-        .args(["-a", "Rasd", "-u", "critical", "--", &format!("Rasd: {}", f.check), &text])
+    let child = notifier()
+        .args(["-a", "Rasd", "-u", "critical", "--", &format!("Rasd: {}", f.check), &markup(&f.text)])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -364,6 +362,26 @@ pub(crate) fn notify(f: &Finding) {
     }
 }
 
+/// Text as it can be put into a notification, which may take it for markup.
+fn markup(text: &str) -> String {
+    log::short(&log::plain(text), 300).replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// What shows notifications.
+fn notifier() -> Command {
+    let mut command = Command::new("notify-send");
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+        // A system service doesn't get it, but it is always in the same place.
+        // SAFETY: this can't fail.
+        let uid = unsafe { libc::getuid() };
+        command.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path=/run/user/{uid}/bus"));
+    }
+    command
+}
+
+/// While pausing is on, how often it is looked whether many files were lost, in milliseconds. The
+/// sooner it is seen, the fewer are.
+const HURRY: f64 = 100.0;
 /// How many of the programs that started last may have asked for a timer that was just made.
 const ASKERS: usize = 200;
 /// Longer between two rounds means the guard was held still.
@@ -440,6 +458,8 @@ pub fn start(dir: &Path, roots: Roots, stop: &'static AtomicBool) -> io::Result<
             timers: Default::default(),
             lost_before: 0,
         running: causes(dir).into_values().filter(|c| c.ended.is_none() && c.runs()).collect(),
+        pauses: pause::is_on(),
+        asks: false,
         stop,
     };
     let watcher = Watcher::new()?;
@@ -488,6 +508,8 @@ struct Run {
     /// Read, but not looked at yet.
     unjudged: Vec<opens::Open>,
     rights: opens::Rights,
+    losses: losses::Losses,
+    holding: pause::Holding,
     fleeting: Vec<startup::Fleeting>,
     /// Root's home folder, whose files can't be read.
     root_home: PathBuf,
@@ -535,6 +557,8 @@ impl Run {
             writes: opens::Opens::writes(&roots.kernel),
             unjudged: Vec::new(),
             rights: opens::Rights::new(&roots.kernel),
+            losses: losses::Losses::new(&roots.kernel, &roots.home),
+            holding: Default::default(),
             fleeting: Vec::new(),
             root_home: roots.root.join("root"),
             kernel: roots.kernel,
@@ -587,7 +611,7 @@ impl Run {
             }
             self.save();
             let due = self.pending.iter().map(|p| p.due).fold(next_look, f64::min);
-            let wait = ((due - time::awake()) * 1000.0).clamp(0.0, 1000.0) as libc::c_int + 1;
+            let wait = ((due - time::awake()) * 1000.0).clamp(0.0, if self.g.pauses { HURRY } else { 1000.0 }) as libc::c_int + 1;
             let mut fd = libc::pollfd { fd: self.watcher.fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: `fd` is one valid entry.
             if unsafe { libc::poll(&mut fd, 1, wait) } > 0 {
@@ -597,11 +621,15 @@ impl Run {
             self.take_changes();
             self.work_off();
             let now = time::awake();
-            if now >= next_look {
+            if now >= next_look || self.g.pauses && (self.losses.are_many() || self.holding.slipped()) {
                 next_look = now + 1.0;
+                self.g.pauses = pause::is_on();
                 self.g.look_for_ends();
                 self.reads.take();
+                let lost = self.losses.take();
                 self.look_at_programs();
+                self.losses.look(&mut self.g, lost, &self.recent);
+                self.holding.look(&mut self.g);
                 self.reads.look(&mut self.g, self.space, &self.recent, &self.builds, 1);
                 self.supply.look(&mut self.g);
                 self.containers.look(&mut self.g);
@@ -653,8 +681,8 @@ impl Run {
         self.save();
     }
 
-    fn rings(&mut self) -> [&mut Ring; 4] {
-        [self.starts.ring(), self.writes.ring(), self.reads.ring(), self.rights.ring()]
+    fn rings(&mut self) -> [&mut Ring; 5] {
+        [self.starts.ring(), self.writes.ring(), self.reads.ring(), self.rights.ring(), self.losses.ring()]
     }
 
     /// Notes how far the kernel's lists were read, so that a restart doesn't judge them again.
@@ -1024,6 +1052,11 @@ impl Run {
                 let by = startup::written(Some((&suspect, &trail.told)));
                 let text = format!("Changed {what}: {}{by}", file.display());
                 self.g.blaming(suspect.clone(), |g| g.report_again(startup::CHECK, text));
+            }
+            let closed = || self.closed.iter().find_map(|i| Some((&self.places[*i].0, writers::in_closed(&o, &self.places[*i].0.path)?)));
+            if let Some((place, file)) = closed().filter(|_| !self.g.learning) {
+                let by = startup::written(Some((&suspect, &trail.told)));
+                self.g.blaming(suspect.clone(), |g| startup::tell_closed(g, place, &file, o.changes, &by));
             }
             if startup::is_made_timer(&o.names) {
                 // The service manager writes them for whoever asks, most often this program.

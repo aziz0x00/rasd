@@ -103,33 +103,92 @@ fn number(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum State {
+    Draining,
+    Charging,
+    Plugged,
+}
+
+/// All batteries of the computer taken together.
+#[derive(Clone, Copy, Debug)]
+pub struct Battery {
+    /// From 0 to 1.
+    pub level: f64,
+    pub state: State,
+    /// What the computer draws from them, or what goes into them.
+    pub watts: Option<f64>,
+    /// Until empty, or until charging stops.
+    pub hours: Option<f64>,
+}
+
 /// Looks at the battery every few seconds, on a thread of its own: the firmware of some laptops
 /// takes a tenth of a second for each value.
-pub fn watch_power() -> Receiver<Option<f64>> {
-    let (send, power) = mpsc::channel();
+pub fn watch_battery() -> Receiver<Option<Battery>> {
+    let (send, battery) = mpsc::channel();
     let _ = thread::Builder::new().name("battery".into()).spawn(move || {
-        while send.send(self::power()).is_ok() {
+        let supplies = Path::new("/sys/class/power_supply");
+        while send.send(self::battery(supplies)).is_ok() {
             thread::sleep(POWER_EVERY);
         }
     });
-    power
+    battery
 }
 
-/// What the whole computer draws from its battery, in watts. Nothing while it is plugged in.
-fn power() -> Option<f64> {
-    let supplies = fs::read_dir("/sys/class/power_supply").into_iter().flatten().flatten().map(|s| s.path());
-    let draws: Vec<f64> = supplies.filter_map(|s| draw(&s)).collect();
-    (!draws.is_empty()).then(|| draws.iter().sum())
+struct Cell {
+    state: State,
+    level: f64,
+    /// Watt-hours in it, and when it is charged as far as it will be.
+    stored: Option<(f64, f64)>,
+    watts: f64,
 }
 
-fn draw(supply: &Path) -> Option<f64> {
-    let is = |file: &str, what: &str| fs::read_to_string(supply.join(file)).is_ok_and(|t| t.trim() == what);
+fn battery(supplies: &Path) -> Option<Battery> {
+    let supplies = fs::read_dir(supplies).into_iter().flatten().flatten().map(|s| s.path());
+    let cells: Vec<Cell> = supplies.filter_map(|s| cell(&s)).collect();
+    let has = |state| cells.iter().any(|c| c.state == state);
+    let state = match (has(State::Draining), has(State::Charging)) {
+        (true, _) => State::Draining,
+        (_, true) => State::Charging,
+        _ if cells.is_empty() => return None,
+        _ => State::Plugged,
+    };
+    let weight = |c: &Cell| c.stored.map_or(1.0, |s| s.1);
+    let level = cells.iter().map(|c| c.level * weight(c)).sum::<f64>() / cells.iter().map(weight).sum::<f64>();
+    let watts: f64 = cells.iter().filter(|c| c.state == state && state != State::Plugged).map(|c| c.watts).sum();
+    let watts = (watts >= 0.1).then_some(watts);
+    let left: Option<f64> = cells.iter().map(|c| {
+        let (now, full) = c.stored?;
+        Some(if state == State::Draining { now } else { (full - now).max(0.0) })
+    }).sum();
+    let hours = left.zip(watts).map(|(left, watts)| left / watts).filter(|h| (1.0 / 60.0..48.0).contains(h));
+    Some(Battery { level, state, watts, hours })
+}
+
+fn cell(supply: &Path) -> Option<Cell> {
+    let text = |file: &str| fs::read_to_string(supply.join(file)).map(|t| t.trim().to_string()).ok();
+    let is = |file: &str, what: &str| text(file).is_some_and(|t| t == what);
     // A mouse has a battery as well.
-    if !is("type", "Battery") || is("scope", "Device") || !is("status", "Discharging") {
+    if !is("type", "Battery") || is("scope", "Device") || is("present", "0") {
         return None;
     }
-    let of = |file: &str| number(&supply.join(file)).map(|v| v as f64 / 1e6);
-    of("power_now").or_else(|| Some(of("current_now")? * of("voltage_now")?)).filter(|w| *w > 0.0)
+    // Some drivers tell a current out of the battery as a negative one.
+    let of = |file: &str| text(file)?.parse::<i64>().ok().map(|v| v.unsigned_abs() as f64 / 1e6);
+    let volts = of("voltage_now");
+    let energy = || Some((of("energy_now")?, of("energy_full")?));
+    let charge = || Some((of("charge_now")? * volts?, of("charge_full")? * volts?));
+    let stored = energy().or_else(charge).filter(|s| s.1 > 0.0);
+    let capacity = number(&supply.join("capacity")).map(|v| v as f64 / 100.0);
+    let level = capacity.or_else(|| stored.map(|s| s.0 / s.1))?.min(1.0);
+    let stops = number(&supply.join("charge_control_end_threshold")).filter(|v| (1..100).contains(v));
+    let stored = stored.map(|(now, full)| (now, full * stops.map_or(1.0, |v| v as f64 / 100.0)));
+    let state = match text("status").as_deref() {
+        Some("Discharging") => State::Draining,
+        Some("Charging") => State::Charging,
+        _ => State::Plugged,
+    };
+    let watts = of("power_now").or_else(|| Some(of("current_now")? * volts?)).unwrap_or(0.0);
+    Some(Cell { state, level, stored, watts })
 }
 
 /// The files with the speed of each fan.
@@ -169,21 +228,49 @@ mod tests {
     }
 
     #[test]
-    fn only_a_battery_in_use_tells_the_power() {
+    fn tells_of_the_batteries_of_the_computer() {
         let dir = std::env::temp_dir().join(format!("rasd-power-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let set = |file: &str, text: &str| fs::write(dir.join(file), text).unwrap();
-        set("type", "Battery\n");
-        set("status", "Charging\n");
-        set("current_now", "1500000\n");
-        set("voltage_now", "12000000\n");
-        assert_eq!(draw(&dir), None);
-        set("status", "Discharging\n");
-        assert_eq!(draw(&dir), Some(18.0));
-        set("power_now", "9500000\n");
-        assert_eq!(draw(&dir), Some(9.5));
-        set("scope", "Device\n");
-        assert_eq!(draw(&dir), None);
+        let _ = fs::remove_dir_all(&dir);
+        let set = |supply: &str, file: &str, text: &str| {
+            fs::create_dir_all(dir.join(supply)).unwrap();
+            fs::write(dir.join(supply).join(file), text).unwrap();
+        };
+        set("AC", "type", "Mains\n");
+        set("mouse", "type", "Battery\n");
+        set("mouse", "scope", "Device\n");
+        set("mouse", "capacity", "5\n");
+        assert!(battery(&dir).is_none());
+
+        set("BAT0", "type", "Battery\n");
+        set("BAT0", "status", "Charging\n");
+        set("BAT0", "capacity", "70\n");
+        set("BAT0", "energy_now", "28000000\n");
+        set("BAT0", "energy_full", "40000000\n");
+        let b = battery(&dir).unwrap();
+        assert_eq!((b.level, b.state, b.watts, b.hours), (0.7, State::Charging, None, None));
+        set("BAT0", "power_now", "12000000\n");
+        assert_eq!(battery(&dir).unwrap().hours, Some(1.0));
+        set("BAT0", "charge_control_end_threshold", "85\n");
+        assert_eq!(battery(&dir).unwrap().hours, Some(0.5));
+
+        set("BAT0", "status", "Discharging\n");
+        let b = battery(&dir).unwrap();
+        assert_eq!((b.state, b.watts, b.hours), (State::Draining, Some(12.0), Some(28.0 / 12.0)));
+
+        // A second one that only tells its charge and current.
+        set("BAT1", "type", "Battery\n");
+        set("BAT1", "status", "Unknown\n");
+        set("BAT1", "charge_now", "1000000\n");
+        set("BAT1", "charge_full", "2000000\n");
+        set("BAT1", "voltage_now", "10000000\n");
+        set("BAT1", "current_now", "-500000\n");
+        let b = battery(&dir).unwrap();
+        assert_eq!((b.watts, b.hours), (Some(12.0), Some(38.0 / 12.0)));
+        assert!((b.level - (0.7 * 34.0 + 0.5 * 20.0) / 54.0).abs() < 1e-9);
+
+        set("BAT0", "status", "Not charging\n");
+        let b = battery(&dir).unwrap();
+        assert_eq!((b.state, b.watts, b.hours), (State::Plugged, None, None));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

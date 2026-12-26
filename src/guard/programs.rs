@@ -352,7 +352,11 @@ pub fn started(pid: i32) -> Option<u64> {
     let after = String::from_utf8_lossy(after).into_owned();
     // One that has ended, and waits for its parent to hear of it, runs no more.
     let mut fields = after.split_whitespace();
-    fields.next().filter(|state| !matches!(*state, "Z" | "X"))?;
+    // Unless it is only its first thread that ended.
+    let ended = matches!(fields.next()?, "Z" | "X") && fs::read_dir(format!("/proc/{pid}/task")).map_or(0, |d| d.count()) < 2;
+    if ended {
+        return None;
+    }
     fields.nth(18)?.parse().ok()
 }
 

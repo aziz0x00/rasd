@@ -337,6 +337,10 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
                 key("enter", "open", Key::Enter);
             }
             if let Some(i) = ui.alert_at(ui.alert).filter(|i| *i < ui.alerts.all.len()) {
+                if ui.alerts.all[i].held.is_some() {
+                    key("c", "let it go on", Key::Char('c'));
+                    key("E", "end it", Key::Char('E'));
+                }
                 key("x", if ui.alerts.all[i].cleared { "restore" } else { "clear" }, Key::Char('x'));
             }
             if ui.alerts.open() > 0 {

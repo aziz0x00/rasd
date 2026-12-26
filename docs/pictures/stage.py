@@ -25,6 +25,21 @@ USER = f"/user.slice/user-{UID}.slice/user@{UID}.service"
 APP = USER + "/app.slice/app-Hyprland-{}-5d1c.scope"
 SERVICE = "/system.slice/{}.service"
 NVIM = "nvim src/index/merge.rs"
+SLOW = int(os.environ.get("STAGE_SLOW", 1))
+# By program: GiB of address space, and MiB of its memory that other processes share.
+SPACE = {
+    "systemd": (0.02, 6), "systemd-journald": (0.05, 9), "systemd-udevd": (0.03, 4), "systemd-resolved": (0.02, 5), "NetworkManager": (0.4, 9), "sshd": (0.01, 2),
+    "dockerd": (2.2, 38), "docker-proxy": (1.7, 3), "pipewire": (0.2, 7), "syncthing": (1.4, 20), "Hyprland": (1.2, 45), "waybar": (1.2, 26),
+    "brave": (52.6, 120), "renderer": (1448, 96), "spotify": (52.4, 98), "ghostty": (1.5, 52), "fish": (0.2, 5), "nvim": (0.1, 9), "rust-analyzer": (2.7, 21),
+    "cargo": (0.6, 24), "rustc": (1.1, 104), "cloudflared": (1.3, 14), "node": (1.3, 46), "npm": (1.1, 44), "postgres": (2.2, 14), "bash": (0.01, 3),
+}
+
+
+def now(clock=time.CLOCK_MONOTONIC):
+    """Slowed down like in stage.c."""
+    since = time.clock_gettime(time.CLOCK_MONOTONIC) - int(os.environ.get("STAGE_FROM", 0)) / 1e9
+    return time.clock_gettime(clock) - since * (SLOW - 1) / SLOW
+
 
 # id, parent, program, arguments, user, unit, terminal, percent of a thread, MiB, threads, started
 # seconds ago, KB/s read and written, KB/s received and sent
@@ -39,25 +54,25 @@ ALL = [
     (561, 1, "/usr/lib/systemd/systemd-resolved", "", 0, SERVICE.format("systemd-resolved"), 0, 0.1, 6, 1, UP - 5),
     (603, 1, "/usr/bin/NetworkManager", "--no-daemon", 0, SERVICE.format("NetworkManager"), 0, 0.1, 11, 4, UP - 5),
     (610, 1, "/usr/bin/sshd", "-D", 0, SERVICE.format("sshd"), 0, 0, 3, 1, UP - 6),
-    (644, 1, "/usr/bin/dockerd", "-H fd://", 0, SERVICE.format("docker"), 0, 1.9, 96, 22, UP - 6),
+    (644, 1, "/usr/bin/dockerd", "-H fd://", 0, SERVICE.format("docker"), 0, 0.2, 84, 22, UP - 6),
     (671, 644, "/usr/bin/docker-proxy", "-proto tcp -host-ip 127.0.0.1 -host-port 5432", 0, SERVICE.format("docker"), 0, 0, 4, 7, UP - 60),
     (1290, 1, "/usr/lib/systemd/systemd", "--user", UID, USER + "/init.scope", 0, 0.1, 5, 1, UP - 20),
-    (1302, 1290, "/usr/bin/pipewire", "", UID, USER + "/session.slice/pipewire.service", 0, 1.1, 12, 3, UP - 20),
-    (1344, 1290, "/usr/bin/syncthing", "serve --no-browser", UID, USER + "/app.slice/syncthing.service", 0, 5.5, 118, 19, UP - 20, 90, 210, 140, 60),
-    (1351, 1290, "/usr/bin/Hyprland", "", UID, "/user.slice/user-1000.slice/session-1.scope", 0, 14, 310, 14, UP - 22),
-    (1398, 1351, "/usr/bin/waybar", "", UID, "/user.slice/user-1000.slice/session-1.scope", 0, 0.8, 38, 6, UP - 24),
-    (2210, 1351, "/usr/lib/brave/brave", "", UID, APP.format("brave"), 0, 21, 412, 42, 26000, 30, 160, 0, 0),
-    (2241, 2210, "/usr/lib/brave/brave", "--type=gpu-process", UID, APP.format("brave"), 0, 17, 286, 21, 26000),
-    (2244, 2210, "/usr/lib/brave/brave", "--type=utility --utility-sub-type=network.mojom.NetworkService", UID, APP.format("brave"), 0, 6, 74, 12, 26000, 0, 40, 610, 44),
-    (2390, 2210, "/usr/lib/brave/brave", "--type=renderer --renderer-client-id=7", UID, APP.format("brave"), 0, 26, 618, 18, 25100),
-    (2417, 2210, "/usr/lib/brave/brave", "--type=renderer --renderer-client-id=9", UID, APP.format("brave"), 0, 4, 355, 17, 19000),
-    (2466, 2210, "/usr/lib/brave/brave", "--type=renderer --renderer-client-id=12", UID, APP.format("brave"), 0, 1.5, 241, 16, 9100),
-    (3105, 1351, "/usr/bin/spotify", "", UID, APP.format("spotify"), 0, 5, 204, 31, 21000, 0, 20, 38, 3),
-    (3127, 3105, "/usr/bin/spotify", "--type=renderer", UID, APP.format("spotify"), 0, 2, 176, 14, 21000),
-    (4012, 1351, "/usr/bin/ghostty", "", UID, APP.format("ghostty"), 0, 3.5, 142, 9, 25500),
+    (1302, 1290, "/usr/bin/pipewire", "", UID, USER + "/session.slice/pipewire.service", 0, 0.4, 13, 3, UP - 20),
+    (1344, 1290, "/usr/bin/syncthing", "serve --no-browser", UID, USER + "/app.slice/syncthing.service", 0, 0.6, 72, 19, UP - 20, 0, 12, 6, 3),
+    (1351, 1290, "/usr/bin/Hyprland", "", UID, "/user.slice/user-1000.slice/session-1.scope", 0, 2.4, 124, 16, UP - 22),
+    (1398, 1351, "/usr/bin/waybar", "", UID, "/user.slice/user-1000.slice/session-1.scope", 0, 0.5, 41, 16, UP - 24),
+    (2210, 1351, "/usr/lib/brave/brave", "", UID, APP.format("brave"), 0, 6, 412, 42, 26000, 30, 160, 0, 0),
+    (2241, 2210, "/usr/lib/brave/brave", "--type=gpu-process", UID, APP.format("brave"), 0, 9, 286, 24, 26000),
+    (2244, 2210, "/usr/lib/brave/brave", "--type=utility --utility-sub-type=network.mojom.NetworkService", UID, APP.format("brave"), 0, 1.6, 106, 20, 26000, 0, 40, 310, 24),
+    (2390, 2210, "/usr/lib/brave/brave", "--type=renderer --renderer-client-id=7", UID, APP.format("brave"), 0, 13, 523, 28, 25100),
+    (2417, 2210, "/usr/lib/brave/brave", "--type=renderer --renderer-client-id=9", UID, APP.format("brave"), 0, 2.1, 272, 23, 19000),
+    (2466, 2210, "/usr/lib/brave/brave", "--type=renderer --renderer-client-id=12", UID, APP.format("brave"), 0, 0.6, 161, 22, 9100),
+    (3105, 1351, "/usr/bin/spotify", "", UID, APP.format("spotify"), 0, 1.8, 214, 41, 21000, 0, 20, 38, 3),
+    (3127, 3105, "/usr/bin/spotify", "--type=renderer", UID, APP.format("spotify"), 0, 2.6, 226, 21, 21000),
+    (4012, 1351, "/usr/bin/ghostty", "", UID, APP.format("ghostty"), 0, 2.8, 147, 19, 25500),
     (4030, 4012, "/usr/bin/fish", "", UID, APP.format("ghostty"), 34816, 0, 8, 2, 25500),
     (4044, 4030, "/usr/bin/nvim", "src/index/merge.rs", UID, APP.format("ghostty"), 34816, 3, 96, 4, 13200),
-    (4061, 4044, "/usr/bin/rust-analyzer", "", UID, APP.format("ghostty"), 0, 46, 1740, 26, 13190, 60, 0),
+    (4061, 4044, "/usr/bin/rust-analyzer", "", UID, APP.format("ghostty"), 0, 18, 1740, 26, 13190, 60, 0),
     (4102, 4012, "/usr/bin/fish", "", UID, APP.format("ghostty"), 34817, 0, 8, 2, 24800),
     (9310, 4102, "/usr/bin/cargo", "build --release", UID, APP.format("ghostty"), 34817, 3, 64, 13, 74, 400, 60),
     (9341, 9310, "/usr/bin/rustc", "--crate-name tokio --edition=2021 src/lib.rs --crate-type lib", UID, APP.format("ghostty"), 34817, 142, 412, 14, 41, 200, 2300),
@@ -101,7 +116,7 @@ def wave(seed, t, slow=9.0):
 class Stage:
     def __init__(self, root):
         self.root = root
-        self.start = time.monotonic()
+        self.start = now()
         self.ticks = {}  # Work done so far, by process
         self.io = {}
         self.net = {}
@@ -236,8 +251,8 @@ class Stage:
 
     def move(self, step):
         """Lets `step` seconds pass."""
-        t = time.monotonic() - self.start
-        clock = time.clock_gettime(time.CLOCK_BOOTTIME) + float(os.environ["STAGE_BOOT"])
+        t = now() - self.start
+        clock = now(time.CLOCK_BOOTTIME) + float(os.environ["STAGE_BOOT"])
         busy = [0.0] * CORES
         apps, peers = [], []
         for p in ALL:
@@ -250,13 +265,16 @@ class Stage:
                 busy[(core + i) % CORES] += cpu * ((0.55, 0.2, 0.1, 0.05)[i] if i < 4 else 0.1 / (CORES - 4)) if cpu > 60 else cpu
             name = (Path(exe).name if exe else args)[:15]
             begun = self.begun.setdefault(pid, int((self.clock0 - ago) * HZ))
-            pages = int(mem * 256 * (0.985 + 0.015 * wave(pid + 1, t, 30)))
+            space, common = SPACE.get("renderer" if "=renderer" in args else name, (0, 0))
+            whole = int(mem * 256 * (0.985 + 0.015 * wave(pid + 1, t, 30)))  # In pages of 4 KiB
+            common, space = int(min(common, mem * 0.8) * 256), int(space * (1 << 18))
+            pages = whole - common
             state = "R" if cpu > 60 else "S"
             tail = f"0 0 0 0 0 0 0 0 0 0 0 0 0 17 {(core + int(t / 7)) % CORES} 0 0 0 0 0 0 0 0 0 0 0 0 0"
             self.put(f"proc/{pid}/stat", f"{pid} ({name}) {state} {parent} {pid} {pid} {tty} 0 0 0 0 0 0 {int(done * 0.88)} "
-                     f"{int(done * 0.12)} 0 0 20 0 {threads} 0 {begun} {pages * 4096 * 6} {pages + 900} {tail}\n", 340)
-            self.put(f"proc/{pid}/statm", f"{pages * 6} {pages + 900 * (mem > 0)} {900 * (mem > 0)} 0 0 0 0\n", 80)
-            shared, swapped = 900 * (mem > 0) * 4, 94_700 if pid == 9341 else 0
+                     f"{int(done * 0.12)} 0 0 20 0 {threads} 0 {begun} {space * 4096} {whole} {tail}\n", 340)
+            self.put(f"proc/{pid}/statm", f"{space} {whole} {common} 0 0 0 0\n", 80)
+            shared, swapped = common * 4, 94_700 if pid == 9341 else 0
             self.put(f"proc/{pid}/smaps_rollup", f"Pss_Anon: {pages * 4} kB\nShared_Clean: {shared} kB\nShared_Dirty: 0 kB\n"
                      f"Private_Clean: 0 kB\nPrivate_Dirty: {pages * 4} kB\nSwap: {swapped} kB\n", 200)
             had = self.io.setdefault(pid, [read * 4e5, write * 9e5])
@@ -282,7 +300,7 @@ class Stage:
             had[i] += rate * 1024 * step * max(0, wave(pid + 3, t, 7) * 1.7 - 0.7)
         key = struct.pack("=iIQ", pid, 0, begun * (10**9 // HZ))
         app = {"syncthing": "service:syncthing"}
-        seat = sum(app.get(Path(exe).name, Path(exe).name).encode()) % 40 * 6  # As in demo.rs
+        seat = sum(app.get(Path(exe).name, Path(exe).name).encode()) % 40 * 6  # As in history.rs
         apps.append((key, struct.pack("=QQ4i16s", int(had[0]), int(had[1]), 1, 0, 0, 0, Path(exe).name[:15].encode())))
         for i in range(5):
             if pid == 9402:
@@ -334,7 +352,7 @@ class Stage:
 
 def alert(guard, stage):
     """Writes down a finding the way the recorder does, while Rasd is open."""
-    ts = int(time.time() + float(os.environ["STAGE_CLOCK"]))
+    ts = int(now(time.CLOCK_REALTIME) + float(os.environ["STAGE_CLOCK"]))
     line = f"{ts}\tConnections\t{CALL}"
     parts = ["", 9402, stage.begun[9402], ts - 3, "", UID, "bash", "npm", "/usr/bin/bash",
              9396, stage.begun[9396], "npm", 4180, stage.begun[4180], "fish", 4012, stage.begun[4012], "ghostty"]
@@ -410,7 +428,7 @@ def main():
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     s = Stage(root)
     s.begun, s.cores = {}, [random.Random(i).uniform(2e6, 6e6) for i in range(CORES)]
-    s.clock0 = time.clock_gettime(time.CLOCK_BOOTTIME) + float(os.environ["STAGE_BOOT"])
+    s.clock0 = now(time.CLOCK_BOOTTIME) + float(os.environ["STAGE_BOOT"])
     s.still()
     s.listen()
     s.move(0.0)
@@ -435,13 +453,13 @@ def main():
         if new:
             covers += " && mount -t tmpfs none /usr/local && mkdir /usr/local/bin && mv /run/rasd /run/rasd-off"
         os.execvp("sh", ["sh", "-c", f"{covers} && exec {sys.argv[3]}"])
-    last = time.monotonic()
+    last = now()
     end = last + 600
     while last < end:
         time.sleep(0.04)
-        now = time.monotonic()
-        s.move(now - last)
-        last = now
+        t = now()
+        s.move(t - last)
+        last = t
         if demo and (root / "alert").exists():
             (root / "alert").unlink()
             alert(home / ".local/state/rasd/guard", s)

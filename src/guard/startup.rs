@@ -359,6 +359,10 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
                 if !told {
                     continue;
                 }
+                // What an agent may set aside is noted apart, as the text of an alert can hold anything.
+                if verb == "New" && !["guard setting", LOGIN_KEYS].contains(&place.what) {
+                    super::defend::note_new(g.log.dir(), path, program.as_deref());
+                }
                 if let Ok(real) = fs::canonicalize(path) {
                     g.reported_units.insert(real, Instant::now());
                 }
@@ -457,10 +461,37 @@ fn only_settings(g: &Guard, path: &Path, name: &str) -> bool {
     active_lines(path).is_some_and(|now| now == before)
 }
 
+/// A file that was written in a folder that only root can look into, as the kernel saw it. What it
+/// holds isn't known. `path` is where it is.
+pub fn tell_closed(g: &mut Guard, place: &Place, path: &Path, surely: bool, by: &str) {
+    // `visudo` writes to the last kind before it puts it in place.
+    if is_leftover(path) || path.extension().is_some_and(|e| e == "tmp") {
+        return;
+    }
+    let (what, file, key) = (place.what, path.display(), format!("{} {}", path.display(), crate::time::now()));
+    match (surely, packages_busy()) {
+        (true, false) => g.report_again(CHECK, format!("Changed {what}: {file}{by}")),
+        (true, true) => g.note(CHECK, &key, format!("Changed {what}: {file}{by}, while packages changed")),
+        // An editor can open it like that and change nothing.
+        (false, _) => {
+            g.note(CHECK, &key, format!("Opened to be changed, {what}: {file}{by}"));
+            return;
+        }
+    };
+    // So that the folder isn't told of for the same.
+    if let Ok(m) = fs::metadata(&place.path) {
+        g.log.memory.set("file", &place.path.to_string_lossy(), &closed_print(&m));
+    }
+}
+
+fn closed_print(m: &fs::Metadata) -> String {
+    format!("closed folder {} {}", m.mtime(), m.ino())
+}
+
 /// A folder that only root can look into still tells when a file in it was added, renamed or removed.
 fn check_closed(g: &mut Guard, place: &Place, first: bool, wait: bool) -> Outcome {
     let Ok(m) = fs::metadata(&place.path) else { return Outcome::Closed };
-    let (name, print) = (place.path.to_string_lossy(), format!("closed folder {} {}", m.mtime(), m.ino()));
+    let (name, print) = (place.path.to_string_lossy(), closed_print(&m));
     let old = g.log.memory.get("file", &name).map(String::from);
     if old.as_deref() == Some(&print) {
         return Outcome::Closed;
@@ -551,6 +582,7 @@ fn is_ours(path: &Path, kept: Option<&Path>) -> bool {
         return wrote.is_some() && wrote == read(path);
     }
     let units = [
+        super::pause::ON,
         include_str!("../../contrib/rasd-recorder.service"),
         include_str!("../../contrib/rasd-setup@.service"),
         include_str!("../../contrib/rasd-vet.service"),

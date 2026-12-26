@@ -30,7 +30,7 @@ const APART: &[&str] = &[
     "gnome-terminal-", "xterm", "ptyxis", "tmux: server", "screen", "zellij", "sshd", "sshd-session", "Hyprland",
     "gnome-shell", "plasmashell", "sway", "i3", "niri", "rofi", "wofi", "fuzzel", "walker", "uwsm",
 ];
-const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "fish", "ksh", "nu"];
+pub(super) const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "fish", "ksh", "nu"];
 /// They look around as a part of their work.
 const BUSY: &[&str] = &["pacman", "apt", "apt-get", "dpkg", "dnf", "zypper", "makepkg"];
 
@@ -40,7 +40,7 @@ const LOADED: usize = 1024;
 /// Programs that started lately, as the kernel noted them.
 pub type Recent = VecDeque<(u64, Suspect)>;
 
-fn noted(recent: &Recent, pid: i32) -> Option<&Suspect> {
+pub(super) fn noted(recent: &Recent, pid: i32) -> Option<&Suspect> {
     recent.iter().rev().find(|r| r.1.pid == pid).map(|r| &r.1)
 }
 
@@ -69,7 +69,16 @@ fn terminal(pid: i32) -> bool {
 pub(super) fn typed_into(pid: i32, name: &str) -> bool {
     let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     let mut args = line.split(|b| *b == 0).skip(1).filter(|a| !a.is_empty());
-    SHELLS.contains(&name) && args.all(|a| a.starts_with(b"-") && a != b"-c") && terminal(pid)
+    // What it does before anybody types, as editors have it for their terminals.
+    const FIRST: [&[u8]; 4] = [b"--rcfile", b"--init-file", b"--init-command", b"-C"];
+    let mut only_options = true;
+    while let Some(a) = args.next() {
+        only_options &= a.starts_with(b"-") && a != b"-c";
+        if FIRST.contains(&a) {
+            args.next();
+        }
+    }
+    SHELLS.contains(&name) && only_options && terminal(pid)
 }
 
 fn over_ssh(chain: &[i32]) -> bool {
@@ -77,7 +86,7 @@ fn over_ssh(chain: &[i32]) -> bool {
 }
 
 /// The process that stands for the program that a chain belongs to.
-fn root_of(chain: &[i32], whole_login: bool) -> i32 {
+pub(super) fn root_of(chain: &[i32], whole_login: bool) -> i32 {
     let apart = |(i, pid): (usize, &i32)| {
         let name = programs::name(*pid);
         // Who comes in over SSH and looks around is one, with all that they type.
@@ -88,6 +97,11 @@ fn root_of(chain: &[i32], whole_login: bool) -> i32 {
         Some(at) => chain[at.saturating_sub(1)],
         None => chain.last().copied().unwrap_or(0),
     }
+}
+
+/// Whether a package manager is among these.
+fn is_packaging(chain: &[i32]) -> bool {
+    chain.iter().any(|p| BUSY.contains(&programs::name(*p).as_str()))
 }
 
 /// The program that opened a file. A process can start another one right after, to pass as that,
@@ -279,7 +293,7 @@ impl Reads {
         }
         let Some(kind) = kind else { return };
         // Package managers, and what they run to build the boot image, read the password hashes.
-        let packaging = || parents.iter().any(|p| BUSY.contains(&programs::name(*p).as_str()));
+        let packaging = || is_packaging(&parents);
         if secrets::is_usual(kind, &path, &o.comm) || kind == Kind::Hashes && packaging() {
             let Some(code) = foreign else { return };
             let text = format!("{path}, into which {code} was loaded, read {} ({file})", kind.what());

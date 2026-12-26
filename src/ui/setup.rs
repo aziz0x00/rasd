@@ -67,6 +67,8 @@ enum Page {
     Main,
     /// Who looks at alerts, with the marked one.
     Agents(usize),
+    /// Whether the agent in this row may act, with yes or no marked.
+    Defend(usize, bool),
     /// All that would run, from this line on.
     All(usize),
     /// What came of it.
@@ -465,6 +467,14 @@ impl Screen {
                 self.page = Page::Unapplied(i);
                 Some(Key::Enter)
             }
+            Page::Defend(n, yes) if i == usize::from(!yes) => {
+                self.page = Page::Defend(n, yes);
+                Some(Key::Enter)
+            }
+            Page::Defend(n, yes) => {
+                self.page = Page::Defend(n, !yes);
+                None
+            }
             Page::Agents(n) if n == i => Some(Key::Enter),
             Page::Agents(_) => {
                 (self.page, self.typing) = (Page::Agents(i), None);
@@ -511,7 +521,7 @@ impl Screen {
         let back = matches!(key, Key::Esc | Key::Backspace | Key::Char('q'));
         if key == Key::Ctrl('c') {
             // Asked once; a second time means it.
-            let asks = matches!(self.page, Page::Main | Page::Agents(_) | Page::All(_)) && self.is_dirty();
+            let asks = matches!(self.page, Page::Main | Page::Agents(_) | Page::Defend(..) | Page::All(_)) && self.is_dirty();
             if !asks {
                 return Next::End(false);
             }
@@ -545,12 +555,31 @@ impl Screen {
                 Key::Enter | Key::Char(' ') if self.offers.get(n).is_some_and(|o| o.own.is_some()) => {
                     self.typing = self.offers[n].own.clone().map(|line| (line, None));
                 }
+                Key::Enter | Key::Char(' ') if self.offers.get(n).is_some_and(|o| setup::names_agent(&o.work)) => {
+                    self.page = Page::Defend(n, true);
+                }
                 Key::Enter | Key::Char(' ') => {
                     self.offer = self.offers.get(n).filter(|o| !o.current).map(|_| n);
                     self.proposed = false;
                     self.page = Page::Main;
                 }
                 _ if back => self.page = Page::Main,
+                _ => {}
+            },
+            Page::Defend(n, yes) => match key {
+                _ if down || up || side || key == Key::Tab => self.page = Page::Defend(n, !yes),
+                Key::Enter | Key::Char(' ') => {
+                    let offer = &mut self.offers[n];
+                    let mut work = offer.work.clone();
+                    setup::defending(&mut work, yes);
+                    // The one that is set, with the same answer, is no change.
+                    offer.current &= work == offer.work;
+                    offer.work = work;
+                    self.offer = (!offer.current).then_some(n);
+                    (self.proposed, self.page) = (false, Page::Main);
+                }
+                Key::Esc | Key::Backspace => self.page = Page::Agents(n),
+                Key::Char('q') => self.page = Page::Main,
                 _ => {}
             },
             Page::All(from) => match key {
@@ -722,6 +751,11 @@ impl Screen {
                 self.main(&mut c);
                 c.fade();
                 self.agents(&mut c, n);
+            }
+            Page::Defend(n, yes) => {
+                self.main(&mut c);
+                c.fade();
+                self.may_defend(&mut c, n, yes);
             }
             Page::All(from) => self.all(&mut c, from),
             Page::Results => self.results(&mut c),
@@ -986,6 +1020,43 @@ impl Screen {
         }
         if from + ((c.h - 8).max(0) as usize) < lines.len() {
             c.put(2, c.h - 3, "more below", t.dim);
+        }
+    }
+
+    fn may_defend(&self, c: &mut Canvas, n: usize, yes: bool) {
+        let t = c.t;
+        let w = 60.min(c.w - 4);
+        let inner = w - 6;
+        let name = self.offers.get(n).map_or("", |o| &o.name);
+        let question = wrap(setup::DEFEND, inner);
+        let note = wrap("It never ends a program or deletes a file, and only you can undo what it did. Without this it only says what it would have done.", inner);
+        let h = (question.len() + note.len()) as i32 + 8;
+        let (x, y) = ((c.w - w) / 2, ((c.h - h) / 2).max(0));
+        for row in y..(y + h).min(c.h) {
+            c.put(x, row, &" ".repeat(w as usize), t.text);
+        }
+        c.fill(x, y, w, h, t.band);
+        c.bold(x + 3, y + 1, name, t.strong);
+        let mut row = y + 3;
+        for line in &question {
+            c.put(x + 3, row, line, t.text);
+            row += 1;
+        }
+        row += 1;
+        for (i, answer) in ["Yes, defend (suggested)", "No, only tell me"].iter().enumerate() {
+            let on = (i == 0) == yes;
+            if on {
+                c.fill(x + 1, row, w - 2, 1, t.pick);
+            }
+            c.put(x + 3, row, if on { "◉" } else { "○" }, if on { t.res[0] } else { t.faint });
+            if on { c.bold(x + 5, row, answer, t.strong) } else { c.put(x + 5, row, answer, t.text) };
+            c.hit(x + 1, row, w - 2, 1, Act::Setting(i));
+            row += 1;
+        }
+        row += 1;
+        for line in &note {
+            c.put(x + 3, row, line, t.dim);
+            row += 1;
         }
     }
 
@@ -1311,7 +1382,7 @@ impl Screen {
                 ("j k", "move", Key::Char('j')), ("space", "switch", Key::Char(' ')), ("c", "commands", Key::Char('c')), ("q", "leave", Key::Char('q')),
             ],
             Page::Agents(_) if self.typing.is_some() => &[("enter", "use it", Key::Enter), ("esc", "back", Key::Esc)],
-            Page::Agents(_) => &[("enter", "choose", Key::Enter), ("esc", "back", Key::Esc)],
+            Page::Agents(_) | Page::Defend(..) => &[("enter", "choose", Key::Enter), ("esc", "back", Key::Esc)],
             Page::All(_) => &[("j k", "move", Key::Char('j')), ("esc", "back", Key::Esc)],
             Page::Results if self.inside && self.scan.as_ref().is_some_and(|s| s.found.is_some()) => &[("j k", "why and fix", Key::Char('j')), ("enter", "back to Rasd", Key::Enter), ("b", "change", Key::Char('b'))],
             Page::Results if self.scan.as_ref().is_some_and(|s| s.found.is_some()) => &[("j k", "why and fix", Key::Char('j')), ("enter", "open Rasd", Key::Enter), ("b", "change", Key::Char('b')), ("q", "quit", Key::Char('q'))],
@@ -1426,7 +1497,8 @@ mod tests {
     }
 
     fn offer(name: &str, current: bool) -> Offer {
-        let work = vec![Work::Write("/etc/rasd/guard.conf".into(), format!("# A comment\nagent {name}\n"))];
+        let line = if name == "Nobody" { String::new() } else { format!("agent {name}\n") };
+        let work = vec![Work::Write("/etc/rasd/guard.conf".into(), format!("# A comment\n{line}"))];
         Offer { name: name.into(), current, nobody: name == "Nobody", own: None, work }
     }
 
@@ -1608,8 +1680,12 @@ mod tests {
         let shown = text(&s, (80, 24));
         assert!(shown.contains("write /etc/rasd/guard.conf") && shown.contains("agent Two") && !shown.contains("A comment"), "{shown}");
         s.press(Key::Enter);
+        // Whether it may act is asked then, and yes is marked.
+        assert_eq!(s.page, Page::Defend(1, true));
+        assert!(text(&s, (80, 24)).contains("Yes, defend (suggested)"));
+        s.press(Key::Enter);
         assert_eq!((s.page, s.changes()), (Page::Main, vec![(4, true)]));
-        assert_eq!(s.work_of(4, true), &offer("Two", false).work[..]);
+        assert!(matches!(&s.work_of(4, true)[0], Work::Write(_, t) if t.ends_with("agent Two\nmay-defend\n")));
         // Choosing who is set already changes nothing.
         s.press(Key::Enter);
         s.press(Key::Char('j'));
@@ -1667,7 +1743,7 @@ mod tests {
     #[test]
     fn fits_every_window() {
         let mut s = screen([Off, Off, Off, Off], "");
-        let pages = [Page::Main, Page::Agents(1), Page::All(0), Page::All(99), Page::Results, Page::Leave, Page::Unapplied(1)];
+        let pages = [Page::Main, Page::Agents(1), Page::Defend(1, true), Page::All(0), Page::All(99), Page::Results, Page::Leave, Page::Unapplied(1)];
         for page in pages {
             for pick in [None, Some(2), Some(4)] {
                 (s.page, s.pick) = (page, pick);

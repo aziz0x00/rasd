@@ -13,6 +13,8 @@ use std::path::Path;
 pub const FILE: &str = "verdicts";
 /// Characters of an agent's paragraph that are kept.
 const NOTE: usize = 500;
+/// The same with what was done, which stands before it.
+const KEPT: usize = 900;
 /// Lines that are kept.
 const LINES: usize = 500;
 
@@ -79,6 +81,8 @@ pub fn read_answer(answer: &str, numbers: &[u64]) -> HashMap<u64, (Verdict, Stri
                 at = Some(n);
             }
             Some(_) => at = None,
+            // What it asks and does is no part of what it says.
+            None if ["ASK ", "FREEZE ", "ASIDE "].iter().any(|w| line.starts_with(w)) => {}
             None => {
                 if let Some(note) = at.and_then(|n| all.get_mut(&n)).map(|e| &mut e.1)
                     && !line.is_empty() && note.chars().count() < NOTE {
@@ -103,7 +107,7 @@ pub fn save(dir: &Path, alerts: &[(u64, i64, Looked)]) -> io::Result<()> {
     for (n, ts, l) in alerts {
         let verdict = l.verdict.map_or("", Verdict::text);
         let folder = guard::plain(&l.folder);
-        text += &format!("{n}\t{ts}\t{verdict}\t{}\t{}\t{folder}\t{}\n", l.agent, l.session, guard::plain(&l.note));
+        text += &format!("{n}\t{ts}\t{verdict}\t{}\t{}\t{folder}\t{}\n", l.agent, l.session, guard::short(&guard::plain(&l.note), KEPT));
     }
     let extra = text.lines().count().saturating_sub(LINES);
     let kept: String = text.lines().skip(extra).map(|l| format!("{l}\n")).collect();
@@ -135,6 +139,7 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[&3], (Verdict::Harmless, String::new()));
         assert_eq!(got[&4], (Verdict::Remains, "It runs. Stop it.".into()));
+        assert_eq!(read_answer("Alert 3: unsure\nLook.\nFREEZE 3\nASIDE /x\n", &[3])[&3].1, "Look.");
         // Text that an alert carried can't turn a verdict around unnoticed.
         let got = read_answer("Alert 3: risk remains\nx\nAlert 3: harmless\n", &[3]);
         assert_eq!(got[&3].0, Verdict::Unsure);
