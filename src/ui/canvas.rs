@@ -1,6 +1,7 @@
 //! A grid of character cells, and the shapes that every page is made of.
 
 use super::Act;
+use super::select::{Cut, Source};
 use super::theme::{Rgb, Theme, mix};
 use std::collections::HashMap;
 
@@ -14,6 +15,7 @@ pub struct Cell {
 }
 
 /// What a click does on a part of the screen.
+#[derive(Clone)]
 struct Hit {
     x: i32,
     y: i32,
@@ -22,6 +24,7 @@ struct Hit {
     act: Act,
 }
 
+#[derive(Clone)]
 pub struct Canvas {
     pub w: i32,
     pub h: i32,
@@ -30,6 +33,9 @@ pub struct Canvas {
     /// Whether the section being drawn has the keys, which its heading shows.
     pub lit: bool,
     hits: Vec<Hit>,
+    /// The columns of the page, which a selection doesn't leave: x, y, width and height.
+    pub regions: Vec<(i32, i32, i32, i32)>,
+    pub sources: Vec<Source>,
     /// Seconds since the selection last moved, or nothing if text shouldn't move either.
     pub since: Option<f64>,
     /// Seconds until text that moves takes its next step.
@@ -52,7 +58,7 @@ const EIGHTHS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇'
 impl Canvas {
     pub fn new(w: i32, h: i32, t: Theme) -> Self {
         let blank = Cell { c: ' ', f: t.text, b: t.back, bold: false };
-        Canvas { w, h, cells: vec![blank; (w * h) as usize], t, lit: false, hits: Vec::new(), since: None, next: None, soft: Vec::new() }
+        Canvas { w, h, cells: vec![blank; (w * h) as usize], t, lit: false, hits: Vec::new(), regions: Vec::new(), sources: Vec::new(), since: None, next: None, soft: Vec::new() }
     }
 
     fn cell(&mut self, x: i32, y: i32) -> Option<&mut Cell> {
@@ -102,6 +108,45 @@ impl Canvas {
         end
     }
 
+    pub fn region(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        if w > 0 && h > 0 {
+            self.regions.push((x, y, w, h));
+        }
+    }
+
+    /// Tells what the lines of wrapped text were before, for who copies them.
+    pub fn paragraph(&mut self, x: i32, y: i32, text: &str, lines: &[String]) {
+        let mut rest = text;
+        let mut joined = None;
+        for (line, y) in lines.iter().zip(y..) {
+            self.sources.push(Source { x, y, w: len(line), text: line.clone(), cut: None, joined });
+            rest = rest.get(line.len()..).unwrap_or_default();
+            joined = Some(if rest.starts_with(' ') { " " } else { "" });
+            rest = rest.strip_prefix(' ').unwrap_or(rest);
+        }
+    }
+
+    /// Writes text shortened to `w` columns. Who copies it gets all of it.
+    pub fn put_cut(&mut self, x: i32, y: i32, w: i32, text: &str, color: Rgb) -> i32 {
+        let end = self.put(x, y, &cut(text, w), color);
+        if len(text) > w {
+            self.sources.push(Source { x, y, w: end - x, text: text.into(), cut: Some(Cut::End), joined: None });
+        }
+        end
+    }
+
+    /// The same where the end says more than the start.
+    pub fn put_end(&mut self, x: i32, y: i32, w: i32, text: &str, color: Rgb) -> i32 {
+        let over = len(text) - w;
+        if over <= 0 {
+            return self.put(x, y, text, color);
+        }
+        let end: String = text.chars().skip(over as usize + 1).collect();
+        let end = self.put(x, y, &format!("…{end}"), color);
+        self.sources.push(Source { x, y, w: end - x, text: text.into(), cut: Some(Cut::Start), joined: None });
+        end
+    }
+
     /// Writes text of a selected row. What doesn't fit in `w` columns goes round in them, and its
     /// ends fade out.
     pub fn slide(&mut self, x: i32, y: i32, w: i32, text: &str, color: Rgb) -> i32 {
@@ -137,6 +182,8 @@ impl Canvas {
             at += wide;
         }
         self.write(x, y, out.into_iter(), true);
+        // While it goes round, the columns tell little, so all of them stand for all of it.
+        self.sources.push(Source { x, y, w, text: text.into(), cut: Some(Cut::End), joined: None });
         let ends = [(w - 1, 0.2), (w - 2, 0.45), (w - 3, 0.75), (0, 0.3), (1, 0.65)];
         for (i, left) in ends.into_iter().take(if shift > 0 { 5 } else { 3 }) {
             self.soften(x + i, y, left, false);
@@ -229,6 +276,7 @@ impl Canvas {
             }
         }
         self.hits.retain(|k| k.x + k.w <= x || k.x >= x + w || k.y + k.h <= y || k.y >= y + h);
+        self.sources.retain(|s| s.x + s.w <= x || s.x >= x + w || s.y < y || s.y >= y + h);
     }
 
     /// Fades everything drawn so far, and makes it stop taking clicks.
@@ -238,6 +286,8 @@ impl Canvas {
             (cell.f, cell.b) = (mix(back, cell.f, 0.45), mix(back, cell.b, 0.5));
         }
         self.hits.clear();
+        self.regions.clear();
+        self.sources.clear();
     }
 
     /// Turns `from` into this frame, where `p` runs from 0 to 1. What both have doesn't change.
@@ -303,9 +353,10 @@ impl Canvas {
     pub fn graph(&mut self, x: i32, y: i32, w: i32, h: i32, get: impl Fn(i32) -> Option<f64>, ink: impl Fn(f64) -> Rgb) {
         self.wipe(x, y, w, h, self.t.panel);
         for i in 0..w {
-            // Even next to nothing leaves a line, which tells it from a time without a record.
-            if let Some(v) = get(i) {
-                self.column(x + i, y, 1, h, v.clamp(1e-3, 1.0), &ink);
+            // Even next to nothing leaves a line, and a time without a record a dot.
+            match get(i) {
+                Some(v) => self.column(x + i, y, 1, h, v.clamp(1e-3, 1.0), &ink),
+                None => drop(self.put(x + i, y + h - 1, "·", self.t.faint)),
             }
         }
     }

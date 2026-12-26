@@ -418,8 +418,8 @@ fn graph(ui: &Ui, c: &mut Canvas, a: Area, over: i32, m: Meter, heat: Option<f64
         let column = |ts: i64| (ts as f64 * a.w as f64 / TRAIL as f64).floor();
         let now = ui.live.trail.back().map_or(0, |r| r.0 + r.1 as i64 - 1);
         let mut second = |ts: i64, secs: u32, v: f64| {
-            // A gap from a time asleep is one long second, and says little about each of them.
-            (0..(secs as i64).min(5)).for_each(|s| add(column(now) - column(ts + s), 1.0, v));
+            // A look that came late covers all the seconds since the one before it.
+            (0..(secs as i64).min(TRAIL as i64)).for_each(|s| add(column(now) - column(ts + s), 1.0, v));
         };
         if m == Meter::Swap {
             ui.swap_trail().for_each(|(ts, secs, v)| second(ts, secs, v));

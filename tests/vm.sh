@@ -45,7 +45,7 @@ echo "exit \$?"
 poweroff -f
 INIT
 chmod +x "$root/init"
-(cd "$root" && find . | cpio -o -H newc --quiet) | gzip -1 >target/vm/initrd
+(cd "$root" && find . | cpio -o -H newc -R 0:0 --quiet) | gzip -1 >target/vm/initrd
 timeout 120 qemu-system-x86_64 -enable-kvm -m 512 -smp 2 -nographic -no-reboot -nic none \
     -kernel "$kernel" -initrd target/vm/initrd -append "console=ttyS0 quiet loglevel=3 panic=-1" </dev/null |
     tee target/vm/log | sed -n '/^running/,$p'

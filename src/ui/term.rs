@@ -4,6 +4,7 @@ use super::canvas::{Canvas, Cell, REST};
 use super::theme::{Palette, Rgb};
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -25,7 +26,10 @@ pub enum Key {
     Tab,
     BackTab,
     Backspace,
-    Click(i32, i32),
+    /// The left button went down, moved while down, and came up.
+    Press(i32, i32),
+    Drag(i32, i32),
+    Release(i32, i32),
     /// Lines down, or up when negative.
     Wheel(i32),
 }
@@ -33,8 +37,8 @@ pub enum Key {
 /// Also asks terminals that reorder lines with Arabic or Hebrew in them not to, because the numbers
 /// next to a name would change places. The last two ask, in the ways of xterm and of kitty, to tell
 /// Ctrl-I from Tab. A terminal that can't do so ignores them.
-const ENTER: &[u8] = b"\x1b[?1049h\x1b[8l\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[>4;2m\x1b[>1u";
-const LEAVE: &[u8] = b"\x1b[<u\x1b[>4;0m\x1b[8h\x1b[?1006l\x1b[?1000l\x1b[0m\x1b[?25h\x1b[?1049l";
+const ENTER: &[u8] = b"\x1b[?1049h\x1b[8l\x1b[?25l\x1b[?1002h\x1b[?1006h\x1b[>4;2m\x1b[>1u";
+const LEAVE: &[u8] = b"\x1b[<u\x1b[>4;0m\x1b[8h\x1b[?1006l\x1b[?1002l\x1b[0m\x1b[?25h\x1b[?1049l";
 /// How long an escape sequence may take to arrive in full. After that it was the Esc key.
 const ESC_WAIT: i32 = 30;
 /// Asks for the background, the text, and the colors 6, 4, 5, 3, 1 and 2. Every terminal answers the
@@ -245,6 +249,37 @@ impl Term {
         }
     }
 
+    /// Puts text on the clipboard. The terminal is asked to, which also works over SSH. Not all of
+    /// them do it, so on this computer the desktop is told too.
+    pub fn copy(&mut self, text: &str) -> io::Result<()> {
+        let mut out = io::stdout().lock();
+        write!(out, "\x1b]52;c;{}\x1b\\", base64(text.as_bytes()))?;
+        out.flush()?;
+        let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        let mut tools: Vec<&[&str]> = Vec::new();
+        if set("TMUX") {
+            tools.push(&["tmux", "load-buffer", "-w", "-"]);
+        }
+        if !set("SSH_CONNECTION") {
+            if set("WAYLAND_DISPLAY") {
+                tools.push(&["wl-copy"]);
+            } else if set("DISPLAY") {
+                tools.push(if found("xclip") { &["xclip", "-selection", "clipboard"] } else { &["xsel", "-ib"] });
+            }
+        }
+        for tool in tools {
+            let child = Command::new(tool[0]).args(&tool[1..]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+            // Without the tool, the terminal is all there is.
+            let Ok(mut child) = child else { continue };
+            if let Some(mut to) = child.stdin.take() {
+                let _ = to.write_all(text.as_bytes());
+            }
+            // Each leaves a part of itself behind to hold the text, and ends at once.
+            child.wait()?;
+        }
+        Ok(())
+    }
+
     /// Waits for keys, for as long as `wait` or until a signal arrives.
     pub fn read(&mut self, wait: Duration) -> io::Result<Vec<Key>> {
         let mut keys = Vec::new();
@@ -448,7 +483,7 @@ fn escape(b: &[u8]) -> Option<(Option<Key>, usize)> {
                     "6" => Some(Key::PageDown),
                     _ => None,
                 },
-                (b'M', _) => args.strip_prefix('<').and_then(mouse),
+                (b'M' | b'm', _) => args.strip_prefix('<').and_then(|args| mouse(args, b[end] == b'M')),
                 (c, _) => plain(c),
             };
             Some((key, end + 1))
@@ -494,15 +529,33 @@ fn typed(code: u32, held: u32) -> Option<Key> {
     }
 }
 
-fn mouse(args: &str) -> Option<Key> {
+fn mouse(args: &str, down: bool) -> Option<Key> {
     let mut n = args.split(';').map(|v| v.parse::<i32>().ok());
     let (button, x, y) = (n.next()??, n.next()??, n.next()??);
     match button {
-        0 => Some(Key::Click(x - 1, y - 1)),
+        0 if down => Some(Key::Press(x - 1, y - 1)),
+        0 => Some(Key::Release(x - 1, y - 1)),
+        32 => Some(Key::Drag(x - 1, y - 1)),
         64 => Some(Key::Wheel(-1)),
         65 => Some(Key::Wheel(1)),
         _ => None,
     }
+}
+
+fn found(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
+fn base64(data: &[u8]) -> String {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for part in data.chunks(3) {
+        let bits = (0..3).fold(0, |bits, i| bits << 8 | u32::from(*part.get(i).unwrap_or(&0)));
+        for i in 0..4 {
+            out.push(if i <= part.len() { DIGITS[(bits >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
 }
 
 /// The closest of the 256 standard colors.
@@ -531,11 +584,10 @@ mod tests {
             parse(&mut buf, &mut keys);
             (keys, buf)
         };
-        let (keys, left) = read("jé\x1b[A\x1bOB\x1b[5~\x1b[Z\x04\r\x1b[<0;3;4M\x1b[<0;3;4m\x1b[<65;1;1M".as_bytes());
-        let click = Key::Click(2, 3);
+        let (keys, left) = read("jé\x1b[A\x1bOB\x1b[5~\x1b[Z\x04\r\x1b[<0;3;4M\x1b[<32;5;4M\x1b[<0;5;4m\x1b[<65;1;1M".as_bytes());
         assert_eq!(keys, [
             Key::Char('j'), Key::Char('é'), Key::Up, Key::Down, Key::PageUp, Key::BackTab,
-            Key::Ctrl('d'), Key::Enter, click, Key::Wheel(1),
+            Key::Ctrl('d'), Key::Enter, Key::Press(2, 3), Key::Drag(4, 3), Key::Release(4, 3), Key::Wheel(1),
         ]);
         assert!(left.is_empty());
         for part in [&b"\x1b"[..], b"\x1b[", b"\x1b[1;", b"\xc3"] {
@@ -566,6 +618,13 @@ mod tests {
         let (mut buf, mut keys) = (b"\x1b]4;1;rgb:e0/6c/75\x1b\\q".to_vec(), Vec::new());
         parse(&mut buf, &mut keys);
         assert_eq!(keys, [Key::Char('q')]);
+    }
+
+    #[test]
+    fn writes_base64() {
+        for (text, as_64) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foobar", "Zm9vYmFy")] {
+            assert_eq!(base64(text.as_bytes()), as_64);
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
@@ -111,6 +112,51 @@ impl Choice {
             }
         }
         choice
+    }
+
+    /// A command of your own, from a program and its arguments. It is kept as words, and no shell
+    /// runs it.
+    pub fn own(words: &[&str], home: &str) -> Result<Choice, String> {
+        let Some((program, args)) = words.split_first() else { return Err("Type a program".into()) };
+        if words.iter().any(|w| w.chars().any(|c| c.is_whitespace() || "\"'".contains(c)) || ["|", "||", "&&", ";", ">", "<"].contains(w)) {
+            return Err("No shell runs it, and quotes and spaces can't be kept. Put those in a script".into());
+        }
+        let path = match program.strip_prefix("~/") {
+            Some(rest) => Path::new(home).join(rest),
+            None if program.contains('/') => std::path::absolute(program).map_err(|e| e.to_string())?,
+            None => find(program).ok_or_else(|| format!("{program} isn't installed"))?,
+        };
+        if !fs::metadata(&path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
+            return Err(format!("{} isn't a program that can be run", path.display()));
+        }
+        let mut command = vec![path.display().to_string()];
+        command.extend(args.iter().map(|a| a.to_string()));
+        if command[0].contains(char::is_whitespace) {
+            return Err("A path with spaces can't be kept".into());
+        }
+        Ok(Choice::Command(command))
+    }
+
+    /// The files that a command of your own is made of: its program, and arguments that name a file,
+    /// such as the script that an interpreter gets.
+    pub fn files(&self) -> Vec<PathBuf> {
+        let Choice::Command(words) = self else { return Vec::new() };
+        let file = |(i, w): (usize, &String)| (w.starts_with('/') && (i == 0 || Path::new(w).is_file())).then(|| PathBuf::from(w));
+        words.iter().enumerate().filter_map(file).take(4).collect()
+    }
+
+    /// Whether someone other than root could change what a command of your own does.
+    pub fn changeable(&self) -> bool {
+        self.files().iter().any(|f| !crate::guard::programs::only_root_writes(f))
+    }
+
+    /// What answers, in a word: an agent's id, or the name of your program.
+    pub fn name(&self) -> String {
+        match self {
+            Choice::Nothing => String::new(),
+            Choice::Agent { agent, .. } => agent.name.into(),
+            Choice::Command(words) => words.first().and_then(|p| Path::new(p).file_name()).map_or_else(String::new, |n| crate::guard::plain(&n.to_string_lossy())),
+        }
     }
 
     /// What is set on this computer.
@@ -366,6 +412,24 @@ mod tests {
                 let again = all(&talk(known(name).unwrap(), Path::new("/x"), "s1"));
                 assert!(again.iter().any(|w| w.contains(limit)), "{name}: {again:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_command_of_your_own_is_checked() {
+        let own = |line: &str| Choice::own(&line.split_whitespace().collect::<Vec<_>>(), "/h");
+        assert!(matches!(own("/bin/sh -e"), Ok(Choice::Command(c)) if c == ["/bin/sh", "-e"]));
+        assert!(matches!(own("sh"), Ok(Choice::Command(c)) if c[0].starts_with('/')));
+        // A script that an interpreter gets is part of it, and what only root writes is safe.
+        let script = own("/bin/sh /etc/hostname -x /tmp").unwrap();
+        assert_eq!(script.files(), [Path::new("/bin/sh"), Path::new("/etc/hostname")]);
+        assert!(!own("/bin/sh").unwrap().changeable());
+        let mine = std::env::temp_dir().join(format!("rasd-mine-{}", std::process::id()));
+        fs::write(&mine, "").unwrap();
+        assert!(Choice::Command(vec!["/bin/sh".into(), mine.display().to_string()]).changeable());
+        let _ = fs::remove_file(mine);
+        for bad in ["", "/no/such", "/etc/passwd", "sh -c 'x'", "sh | cat", "no-such-program-here"] {
+            assert!(own(bad).is_err(), "{bad}");
         }
     }
 

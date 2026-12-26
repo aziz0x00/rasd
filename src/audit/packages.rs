@@ -1,6 +1,7 @@
 //! What packages say about their files: who owns one, and how it should look.
 
 use crate::guard::startup::{Owned, hash, owner};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
@@ -239,7 +240,7 @@ impl Packages {
 
     /// Whether these lists can tell where a file is from.
     pub fn cover(&self, path: &Path) -> bool {
-        self.all || !self.known || matters(&path.to_string_lossy())
+        self.all || !self.known || matters(&self.listed(path))
     }
 
     /// Programs and libraries that dpkg says were changed. `None` without dpkg.
@@ -255,8 +256,20 @@ impl Packages {
         self.known
     }
 
+    /// The name a path goes by in the lists. A folder on the way can be a link, as `/lib`, `/sbin`
+    /// or `/usr/lib64` often are, while packages list what it leads to. The file itself isn't
+    /// followed: a link to a packaged file is not that file.
+    fn listed<'a>(&self, path: &'a Path) -> Cow<'a, str> {
+        let as_given = path.to_string_lossy();
+        if self.files.contains_key(&*as_given) {
+            return as_given;
+        }
+        let real = path.parent().and_then(|dir| fs::canonicalize(dir).ok()).zip(path.file_name());
+        real.map_or(as_given, |(dir, name)| dir.join(name).to_string_lossy().into_owned().into())
+    }
+
     pub fn origin(&self, path: &Path) -> Origin<'_> {
-        match self.files.get(&*path.to_string_lossy()) {
+        match self.files.get(&*self.listed(path)) {
             Some(w) => Origin::Package(&self.names[w.package].0, w),
             None if self.known => Origin::Nobody,
             None => Origin::Unknown,
@@ -287,7 +300,7 @@ impl Packages {
     pub fn same(&self, w: &Wanted, path: &Path) -> Option<bool> {
         let mut file = File::open(path).ok()?;
         if w.mode.is_none() {
-            return Some(!self.changed.contains_key(&*path.to_string_lossy()));
+            return Some(!self.changed.contains_key(&*self.listed(path)));
         }
         if w.sum.is_empty() {
             return None;
@@ -352,6 +365,23 @@ mod tests {
         assert!(matches!(p.origin(Path::new("/usr/bin/sudo")), Origin::Package("sudo", w) if w.mode == Some(0o4111) && w.uid == 0));
         assert!(matches!(p.origin(Path::new("/etc/polkit-1/x")), Origin::Package("polkit", w) if w.uid == 114));
         assert!(matches!(p.origin(Path::new("/usr/lib/sudo")), Origin::Nobody));
+    }
+
+    #[test]
+    fn finds_files_behind_linked_folders() {
+        let dir = std::env::temp_dir().join(format!("rasd-listed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("lib")).unwrap();
+        fs::write(dir.join("lib/pam_a.so"), "a").unwrap();
+        std::os::unix::fs::symlink("lib", dir.join("lib64")).unwrap();
+        std::os::unix::fs::symlink("pam_a.so", dir.join("lib/pam_b.so")).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
+        let p = Packages::for_test(&["pam"], &format!("#mtree\n.{}/lib/pam_a.so size=1 sha256digest=a\n", dir.display()));
+        assert!(matches!(p.origin(&dir.join("lib64/pam_a.so")), Origin::Package("pam", _)));
+        // A link to a packaged file, or a file of one's own, still comes from nobody.
+        assert!(matches!(p.origin(&dir.join("lib/pam_b.so")), Origin::Nobody));
+        assert!(matches!(p.origin(&dir.join("lib64/pam_c.so")), Origin::Nobody));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -30,7 +30,7 @@ sudo cp contrib/rasd-setup@.service /etc/systemd/system/
 sudo systemctl enable --now rasd-setup@$USER
 
 # Or, in place of the recorder above, one that only root can stop or replace. Again after each update.
-sudo install -m 755 ~/.cargo/bin/rasd-recorder ~/.cargo/bin/rasd /usr/local/bin/
+sudo install -Dm755 -t /usr/local/lib/rasd ~/.cargo/bin/rasd-recorder ~/.cargo/bin/rasd
 sudo cp contrib/rasd-guard@.service /etc/systemd/system/
 systemctl --user disable --now rasd-recorder
 sudo systemctl enable --now rasd-guard@$USER
@@ -63,7 +63,7 @@ systemctl --user disable --now rasd-recorder
 rm ~/.config/systemd/user/rasd-recorder.service
 rasd bait off
 sudo systemctl disable --now rasd-guard@$USER rasd-setup@$USER rasd-vet    # what you turned on
-sudo rm -f /etc/systemd/system/rasd-guard@.service /usr/local/bin/rasd-recorder /usr/local/bin/rasd
+sudo rm -rf /etc/systemd/system/rasd-guard@.service /usr/local/lib/rasd
 sudo rm -f /etc/systemd/system/rasd-vet.service /usr/local/bin/rasd-vet /etc/systemd/system/rasd-setup@.service /usr/local/bin/rasd-setup /etc/polkit-1/rules.d/49-rasd.rules
 cargo uninstall rasd                             # or: rm ~/.local/bin/rasd{,-recorder,-setup,-vet}
 ```

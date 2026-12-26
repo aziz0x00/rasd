@@ -12,6 +12,7 @@ mod filter;
 mod inside;
 mod outside;
 mod pages;
+mod select;
 mod setup;
 mod shell;
 mod tasks;
@@ -268,6 +269,8 @@ struct Ui {
     history: History,
     config: Config,
     config_path: Option<PathBuf>,
+    /// Whether the guard that runs as a service is older than this.
+    guard_old: bool,
     theme: Theme,
     /// The colors of the terminal, if it told them.
     own: Option<theme::Palette>,
@@ -423,6 +426,7 @@ fn show(store: Store) -> io::Result<()> {
     let mut term = Term::open()?;
     let live = Live::start(&store);
     let mut ui = Ui::new(live, History::open(store), config, time::now());
+    ui.guard_old = crate::setup::guard_is_old();
     ui.config_path = config_path;
     ui.alerts.refresh(ui.history.store.dir(), ui.clock);
     if let Some(wrong) = wrong {
@@ -436,6 +440,7 @@ fn show(store: Store) -> io::Result<()> {
     let mut trim = next + TRIM;
     let mut brand = brand::Brand::new(next, ui.clock as u64);
     let mut fade: Option<(Instant, Vec<canvas::Cell>)> = None;
+    let mut select = select::Select::default();
     while !ui.quit && !term.stopped() {
         if !ui.live.is_ready()? {
             next = Instant::now() + SOON;
@@ -470,17 +475,20 @@ fn show(store: Store) -> io::Result<()> {
             let left = 1.0 - (start.elapsed() + FRAME).as_secs_f64() / FADE.as_secs_f64();
             canvas.blend(from, 1.0 - left.max(0.0).powi(2));
         }
-        term.draw(&canvas)?;
+        let held = select.frame(ui.size);
+        term.draw(held.as_ref().unwrap_or(&canvas))?;
         let busy = ui.history.work(SLICE);
         let wait = if busy { Duration::ZERO } else { next.saturating_duration_since(Instant::now()) };
         let wait = if fade.is_some() { wait.min(FRAME) } else { wait };
         let wait = moving.map_or(wait, |frame| wait.min(frame));
         // Text that moves takes its next step.
         let wait = canvas.next.map_or(wait, |next| wait.min(Duration::from_secs_f64(next + 0.002)));
+        let wait = select.wait(wait);
         if std::mem::take(&mut ui.setting_up) {
             match crate::setup::Place::find() {
                 Ok(place) => {
                     setup::show(&mut term, place, ui.theme, &mut ui.config, true)?;
+                    ui.guard_old = crate::setup::guard_is_old();
                     ui.history.look_again();
                 }
                 Err(why) => ui.say(&why),
@@ -492,18 +500,30 @@ fn show(store: Store) -> io::Result<()> {
         }
         let mut canvas = Some(canvas);
         for key in term.read(wait)? {
-            match key {
-                Key::Ctrl('z') => term.suspend()?,
-                Key::Ctrl('l') => term.forget(),
-                Key::Click(x, y) => {
+            let key = match select.take(key, &mut canvas) {
+                select::Mouse::Nothing => continue,
+                select::Mouse::Copy(text) => {
+                    term.copy(&text)?;
+                    let n = text.chars().count();
+                    ui.say(&format!("Copied {n} character{}", if n == 1 { "" } else { "s" }));
+                    continue;
+                }
+                select::Mouse::Click(x, y, frame) => {
                     // After one click, the picture is out of date until it is drawn again.
-                    if let Some(act) = canvas.take().and_then(|c| c.into_hit(x, y)) {
+                    canvas = None;
+                    if let Some(act) = frame.into_hit(x, y) {
                         ui.jump(|ui| ui.act(act));
                         ui.prepare();
                     } else if ui.mode != Mode::Page && ui.mode != Mode::Filter {
                         ui.mode = Mode::Page;
                     }
+                    continue;
                 }
+                select::Mouse::Key(key) => key,
+            };
+            match key {
+                Key::Ctrl('z') => term.suspend()?,
+                Key::Ctrl('l') => term.forget(),
                 key => {
                     ui.press(key);
                     // Later keys may depend on the list that this one changed.
@@ -525,6 +545,7 @@ impl Ui {
             own: None,
             config,
             config_path: None,
+            guard_old: false,
             clock,
             past: None,
             range: DAYS,
@@ -1718,7 +1739,6 @@ impl Ui {
             Mode::Filter | Mode::Go => self.typing_key(key),
             Mode::Help if down => self.pick = (self.pick + 1).min(pages::help_hidden(self.size)),
             Mode::Help if up => self.pick = self.pick.saturating_sub(1),
-            Mode::Help if matches!(key, Key::Click(..)) => {}
             Mode::Help => self.mode = Mode::Page,
             Mode::Nice => match key {
                 _ if up || down => {
@@ -2577,6 +2597,11 @@ mod tests {
         let page = text(&mut ui);
         assert_eq!(ui.process(), Some(kid));
         assert!(page.contains("Tree") && page.contains("Environment") && page.contains(&me.to_string()), "{page}");
+        // The child runs in the same cgroup, whose unit is at the end of the path, cut or not.
+        let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        let unit: String = cgroup.trim_end().chars().rev().take(20).collect();
+        let unit: String = unit.chars().rev().collect();
+        assert!(page.lines().any(|l| l.contains("cgroup ") && l.trim_end().ends_with(&unit)), "{page}");
         // Values stay hidden until someone asks, and again as soon as the line changes.
         // Tab goes to the other half and back, and h and l go around within it.
         ui.press(Key::Tab);
@@ -3164,6 +3189,8 @@ mod tests {
             }
             let canvas = pages::draw(&ui);
             assert_eq!(canvas.cells.len() as i32, ui.size.0 * ui.size.1);
+            let mut point = || (random(ui.size.0 as usize) as i32, random(ui.size.1 as usize) as i32);
+            canvas.selected(point(), point());
             if random(4) == 0 {
                 let (x, y) = (random(ui.size.0 as usize) as i32, random(ui.size.1 as usize) as i32);
                 if let Some(act) = canvas.into_hit(x, y) {

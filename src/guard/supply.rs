@@ -1040,6 +1040,19 @@ fn gem_arrived(g: &mut Guard, dir: &Path, name: &str) {
     }
 }
 
+/// What a Python package runs as it is built, in the folder that a process works in.
+pub fn python_build(g: &mut Guard, pid: i32) {
+    let Ok(dir) = fs::read_link(format!("/proc/{pid}/cwd")) else { return };
+    let Some(text) = read(&dir.join("setup.py"), MAX_FILE) else { return };
+    let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let mut why = signs(&text);
+    why.extend(runs_download(&text));
+    for w in why {
+        // It is unpacked under another name each time.
+        g.report(PACKAGES, &format!("setup.py {} {w}", mark(&text)), format!("Python package {name}: its setup.py {w}"));
+    }
+}
+
 #[derive(Default)]
 struct Extension {
     id: String,

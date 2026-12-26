@@ -14,7 +14,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::SystemTime;
 
 /// Seconds that alerts are gathered before the command runs, as one attack often raises several.
@@ -160,7 +160,7 @@ impl Teller {
                 Ok(None) => return,
                 Ok(status) => {
                     if let Some(run) = self.child.take() {
-                        self.ended(&run, status.is_some_and(|s| s.success()));
+                        self.ended(&run, status);
                     }
                 }
                 Err(_) => self.child = None,
@@ -214,54 +214,52 @@ impl Teller {
     fn run(&self, numbers: Vec<u64>, now: f64) -> io::Result<Run> {
         // A file rather than a pipe, so that a command that never reads it holds nothing up.
         let input = self.dir.join("guard/told");
-        let text = match self.choice {
-            Choice::Agent { .. } => told(&self.dir, &numbers)?,
-            _ => report(&self.dir, &numbers)?,
-        };
-        guard::write_private(&input, &text)?;
+        guard::write_private(&input, &told(&self.dir, &numbers)?)?;
         let Some((mut command, session)) = self.choice.command(&numbers, &self.dir.join("guard")) else {
             return Err(io::Error::other("nothing is chosen"));
         };
         command.stdin(fs::File::open(input)?).process_group(0);
-        let mut from = 0;
-        // What an agent answers is kept. What a program of your own says goes to the journal.
-        if let Choice::Agent { agent, .. } = &self.choice {
-            let path = self.dir.join(ANSWERS);
-            if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_ANSWERS) {
-                fs::rename(&path, self.dir.join(format!("{ANSWERS}.old")))?;
-            }
-            let mut file = OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
-            let list: Vec<String> = numbers.iter().map(u64::to_string).collect();
-            io::Write::write_all(&mut file, format!("\n== {}, {}, alert {}\n", time::format(time::now()), agent.name, list.join(", ")).as_bytes())?;
-            from = file.metadata()?.len();
-            command.stdout(file);
-            // Codex says there which session it made.
-            if session.is_empty() && agent.id == "codex" {
-                command.stderr(fs::File::create(self.dir.join(SAID))?);
-            }
+        // What is answered is kept, and read for verdicts.
+        let path = self.dir.join(ANSWERS);
+        if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_ANSWERS) {
+            fs::rename(&path, self.dir.join(format!("{ANSWERS}.old")))?;
+        }
+        let mut file = OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
+        let list: Vec<String> = numbers.iter().map(u64::to_string).collect();
+        io::Write::write_all(&mut file, format!("\n== {}, {}, alert {}\n", time::format(time::now()), self.choice.name(), list.join(", ")).as_bytes())?;
+        let from = file.metadata()?.len();
+        command.stdout(file);
+        // Codex says there which session it made.
+        if session.is_empty() && matches!(&self.choice, Choice::Agent { agent, .. } if agent.id == "codex") {
+            command.stderr(fs::File::create(self.dir.join(SAID))?);
         }
         Ok(Run { child: command.spawn()?, began: now, numbers, session, from })
     }
 
     /// Keeps what an agent decided, and says it on the desktop.
-    fn ended(&self, run: &Run, well: bool) {
+    fn ended(&self, run: &Run, status: Option<ExitStatus>) {
         let said = fs::read_to_string(self.dir.join(SAID)).unwrap_or_default();
         let _ = fs::remove_file(self.dir.join(SAID));
-        if !well {
-            say(&format!("passing on alerts failed. {}", said.lines().last().unwrap_or_default()));
+        if !status.is_some_and(|s| s.success()) {
+            let how = status.map_or_else(String::new, |s| s.to_string());
+            say(&format!("passing on alerts failed: {how}. {}", said.lines().last().unwrap_or_default()));
             return;
         }
-        let Choice::Agent { agent, session, .. } = &self.choice else { return };
         let mut answer = Vec::new();
         if let Ok(mut file) = fs::File::open(self.dir.join(ANSWERS)) {
-            let _ = file.seek(SeekFrom::Start(run.from)).and_then(|_| file.read_to_end(&mut answer));
+            let _ = file.seek(SeekFrom::Start(run.from)).and_then(|_| file.take(MAX_ANSWERS).read_to_end(&mut answer));
         }
         let mut decided = verdict::read_answer(&String::from_utf8_lossy(&answer), &run.numbers);
+        // A program of yours has no session, and need not say anything.
+        let (by, session, own) = match &self.choice {
+            Choice::Agent { agent, session, .. } => (agent.id.to_string(), session.clone(), false),
+            _ => (self.choice.name(), None, true),
+        };
         let session_id = match run.session.is_empty() {
             true => agent::said_session(&said).unwrap_or_default(),
             false => run.session.clone(),
         };
-        let folder = session.as_ref().map_or_else(|| agent::desk(&self.dir.join("guard")), |s| s.folder.clone());
+        let folder = session.map_or_else(|| agent::desk(&self.dir.join("guard")), |s| s.folder);
         let folder = folder.display().to_string();
         let all = guard::numbered(&self.dir).unwrap_or_default();
         let looked: Vec<(u64, i64, Looked)> = run
@@ -270,14 +268,19 @@ impl Teller {
             .filter_map(|n| {
                 let ts = all.iter().find(|a| a.0 == *n)?.1.ts;
                 let (verdict, note) = decided.remove(n).map_or((None, String::new()), |d| (Some(d.0), d.1));
-                let (agent, session, folder) = (agent.id.into(), session_id.clone(), folder.clone());
+                if own && verdict.is_none() {
+                    return None;
+                }
+                let (agent, session, folder) = (by.clone(), session_id.clone(), folder.clone());
                 Some((*n, ts, Looked { verdict, agent, session, folder, note }))
             })
             .collect();
         if let Err(e) = verdict::save(&self.dir, &looked) {
-            say(&format!("can't keep what {} said: {e}", agent.name));
+            say(&format!("can't keep what {by} said: {e}"));
         }
-        answered(&looked);
+        if !looked.is_empty() {
+            answered(&looked);
+        }
     }
 }
 
@@ -367,6 +370,27 @@ mod tests {
         let got = verdict::all(&dir);
         let l = got.values().next().unwrap();
         assert_eq!((l.verdict, &*l.session, &*l.note), (Some(Verdict::Remains), "s-1", "Stop it."));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A program of your own gets the alert, may answer with verdicts, and need not.
+    #[test]
+    fn a_program_of_your_own_may_decide() {
+        let dir = std::env::temp_dir().join(format!("rasd-own-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = "cat >/dev/null; echo \"Alert $1: harmless\"; echo other words";
+        let command = ["/bin/sh", "-c", script, "mine"].map(String::from).to_vec();
+        let mut t = Teller::with(&dir, Choice::Command(command));
+        add(&dir, "one");
+        add(&dir, "two");
+        t.look(100.0);
+        t.look(100.0 + SETTLE);
+        wait(&mut t);
+        t.look(100.0 + SETTLE + 1.0);
+        let got = verdict::all(&dir);
+        let l = got.values().next().unwrap();
+        assert_eq!((got.len(), l.verdict, &*l.agent, &*l.session), (1, Some(Verdict::Harmless), "sh", ""));
         let _ = fs::remove_dir_all(&dir);
     }
 }

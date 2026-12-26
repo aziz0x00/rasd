@@ -61,6 +61,8 @@ pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
     if a.w >= 96 {
         let right;
         (left, right) = a.split(a.w - 68);
+        c.region(left.x, left.y, left.w, left.tall());
+        c.region(right.x, right.y, right.w, right.tall());
         parts(ui, c, right, k);
     }
     c.lit = ui.focus == 1;

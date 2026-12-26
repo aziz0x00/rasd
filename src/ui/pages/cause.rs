@@ -25,7 +25,7 @@ pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
     for (name, value, color) in facts {
         if let Some(value) = value.filter(|_| a.tall() > 0) {
             c.put(a.x, a.y, name, t.dim);
-            c.put(a.x + 13, a.y, &cut(&value, a.w - 13), color);
+            c.put_cut(a.x + 13, a.y, a.w - 13, &value, color);
             a = a.down(1);
         }
     }
@@ -63,7 +63,7 @@ pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
             _ if l.kin => t.name,
             _ => t.text,
         };
-        let end = if on { c.slide(x, y, room, &l.text, if l.go.is_none() { t.text } else { color }) } else { c.put(x, y, &cut(&l.text, room), color) };
+        let end = if on { c.slide(x, y, room, &l.text, if l.go.is_none() { t.text } else { color }) } else { c.put_cut(x, y, room, &l.text, color) };
         c.put(end + 2, y, l.note, t.faint);
     }
     edges(c, a, height, from, at);

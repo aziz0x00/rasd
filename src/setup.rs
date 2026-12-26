@@ -28,6 +28,10 @@ const RULES_SERVICE: &str = include_str!("../contrib/rasd-firewall@.service");
 const RULES_TIMER: &str = include_str!("../contrib/rasd-firewall@.timer");
 /// Where the copies that belong to root are put. They are never taken as the newest.
 const ROOTS_BIN: &str = "/usr/local/bin";
+const STEADY_UNIT: &str = "/etc/systemd/system/rasd-guard@.service";
+/// Where the guard that is hard to stop has its programs. It is not on the path, so that `rasd` is
+/// always the person's own, which updates reach.
+const STEADY_BIN: &str = "/usr/local/lib/rasd";
 const VET: &str = include_str!("../contrib/rasd-vet.service");
 const NAMES: &str = include_str!("../contrib/49-rasd.rules");
 const RULE: &str = "/etc/polkit-1/rules.d/49-rasd.rules";
@@ -37,6 +41,8 @@ const RESOLVED: &str = "/run/systemd/resolve/io.systemd.Resolve.Monitor";
 pub enum State {
     On,
     Off,
+    /// On, but from an older version of Rasd. Turning it on again brings it up to date.
+    Old,
     /// On, and nothing that can be changed here.
     Fixed(String),
     /// Can't be had on this computer, and why.
@@ -55,6 +61,15 @@ pub enum Work {
 impl Work {
     fn run(command: &[&str]) -> Work {
         Work::Run(command.iter().map(|s| s.to_string()).collect())
+    }
+
+    /// What it does, line by line, with what a file gets. Comments are left out of files.
+    pub fn lines(&self) -> (String, Vec<String>) {
+        let inside = match self {
+            Work::Write(_, text) => text.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with(['#', '/'])).map(String::from).collect(),
+            _ => Vec::new(),
+        };
+        (self.text(), inside)
     }
 
     /// How it is shown to people.
@@ -163,11 +178,11 @@ pub struct Part {
 
 impl Part {
     pub fn is_on(&self) -> bool {
-        matches!(self.state, State::On | State::Fixed(_))
+        matches!(self.state, State::On | State::Old | State::Fixed(_))
     }
 
     pub fn can_change(&self) -> bool {
-        matches!(self.state, State::On | State::Off)
+        matches!(self.state, State::On | State::Old | State::Off)
     }
 
     pub fn work(&self, on: bool) -> &[Work] {
@@ -197,6 +212,14 @@ fn source(here: &Path, home: &Path) -> PathBuf {
     let complete = |d: &PathBuf| PROGRAMS.iter().all(|p| d.join(p).is_file());
     let changed = |d: &PathBuf| fs::metadata(d.join("rasd")).and_then(|m| m.modified()).ok();
     [".cargo/bin", ".local/bin"].map(|d| home.join(d)).into_iter().filter(complete).max_by_key(changed).unwrap_or_else(|| here.into())
+}
+
+/// Whether the guard that is hard to stop runs another version than this one.
+pub fn guard_is_old() -> bool {
+    let unit = fs::read_to_string(STEADY_UNIT).unwrap_or_default();
+    let theirs = unit.lines().find_map(|l| l.strip_prefix("ExecStart="));
+    let mine = env::current_exe().ok().map(|p| p.with_file_name("rasd-recorder"));
+    mine.zip(theirs).is_some_and(|(a, b)| fs::read(a).ok().zip(fs::read(b).ok()).is_some_and(|(a, b)| a != b))
 }
 
 /// Copies a program that root is to run, unless it is that very file already.
@@ -255,6 +278,10 @@ impl Place {
         let here = source(runs, &home);
         let bin = if here != runs || on_path(&here) { here.clone() } else { home.join(".local/bin") };
         Ok(Place { home, user, here, bin })
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
     }
 
     /// What to type so that the shell finds the programs, if it doesn't yet.
@@ -317,6 +344,7 @@ impl Place {
                 state: match missing {
                     _ if self.here == self.bin || PROGRAMS.iter().all(|p| self.is_same(p)) => State::Fixed(format!("Installed in {}", self.bin.display())),
                     Some(name) => State::Missing(format!("{name} isn't next to rasd in {}", self.here.display())),
+                    None if self.is_installed() => State::Old,
                     None => State::Off,
                 },
                 on,
@@ -400,7 +428,7 @@ impl Place {
             let on = counters.is_on();
             let other = !on && counters.is_for_another();
             // An older version's part in the kernel tells less.
-            let old = on && (!opens::sees_writes(Path::new(kernel::DIR)) || !current);
+            let old = on && (!opens::sees_all(Path::new(kernel::DIR)) || !current);
             Part {
                 id: "network",
                 name: "Network per app",
@@ -416,6 +444,7 @@ impl Place {
                 usual: true,
                 state: match () {
                     _ if on && !old => State::On,
+                    _ if old => State::Old,
                     _ if other => State::Missing("It counts for another user of this computer".into()),
                     _ if !systemd => without_systemd(),
                     _ if !Path::new("/sys/kernel/btf/vmlinux").exists() => State::Missing("This kernel has no BTF, which it needs".into()),
@@ -453,6 +482,7 @@ impl Place {
                 state: match () {
                     _ if !systemd => without_systemd(),
                     _ if timed && current => State::On,
+                    _ if timed => State::Old,
                     _ => State::Off,
                 },
                 on: copy_for_root(&bin("rasd-setup"), helper).into_iter().chain([
@@ -471,11 +501,15 @@ impl Place {
         };
 
         let steady = {
-            let unit = "/etc/systemd/system/rasd-guard@.service";
+            let unit = STEADY_UNIT;
             let service = format!("rasd-guard@{}", self.user);
-            let [recorder, rasd] = ["/usr/local/bin/rasd-recorder", "/usr/local/bin/rasd"];
+            let [recorder, rasd] = ["rasd-recorder", "rasd"].map(|p| format!("{STEADY_BIN}/{p}"));
+            // Where older versions put them, on the path, where they hid the newer `rasd`. They stay
+            // if that is where the person's own programs are.
+            let before: Vec<String> = ["rasd-recorder", "rasd"].map(|p| format!("{ROOTS_BIN}/{p}")).into_iter().filter(|_| self.bin != Path::new(ROOTS_BIN)).collect();
+            let remove = |files: &[&String]| (!files.is_empty()).then(|| Work::Run(["rm", "-f"].into_iter().chain(files.iter().map(|f| f.as_str())).map(String::from).collect()));
             let enabled = systemd && succeeds(&["systemctl", "is-enabled", &service]);
-            let same = fs::read(bin("rasd-recorder")).ok().is_none_or(|b| fs::read(recorder).is_ok_and(|a| a == b));
+            let same = fs::read(bin("rasd-recorder")).ok().is_none_or(|b| fs::read(&recorder).is_ok_and(|a| a == b));
             let user = format!("--machine={}@.host", self.user);
             Part {
                 id: "steady",
@@ -493,21 +527,22 @@ impl Place {
                 state: match () {
                     _ if !systemd => without_systemd(),
                     _ if enabled && same => State::On,
+                    _ if enabled => State::Old,
                     _ => State::Off,
                 },
-                on: [copy_for_root(&bin("rasd-recorder"), recorder), copy_for_root(&bin("rasd"), rasd)].into_iter().flatten().chain([
+                on: [copy_for_root(&bin("rasd-recorder"), &recorder), copy_for_root(&bin("rasd"), &rasd)].into_iter().flatten().chain([
                     Work::Write(unit.into(), STEADY.into()),
                     // It fails where there was none, which is as good.
                     Work::run(&["sh", "-c", &format!("systemctl --user {} disable --now rasd-recorder || true", quote(&user))]),
                     Work::run(&["systemctl", "daemon-reload"]),
                     Work::run(&["systemctl", "enable", &service]),
                     Work::run(&["systemctl", "restart", &service]),
-                ]).collect(),
-                off: vec![
-                    Work::run(&["systemctl", "disable", "--now", &service]),
-                    Work::run(&["rm", "-f", unit, recorder, rasd]),
-                    Work::run(&["sh", "-c", &format!("systemctl --user {} enable --now rasd-recorder || true", quote(&user))]),
-                ],
+                ]).chain(remove(&before.iter().collect::<Vec<_>>())).collect(),
+                off: [Work::run(&["systemctl", "disable", "--now", &service])]
+                    .into_iter()
+                    .chain(remove(&[&unit.to_string(), &recorder, &rasd].into_iter().chain(&before).collect::<Vec<_>>()))
+                    .chain([Work::run(&["sh", "-c", &format!("systemctl --user {} enable --now rasd-recorder || true", quote(&user))])])
+                    .collect(),
             }
         };
 
@@ -591,9 +626,9 @@ impl Place {
                 ],
             }
         };
-        let mut all = vec![programs, recorder, scan, network, firewall, bait, steady, names, vet, self.agent(0)];
+        let mut all = vec![programs, recorder, scan, network, firewall, bait, steady, names, vet, self.agent()];
         // A copy of Rasd that came without one of the programs can't set up what needs it.
-        for part in all.iter_mut().filter(|p| p.state == State::Off) {
+        for part in all.iter_mut().filter(|p| matches!(p.state, State::Off | State::Old)) {
             let needs: &[&str] = match part.id {
                 "network" | "firewall" => &["rasd-setup"],
                 "steady" => &["rasd", "rasd-recorder"],
@@ -607,53 +642,76 @@ impl Place {
         all
     }
 
-    /// The agents to choose from. The one that is chosen comes first.
-    fn agents(&self) -> Vec<(&'static agent::Agent, PathBuf)> {
-        let mut all = agent::found(&self.home);
-        if let Choice::Agent { agent, .. } = Choice::current() {
-            all.sort_by_key(|a| a.0.id != agent.id);
+    /// Who can be chosen to look at alerts: a program of your own if one is set, the installed
+    /// agents, and nobody.
+    pub fn offers(&self) -> Vec<Offer> {
+        let now = Choice::current();
+        let settings = agent::read_settings();
+        let offer = |name: String, current: bool, choice: Choice| Offer {
+            name,
+            current,
+            nobody: matches!(choice, Choice::Nothing),
+            own: None,
+            work: vec![Work::Write(agent::SETTINGS.into(), choice.written_into(&settings))],
+        };
+        let mut all = Vec::new();
+        for (a, program) in agent::found(&self.home) {
+            let session = match &now {
+                Choice::Agent { agent, session, .. } if agent.id == a.id => Some(session.clone()),
+                _ => None,
+            };
+            let choice = Choice::Agent { agent: a, program, session: session.clone().flatten() };
+            all.push(offer(a.name.into(), session.is_some(), choice));
         }
+        // A command of your own is typed in. One that is set already can be kept or changed.
+        let set = matches!(now, Choice::Command(_));
+        let mut own = offer("Your command".into(), set, now.clone());
+        own.own = Some(if set { now.text() } else { String::new() });
+        if !set {
+            own.work = Vec::new();
+        }
+        all.push(own);
+        let nobody = !all.iter().any(|o| o.current);
+        all.push(offer("Nobody".into(), nobody, Choice::Nothing));
         all
     }
 
-    pub fn agent_count(&self) -> usize {
-        self.agents().len()
-    }
-
-    /// The part that lets an agent look at alerts, for the `n`th one that is installed.
-    pub fn agent(&self, n: usize) -> Part {
-        let now = Choice::current();
-        let found = self.agents().into_iter().nth(n);
-        let settings = agent::read_settings();
-        let write = |c: &Choice| vec![Work::Write(agent::SETTINGS.into(), c.written_into(&settings))];
-        let mut part = Part {
+    /// The part that lets an agent look at alerts.
+    fn agent(&self) -> Part {
+        let offers = self.offers();
+        let now = offers.iter().find(|o| o.current);
+        Part {
             id: "agent",
             name: "Your agent",
             gives: "looks at each alert for you",
             question: "Let an agent look at alerts?",
-            what: "An AI agent can read each alert, and say whether it is harmful and what to do.",
+            what: "An AI agent can read each alert, and say whether it is harmful and what to do. The alert goes to \
+                   the company behind its model.",
             needs: &["one setting, written by root"],
             without: "Alerts are shown and listed. rasd agent can set this up later.",
             root: true,
             runs: true,
             usual: false,
-            state: State::Missing("No agent that Rasd knows is installed. rasd agent run <program> sets your own".into()),
-            on: Vec::new(),
-            off: write(&Choice::Nothing),
-        };
-        if let Choice::Command(_) = now {
-            part.state = State::Fixed(format!("Alerts are passed to {}. rasd agent changes that", now.text()));
-        } else if let Some((a, program)) = found {
-            (part.question, part.what, part.gives) = (a.question, a.what, a.name);
-            part.usual = true;
-            part.state = match &now {
-                Choice::Agent { agent, .. } if agent.id == a.id => State::On,
+            state: match now {
+                Some(o) if !o.nobody => State::On,
                 _ => State::Off,
-            };
-            part.on = write(&Choice::Agent { agent: a, program, session: None });
+            },
+            on: offers.iter().find(|o| !o.nobody && !o.work.is_empty()).map_or_else(Vec::new, |o| o.work.clone()),
+            off: offers.last().map_or_else(Vec::new, |o| o.work.clone()),
         }
-        part
     }
+}
+
+/// One of those that can look at alerts, and what choosing it does.
+pub struct Offer {
+    pub name: String,
+    /// Whether it is the one that is set.
+    pub current: bool,
+    pub nobody: bool,
+    /// For a command of your own: the one that is set, or nothing yet.
+    pub own: Option<String>,
+    /// Empty until a command of your own is typed.
+    pub work: Vec<Work>,
 }
 
 /// Whether a choice to turn a part on is made needless by another: the guard that is hard to stop
@@ -704,11 +762,14 @@ pub fn work_as_root(jobs: &[(&str, &[Work])]) -> Vec<Result<(), String>> {
     jobs.iter().map(result).collect()
 }
 
+/// What keeps a choice of who looks at alerts.
+pub fn keeping(choice: &Choice) -> Vec<Work> {
+    vec![Work::Write(agent::SETTINGS.into(), choice.written_into(&agent::read_settings()))]
+}
+
 /// Keeps another choice of agent, without the rest of the setup.
 pub fn choose_agent(choice: &Choice) -> Result<(), String> {
-    let text = choice.written_into(&agent::read_settings());
-    let jobs = [Work::Write(agent::SETTINGS.into(), text)];
-    work_as_root(&[("agent", &jobs)]).remove(0)
+    work_as_root(&[("agent", &keeping(choice))]).remove(0)
 }
 
 /// The same questions as text, for a terminal without a full screen, and for scripts: each line of
@@ -719,7 +780,12 @@ pub fn plain() -> Result<(), Box<dyn Error>> {
     println!("Rasd works without any of this. Each part adds something, and you choose which.");
     let mut chosen: Vec<(&Part, bool)> = Vec::new();
     for (i, p) in parts.iter().enumerate() {
-        println!("\n{}/{}  {}{}", i + 1, parts.len(), p.name, if p.is_on() { ", on now" } else { "" });
+        let now = match p.state {
+            State::Old => ", on now, from an older version",
+            _ if p.is_on() => ", on now",
+            _ => "",
+        };
+        println!("\n{}/{}  {}{now}", i + 1, parts.len(), p.name);
         if let State::Fixed(why) | State::Missing(why) = &p.state {
             println!("     {why}.");
             continue;
@@ -729,11 +795,14 @@ pub fn plain() -> Result<(), Box<dyn Error>> {
             continue;
         }
         println!("     {}\n     It takes: {}.\n     Without it: {}", p.what, p.needs.join(", "), p.without);
-        let others: Vec<&str> = place.agents().iter().skip(1).map(|a| a.0.id).collect();
-        if p.id == "agent" && !others.is_empty() {
-            println!("     Also here: {}. rasd agent <name> picks one of them.", others.join(", "));
+        if p.id == "agent" {
+            println!("     rasd agent picks another, and rasd agent run <program> sets your own.");
         }
-        let keep = p.is_on();
+        let keep = p.is_on() && p.state != State::Old;
+        // No agent is installed, and there is nothing to write without a command.
+        if p.work(!keep).is_empty() {
+            continue;
+        }
         for w in p.work(!keep) {
             println!("     {} {}", if p.root { "#" } else { "$" }, w.text());
         }

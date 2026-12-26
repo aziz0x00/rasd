@@ -19,7 +19,11 @@ shows. Signs that come together, and strong ones, are alerts.
   package changed maintainer.
 - **Programs** that run from memory or a deleted file, or that hide twice. One that only runs from a temporary or hidden
   folder is noted. It is an alert if it also runs as root, was started by an installer such as `npm` or a Cargo build
-  script, or goes on the network, itself or through a program that it starts.
+  script, or goes on the network, itself or through a program that it starts. A program whose file an update
+  replaced is only noted.
+- **Borrowed names.** A program counts as `/usr/bin/ssh` only if that path leads everybody to the file that
+  the kernel ran. A file in Nix's store counts as one of a package only with a signature of a cache that
+  root trusts, as anybody can add files there.
 - **Keys and passwords.** SSH and cloud keys, sign-in tokens, browser logins, password stores,
   wallets, `/etc/shadow` and `.env` files being read. The programs that use them, such as `ssh` with
   your SSH keys or your browser with its logins, are left out. It learns for eight hours of use who else
@@ -69,7 +73,11 @@ shows. Signs that come together, and strong ones, are alerts.
   `written by /usr/bin/cat, under zsh ← claude ← fish ← kitty, in /home/sam/site`. Where the
   line can't be followed further, the alert says so. It is reported whoever wrote it. This also
   tells when root's shell files or login keys are written to, which the guard can't read.
-- **Tampering.** A firewall that stops keeping new connections out, if rasd reads its rules, and
+- **Changes of rights and undone changes.** With the part in the kernel, a file that root gives SUID,
+  SGID or capabilities, or makes with them, is looked at right away, wherever it lies. A list of login keys that was
+  written to and holds what it held before is told of, and other startup files are noted.
+- **Timers made on the fly**, as `systemd-run --on-active` makes them, also if they are gone within a moment.
+- **Tampering.** A journal that is set to keep nothing, a firewall that stops keeping new connections out, if rasd reads its rules, and
   kernel protections that are lowered, such as address randomisation. Emptied or removed logs, journal and
   shell history are only noted, and make another sign from the same minutes count for more.
 - **Packages.** What Rasd knows of each package manager is one short entry in `src/guard/managers.rs`.
@@ -138,9 +146,34 @@ times a day, with up to 20 alerts each. A run is ended after 15 minutes. Alerts 
 programs raise don't start it again. Alerts found while the recorder was not running aren't passed
 on, and the quiet list never is.
 
-A program of your own gets the numbers of the alerts as arguments, and what Rasd knows about them on
-its standard input. `rasd alerts 42` shows the same, so you can also just tell any agent to check
-alert 42. Keep such a program where only root writes, or malware could change what it does.
+### A command of your own
+
+Choose **Your command** in `rasd setup`, or name it:
+
+```sh
+rasd agent run ~/bin/judge-alert --quiet
+```
+
+It runs for new alerts with what the agents get on its standard input, and the alerts' numbers as
+arguments after your own. No shell runs it, so put pipes and quotes in a script. **It runs as you:
+Rasd does not limit it, and it can read your files.** It is ended after 15 minutes, and whether it
+fails or not, the alerts stay as they are.
+
+It may answer on its standard output with a line for each alert, and up to two sentences below one
+that is not harmless:
+
+```
+Alert 42: risk remains
+The script is still there. Delete it.
+```
+
+The four verdicts are `harmless`, `risk handled`, `unsure` and `risk remains`. Other text is kept in
+`agent.log` and otherwise ignored. A command that only passes alerts on, to your phone say, needs to
+print nothing.
+
+The guard watches the program, and a script that it is given as an argument, and raises an alert when
+one changes. Keep them where only root writes, such as `/usr/local/bin`, so that malware running as
+you can't change what they do.
 
 A read of keys or passwords by something that `npm`, a Cargo build, `rustc`, `pip` or `makepkg` started is an
 alert at once.
@@ -162,6 +195,7 @@ their packages. It only reads, says why each finding matters, and shows how to f
 |---|---|
 | `rasd audit` | scans, and shows what it found |
 | `rasd audit last` | shows the last result again |
+| `rasd audit show <id>` | says why a finding matters, and how to fix it |
 | `rasd audit accept <codes>` | counts findings as known; `all` accepts all of them |
 | `rasd audit known`, `forget <codes>` | shows what you accepted, and takes it back |
 
@@ -175,6 +209,9 @@ A clean scan isn't proof of a clean system. Malware with root can hide from it.
 - Of the files being read, it only sees keys, passwords, sign-ins and bait files. A program that
   copies your documents, or anything else of yours, is not noticed by what it reads.
 - A connection over which nothing was sent isn't seen.
+- A real program that loads somebody's own library, by `LD_PRELOAD` for example, loses its usual pass on
+  keys. But one that is changed in memory, by whoever started it, still reads them as `ssh`, and so does one that
+  loads a library which anybody put in Nix's store. Files in Guix's store are taken for those of packages.
 - System programs used as intended, such as `curl` sending a file, look like ordinary use.
 - What only root can read is not watched, except that the part in the kernel tells when root's shell
   files or login keys are written to, while the guard runs. A changed system

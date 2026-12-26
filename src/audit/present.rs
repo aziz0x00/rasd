@@ -2,6 +2,7 @@
 //! system files that aren't as their package shipped them.
 
 use super::packages::{Origin, Packages};
+use super::progress;
 use super::system::{System, shell_signs, text};
 use super::{Level, Weak, quote};
 use crate::guard::programs::{self, Sweep};
@@ -23,6 +24,41 @@ const ONE_BY_ONE: &[&str] = &[
     "program started at login", "library loaded into every program", "pacman hook", "device rule",
     "sudo rule", "rule for rights (polkit)", "login rule (PAM)", "login module (PAM)",
 ];
+/// Rasd's own services, as `rasd setup` writes them.
+const SYSTEM_UNITS: &[(&str, &str)] = &[
+    ("rasd-guard@.service", include_str!("../../contrib/rasd-guard@.service")),
+    ("rasd-setup@.service", include_str!("../../contrib/rasd-setup@.service")),
+    ("rasd-firewall@.service", include_str!("../../contrib/rasd-firewall@.service")),
+    ("rasd-firewall@.timer", include_str!("../../contrib/rasd-firewall@.timer")),
+    ("rasd-vet.service", include_str!("../../contrib/rasd-vet.service")),
+];
+const RECORDER: &str = include_str!("../../contrib/rasd-recorder.service");
+
+/// Whether a file is one of these to the letter, with nothing added next to it. Whatever else goes
+/// by such a name is told of like any other.
+fn own_unit(s: &System, path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let user = path == s.home.join(".config/systemd/user").join(name);
+    let expected: Vec<String> = if user && name == "rasd-recorder.service" {
+        // Setup names the recorder that it came with.
+        let beside = std::env::current_exe().ok().map(|e| e.with_file_name("rasd-recorder"));
+        let programs = [beside, Some(s.home.join(".cargo/bin/rasd-recorder"))].into_iter().flatten();
+        let written = programs.map(|p| RECORDER.replace("%h/.cargo/bin/rasd-recorder", &format!("\"{}\"", p.display().to_string().replace('%', "%%"))));
+        written.chain([RECORDER.to_string()]).collect()
+    } else if path == s.root.join("etc/systemd/system").join(name) {
+        SYSTEM_UNITS.iter().filter(|u| u.0 == name).map(|u| u.1.to_string()).collect()
+    } else {
+        Vec::new()
+    };
+    // Settings in a folder such as `rasd-guard@.service.d` could change what it runs.
+    let stem = name.split(['@', '.']).next().unwrap_or(name);
+    let added = || {
+        let beside = path.parent().and_then(|d| fs::read_dir(d).ok()).into_iter().flatten().flatten();
+        beside.map(|e| e.file_name().to_string_lossy().into_owned()).any(|n| n.starts_with(stem) && n.ends_with(".d"))
+    };
+    expected.iter().any(|e| fs::read(path).is_ok_and(|b| b == e.as_bytes())) && !added()
+}
+
 const START: &str = "It starts by itself, and isn't as a package shipped it. Look into what you don't know.";
 const RIGHTS: &str = "It decides who gets which rights, and isn't as a package shipped it. Look it over, but don't delete it: logging in can depend on it.";
 
@@ -53,7 +89,7 @@ pub fn startup(s: &System, packages: &Packages) -> Vec<Weak> {
                 }
                 file = target;
             }
-            if !path.starts_with(&s.home) && packaged(packages, &path) {
+            if own_unit(s, &path) || !path.starts_with(&s.home) && packaged(packages, &path) {
                 continue;
             }
             startup_file(place.what, &path, &file, &print, packages, &mut out);
@@ -248,14 +284,20 @@ pub fn ports() -> Vec<Weak> {
             continue;
         }
         let from = owner.path.map(|p| format!(", {p}")).unwrap_or_default();
+        let access = rules.as_ref().map(|r| r.of(p, &links));
         out.push(Weak {
             key,
             level: Level::Look,
-            what: match rules.as_ref().map(|r| r.of(p, &links)) {
+            what: match access {
                 Some(Access::Blocked) => format!("{kind} port {} is blocked by the firewall, opened by {}{from}", p.port, owner.name),
                 _ => format!("{kind} port {} is open to the network, by {}{from}", p.port, owner.name),
             },
-            why: "Other devices in your network can talk to this program, unless a firewall is in the way.".into(),
+            why: match access {
+                Some(Access::Blocked) => "The firewall keeps other devices out. It would be open without it.",
+                Some(Access::Open) => "Other devices in your network can talk to this program.",
+                _ => "Other devices in your network can talk to this program, unless a firewall is in the way.",
+            }
+            .into(),
             fix: "stop the program, or have it listen on 127.0.0.1 only".into(),
         });
     }
@@ -267,6 +309,8 @@ pub fn ports() -> Vec<Weak> {
 pub fn changed(packages: &Packages, only: Option<&[PathBuf]>) -> (Vec<Weak>, usize, Vec<PathBuf>) {
     let core = packages.core();
     let core: Vec<_> = core.into_iter().filter(|c| only.is_none_or(|o| o.contains(&c.0))).collect();
+    progress::COMPARED.store(0, Ordering::Relaxed);
+    progress::TO_COMPARE.store(core.len(), Ordering::Relaxed);
     let next = AtomicUsize::new(0);
     let done = Mutex::new((Vec::new(), Vec::new()));
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)).min(6);
@@ -274,6 +318,8 @@ pub fn changed(packages: &Packages, only: Option<&[PathBuf]>) -> (Vec<Weak>, usi
         for _ in 0..threads {
             s.spawn(|| {
                 while let Some((path, package, w)) = core.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    progress::COMPARED.fetch_add(1, Ordering::Relaxed);
+                    progress::at(progress::At::Files, path);
                     let Ok(m) = fs::metadata(path) else { continue };
                     let loose = m.uid() != w.uid || m.mode() & 0o022 & !w.mode.unwrap_or(0) != 0;
                     let but = match packages.same(w, path) {
@@ -317,6 +363,24 @@ pub fn changed_debian(packages: &Packages) -> Option<Vec<Weak>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_its_own_services_only_as_setup_wrote_them() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("audit-own-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let s = System { root: dir.join("root"), home: dir.join("home"), uid: 1000 };
+        let units = s.root.join("etc/systemd/system");
+        fs::create_dir_all(&units).unwrap();
+        let guard = units.join("rasd-guard@.service");
+        fs::write(&guard, SYSTEM_UNITS[0].1).unwrap();
+        assert!(startup(&s, &Packages::default()).is_empty());
+        fs::create_dir(units.join("rasd-guard@aziz.service.d")).unwrap();
+        assert_eq!(startup(&s, &Packages::default()).len(), 1);
+        fs::remove_dir(units.join("rasd-guard@aziz.service.d")).unwrap();
+        fs::write(&guard, format!("{}ExecStartPre=/dev/shm/x\n", SYSTEM_UNITS[0].1)).unwrap();
+        assert_eq!(startup(&s, &Packages::default()).len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn judges_startup_files() {

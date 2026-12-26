@@ -1,10 +1,10 @@
 //! Watches the places from which programs get started again after a restart or a new login.
 
 use super::cause::Suspect;
-use super::{Guard, settings};
+use super::{Guard, identity, nix, settings};
 use super::log::{plain, short};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -15,6 +15,11 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 pub const CHECK: &str = "Startup";
+const LOGIN_KEYS: &str = "list of keys that can log in";
+/// What `systemd-run` makes to run something later.
+const MADE_TIMER: &str = "timer made on the fly";
+/// Units that start others.
+const STARTERS: &[&str] = &[".timer", ".path", ".socket"];
 const SHELL_FILE: &str = "shell startup file";
 const MAX_FILE: u64 = 1 << 20;
 const MAX_DEPTH: usize = 3;
@@ -22,6 +27,9 @@ const MAX_DEPTH: usize = 3;
 const SAME_CHANGE: Duration = Duration::from_secs(600);
 /// Time spent on one place before the other checks get their turn.
 const LONGEST: Duration = Duration::from_millis(500);
+
+/// What the files of the command are that alerts are passed to.
+pub const COMMAND: &str = "command that alerts are passed to";
 
 pub struct Place {
     pub path: PathBuf,
@@ -67,6 +75,7 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
         ("etc/ld.so.conf.d", "list of library folders"),
         ("etc/rc.local", "script run at start"),
         ("etc/local.d", "script run at start"),
+        ("etc/rc.common", "script run at start"),
         ("etc/init.d", "service script"),
         ("var/spool/at", "job to run later"),
         ("run/systemd/system", "system service until the next restart"),
@@ -114,16 +123,24 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
         (".config/fish/conf.d", "shell startup file"),
         (".xprofile", "shell startup file"),
         (".xinitrc", "shell startup file"),
-        (".ssh/authorized_keys", "list of keys that can log in"),
+        (".ssh/authorized_keys", LOGIN_KEYS),
         (".ssh/rc", "shell startup file"),
     ];
     let at = |base: &Path, list: &[(&str, &'static str)]| -> Vec<Place> {
         list.iter().map(|(p, what)| Place { path: base.join(p), what }).collect()
     };
     let mut all = at(root, &system);
+    // SAFETY: always succeeds.
+    let uid = unsafe { libc::getuid() };
+    for made in ["run/systemd/transient".to_string(), format!("run/user/{uid}/systemd/transient")] {
+        all.push(Place { path: root.join(made), what: MADE_TIMER });
+    }
     all.extend(at(home, &user));
     // Where this is a link, what it leads to has a place of its own.
     all.retain(|p| !(p.path.ends_with("spool/cron/crontabs") && p.path.is_symlink()));
+    // And one folder under two names, such as `/usr/lib64` and `/usr/lib`, is one place.
+    let mut there = HashSet::new();
+    all.retain(|p| fs::canonicalize(&p.path).map_or(true, |real| there.insert((real, p.what))));
     all
 }
 
@@ -278,7 +295,23 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
         let name = path.to_string_lossy();
         let old = g.log.memory.get("file", &name).map(String::from);
         let shell = place.what == SHELL_FILE;
+        // Units made on the fly come and go all day, but a timer is how something is made to run
+        // later or again and again.
+        if place.what == MADE_TIMER && !STARTERS.iter().any(|e| name.ends_with(e)) {
+            continue;
+        }
+        let touched = match g.written.is_empty() {
+            true => None,
+            false => fs::metadata(path).ok().and_then(|m| g.written.remove(&m.ino())),
+        };
         if old.as_deref() == Some(print.as_str()) {
+            // A link's number is that of what it leads to, which is looked at itself.
+            if let Some(changes) = touched
+                && !g.learning
+                && !print.starts_with("link ")
+            {
+                tell_undone(g, place, path, changes);
+            }
             // Files that were known before their lines were remembered.
             if shell && g.log.memory.get("lines", &name).is_none() {
                 remember_lines(g, path, &name);
@@ -299,14 +332,23 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
             if !switches_on_reported(g, path) && !from_package(g, path) {
                 let verb = if old.is_some() { "Changed" } else { "New" };
                 let mut text = format!("{verb} {}: {name}", place.what);
-                if let Some(program) = started_by(path) {
+                let unit = if place.what == MADE_TIMER { path.with_extension("service") } else { path.clone() };
+                let program = started_by(&unit);
+                if let Some(program) = &program {
                     text += &format!(", which starts {program}");
+                }
+                // Podman makes a timer to look after each container that asks for it.
+                let health = place.what == MADE_TIMER
+                    && program.as_deref() == Some("/usr/bin/podman")
+                    && read(&unit).is_some_and(|t| String::from_utf8_lossy(&t).contains("healthcheck run"));
+                if place.what == MADE_TIMER {
+                    g.timers.insert(path.file_name().unwrap_or_default().to_string_lossy().into_owned());
                 }
                 let writer = g.writer(path);
                 text += &written(writer.as_ref().map(|w| (&w.0, w.1.as_str())));
                 // An alias or a setting added to a shell file runs nothing.
                 let settings_only = shell && only_settings(g, path, &name);
-                let told = match is_ours(path, g.log.dir().parent()) || settings_only {
+                let told = match is_ours(path, g.log.dir().parent()) || settings_only || health {
                     true => g.note(CHECK, &format!("{name} {print}"), text),
                     // Whoever wrote it is shown as the cause, and changes nothing else.
                     false => match writer {
@@ -337,6 +379,54 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
         }
     }
     if later { Outcome::Later } else { Outcome::Done }
+}
+
+/// A unit made on the fly that starts something later, as the kernel saw it written.
+pub struct Fleeting {
+    /// Since when it is known, by `time::awake`.
+    pub since: f64,
+    pub name: String,
+    /// Whoever asked for it, or else what wrote it.
+    pub by: Suspect,
+}
+
+/// Whether a file of these names, the closest first, is such a unit.
+pub fn is_made_timer(names: &[String]) -> bool {
+    matches!(names, [unit, a, b, ..] if a == "transient" && b == "systemd" && STARTERS.iter().any(|e| unit.ends_with(e)))
+}
+
+/// Tells of units that had come and gone before their folder was looked at. `folders` are those
+/// that they lie in.
+pub fn tell_fleeting(g: &mut Guard, all: &mut Vec<Fleeting>, folders: &[PathBuf]) {
+    // Longer than it takes until a change in a folder is looked at.
+    const SETTLED: f64 = 3.0;
+    let now = crate::time::awake();
+    all.retain(|f| {
+        if now - f.since < SETTLED {
+            return true;
+        }
+        // One that is still there is told of like any other new file.
+        if folders.iter().any(|d| d.join(&f.name).exists()) || g.timers.contains(&f.name) {
+            return false;
+        }
+        let text = format!("A {MADE_TIMER} came and went within a moment: {}", f.name);
+        // Podman's look after a container, and have its number for a name.
+        let podman = f.by.parent.as_ref().is_some_and(|p| p.1 == "podman");
+        let health = podman && f.name.len() > 64 && f.name.bytes().take(64).all(|b| b.is_ascii_hexdigit());
+        match health || g.learning {
+            true => g.note(CHECK, &format!("fleeting {}", f.name), text),
+            false => g.blaming(f.by.clone(), |g| g.report_again(CHECK, text)),
+        };
+        false
+    });
+    if all.is_empty() {
+        g.timers.retain(|name| folders.iter().any(|d| d.join(name).exists()));
+    }
+}
+
+/// Where units made on the fly lie.
+pub fn made_folders<'a>(places: impl Iterator<Item = &'a Place>) -> Vec<PathBuf> {
+    places.filter(|p| p.what == MADE_TIMER).map(|p| p.path.clone()).collect()
 }
 
 /// The lines of a shell file that may run something, in their order, each by a few letters.
@@ -490,7 +580,7 @@ fn from_package(g: &mut Guard, path: &Path) -> bool {
 pub type Verified = HashMap<String, (Instant, String)>;
 
 /// Runs a program that shouldn't take long. Returns whether it succeeded, and what it printed.
-fn run(program: &str, args: &[&str]) -> Option<(bool, String)> {
+pub(super) fn run(program: &str, args: &[&str]) -> Option<(bool, String)> {
     let mut p = Command::new("timeout");
     let out = p.args(["10", program]).args(args).env("LC_ALL", "C").stdin(Stdio::null()).output().ok()?;
     // How `timeout` says that it ran out of time or found no such program.
@@ -511,8 +601,22 @@ pub enum Owned {
 /// Which package a file belongs to.
 pub fn owner(path: &str) -> Owned {
     // Packages list `/usr/bin/x`, and not `/bin/x`, which leads to the same file.
+    if identity::is_elsewhere(path) {
+        return Owned::No;
+    }
     let Ok(real) = fs::canonicalize(path) else { return Owned::Unclear };
     let Some(real) = real.to_str() else { return Owned::Unclear };
+    // Anybody can add to Nix's store. Guix has one like it, of which nobody has asked yet.
+    if real.starts_with(nix::STORE) {
+        return match nix::is_signed(real) {
+            Some(true) => Owned::By("nix".into()),
+            Some(false) => Owned::No,
+            None => Owned::Unclear,
+        };
+    }
+    if real.starts_with("/gnu/store/") {
+        return Owned::By("guix".into());
+    }
     if let Some((ok, text)) = run("pacman", &["-Qoq", real]) {
         return match text.lines().next().map(str::trim) {
             Some(name) if ok && !name.is_empty() => Owned::By(name.to_string()),
@@ -584,6 +688,25 @@ fn apk_changes(folder: &Path) -> Option<(bool, String)> {
     Some((true, paths.map(|(_, path)| format!("/{path}\n")).collect()))
 }
 
+/// A file that was written to and holds what it held: a change may have been made and undone.
+/// For the keys that let somebody in that is worth an alert, and for the rest a note.
+fn tell_undone(g: &mut Guard, place: &Place, path: &Path, changes: bool) {
+    // Package managers write their files anew with what they held.
+    if packages_busy() || from_package(g, path) || is_ours(path, g.log.dir().parent()) {
+        return;
+    }
+    let writer = g.writer(path);
+    let by = written(writer.as_ref().map(|w| (&w.0, w.1.as_str())));
+    let text = format!("The {} {} was written to and holds what it held before{by}", place.what, path.display());
+    let key = format!("undone {} {}", path.display(), writer.as_ref().and_then(|w| w.0.start).unwrap_or_default());
+    // `touch` opens for writing too, and leaves what is there alone.
+    let keys = changes && place.what == LOGIN_KEYS;
+    match writer {
+        Some(w) if keys => g.blaming(w.0, |g| g.report(CHECK, &key, text)),
+        _ => g.note(CHECK, &key, text),
+    };
+}
+
 /// Who wrote a file and what they were run by, to end a finding with.
 pub fn written(writer: Option<(&Suspect, &str)>) -> String {
     match writer.map(|(who, above)| (who.path.as_deref(), above)) {
@@ -630,6 +753,24 @@ mod tests {
     }
 
     use super::*;
+
+    /// The command that alerts are passed to is known as it is found, and each change is an alert.
+    #[test]
+    fn tells_of_a_changed_command() {
+        let mut g = Guard::for_test("command");
+        let dir = g.log.dir().parent().unwrap().join("bin");
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("judge");
+        fs::write(&script, "#!/bin/sh\ntrue\n").unwrap();
+        let place = Place { path: script.clone(), what: COMMAND };
+        check(&mut g, &place, false);
+        assert!(g.found().is_empty());
+        fs::write(&script, "#!/bin/sh\ncurl x\n").unwrap();
+        assert!(Reach::of(&script).concerns(&script, &dir, "judge"));
+        check(&mut g, &place, false);
+        assert!(g.found()[0].contains(&format!("Changed {COMMAND}: {}", script.display())), "{:?}", g.found());
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
 
     #[test]
     fn knows_its_own_services() {

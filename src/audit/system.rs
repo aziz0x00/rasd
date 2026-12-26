@@ -217,6 +217,30 @@ fn service_programs(root: &Path) -> Vec<(PathBuf, String)> {
     out
 }
 
+/// Whether nothing starts a service: it waits to be switched on, nothing has done that, nothing
+/// else asks for it, and it doesn't run now. If in doubt, it is on.
+fn switched_off(root: &Path, unit: &str) -> bool {
+    let Some(stem) = unit.strip_suffix(".service").filter(|s| !s.contains('@')) else { return false };
+    let files: Vec<PathBuf> = UNITS.iter().flat_map(|d| fs::read_dir(root.join(d)).into_iter().flatten().flatten().map(|e| e.path())).collect();
+    let named = |p: &PathBuf, name: &str| p.file_name().is_some_and(|n| n == name);
+    let waits = files.iter().any(|p| named(p, unit) && text(p).lines().any(|l| l.trim() == "[Install]"));
+    let others = ["socket", "timer", "path"].map(|kind| format!("{stem}.{kind}"));
+    let asked = files.iter().any(|p| {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        if name.ends_with(".wants") || name.ends_with(".requires") {
+            return p.join(unit).symlink_metadata().is_ok();
+        }
+        // Such as another service that wants it, or a drop-in that does.
+        let inside = if name.ends_with(".d") { expand(p, "*.conf") } else { vec![p.clone()] };
+        others.iter().any(|o| named(p, o))
+            || !named(p, unit) && inside.iter().any(|f| text(f).lines().filter(|l| !l.trim_start().starts_with('#')).any(|l| l.split([' ', '=', '\t']).any(|w| w == unit)))
+    });
+    // It can also go by another name, as a link to it.
+    let linked = files.iter().any(|p| !named(p, unit) && fs::read_link(p).is_ok_and(|to| to.file_name().is_some_and(|n| n == unit)));
+    let runs = root.join("sys/fs/cgroup/system.slice").join(unit).exists();
+    waits && !asked && !linked && !runs
+}
+
 /// What scheduled jobs run as root.
 fn cron_programs(root: &Path) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
@@ -254,6 +278,8 @@ pub enum Role {
     Own,
     /// A service or a scheduled job of root's runs it.
     RunBy(String),
+    /// A service that is switched off would run it.
+    Idle(String),
     /// Every program may take libraries from it, because this file says so.
     Libraries(PathBuf),
 }
@@ -288,6 +314,10 @@ pub fn changeable(s: &System, files: impl IntoIterator<Item = (PathBuf, Role)>) 
                 format!("{} leads there. Put a copy that belongs to root in its place", quote(&path.to_string_lossy())),
             ),
             Role::RunBy(by) => (format!("which {by} runs as root"), "move the program to /usr/local/bin, owned by root, and change the path in the service or job".into()),
+            Role::Idle(by) => (
+                format!("which {by} would run as root if it were switched on"),
+                format!("nothing to do while it stays off. Before you switch it on: sudo chown -R root:root {place}"),
+            ),
             Role::Libraries(list) => (
                 "from which programs of root's may load libraries".into(),
                 format!("take the folder out of the list, if nothing needs it there: sudoedit {} && sudo ldconfig", quote(&list.to_string_lossy())),
@@ -297,7 +327,7 @@ pub fn changeable(s: &System, files: impl IntoIterator<Item = (PathBuf, Role)>) 
         out.push(Weak {
             key: format!("change {shown} {who}"),
             // A service with an account of its own is a smaller step.
-            level: if at.symlink_metadata().is_ok_and(|m| (1..1000).contains(&m.uid())) { Level::Weak } else { Level::Serious },
+            level: if matches!(role, Role::Idle(_)) || at.symlink_metadata().is_ok_and(|m| (1..1000).contains(&m.uid())) { Level::Weak } else { Level::Serious },
             what,
             why: CHANGE.into(),
             fix,
@@ -315,8 +345,10 @@ fn roots_files(s: &System, out: &mut Vec<Weak>) {
             libraries.push((s.root.join(dir), Role::Libraries(list.clone())));
         }
     }
-    let run = run_by(service_programs(&s.root)).chain(run_by(cron_programs(&s.root)));
-    out.extend(changeable(s, own.chain(libraries).chain(run)));
+    let (idle, on): (Vec<_>, Vec<_>) = service_programs(&s.root).into_iter().partition(|(_, unit)| switched_off(&s.root, unit));
+    let run = run_by(on).chain(run_by(cron_programs(&s.root)));
+    // What runs comes first, as a folder is told of only once.
+    out.extend(changeable(s, own.chain(libraries).chain(run).chain(idle.into_iter().map(|(p, by)| (p, Role::Idle(by))))));
 }
 
 fn accounts(s: &System, out: &mut Vec<Weak>) {

@@ -362,7 +362,7 @@ mod tests {
 
     fn task(pid: i32, parent: i32, command: &str) -> Task {
         Task {
-            pid, parent, app: "a".into(), name: "name".into(), user: "me".into(), command: command.into(),
+            pid, parent, app: "a".into(), name: "name".into(), cgroup: "/".into(), user: "me".into(), command: command.into(),
             stat: Stat::default(), cpu: 0.0, mem: 0.0, shared: 0.0, swap: 0.0, disk: [0.0; 2],
         }
     }

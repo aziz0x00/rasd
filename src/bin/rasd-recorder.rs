@@ -91,13 +91,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             continue;
         }
         next = time::awake() + time::to_next_second();
-        if let Some((socket, at)) = &watchdog {
+        // A guard that hangs is as good as none, so it counts for the watchdog too.
+        if let Some((socket, at)) = &watchdog
+            && guard::beating()
+        {
             let _ = socket.send_to(b"WATCHDOG=1", at);
         }
         // A failed look is made up for by the next one, and rows that can't be written wait in
         // memory. Say so once per problem.
         let now = time::now();
         let mut result = sampler.sample(now).and_then(|row| recorder.push(row));
+        result = result.and(recorder.answer());
         recorder.hear_names();
         teller.look(time::awake());
         if time::awake() >= talks_due {

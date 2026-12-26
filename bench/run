@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -93,10 +94,10 @@ class Machine:
         subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", base, disk, "24G"], check=True)
         net = f"user,id=n,hostfwd=tcp:127.0.0.1:{self.port}-:22" + ("" if online else ",restrict=on")
         command = [
-            "nice", "-n", "15", "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", "4", "-m", "2560",
+            "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", "4", "-m", "2560",
             "-drive", f"file={disk},if=virtio,cache=unsafe,discard=unmap", "-netdev", net, "-device", "virtio-net-pci,netdev=n",
             "-drive", f"file={self.seed()},format=raw,if=virtio,readonly=on",
-            "-device", "virtio-rng-pci", "-display", "none", "-serial", f"file:{WORK / system}.console",
+            "-device", "virtio-rng-pci", "-display", "none", "-serial", f"file:{disk.with_suffix('')}.console",
         ]
         self.process = subprocess.Popen(command)
         self.wait()
@@ -174,32 +175,48 @@ def prepared(system):
     return done
 
 
-def measure(system, keep):
-    base = prepared(system)
-    log = WORK / f"{system}.log"
+def in_machine(system, part, scripts, base, keep):
+    """Runs install.sh and then `scripts` in a machine of their own, and returns the results."""
+    log = WORK / f"{system}{part}.log"
     log.unlink(missing_ok=True)
-    disk = WORK / f"{system}.run.qcow2"
+    disk = WORK / f"{system}{part}.run.qcow2"
     m = Machine(system, disk, base, online=False)
     try:
         m.put(HERE / "guest", RELEASE)
-        for name in ("install.sh", "ordinary.sh", "attacks.sh"):
+        for name in ("install.sh", *scripts):
             print(f"{system}: {name}", flush=True)
+            start = time.monotonic()
             if m.script(name, log):
                 print(f"{system}: {name} didn't end well; see {log}", flush=True)
+            print(f"{system}: {name} took {(time.monotonic() - start) / 60:.0f} min", flush=True)
         results = m.ssh("cat results", stdout=subprocess.PIPE).stdout
-        (WORK / f"{system}.tsv").write_bytes(results)
         if keep:
             print(f"{system}: ssh -i {m.key} -p {m.port} {USER}@127.0.0.1, then press enter here to throw it away", flush=True)
             input()
+        return results
     finally:
         m.end()
         disk.unlink(missing_ok=True)
 
 
+def measure(system, keep, one):
+    """What ordinary use and the attacks do run side by side, each in its own machine, as most of
+    the time goes to waiting. That takes 5 GB of memory; with `one`, or to look around afterwards,
+    they run one after the other."""
+    base = prepared(system)
+    if one or keep:
+        parts = [in_machine(system, "", ["ordinary.sh", "attacks.sh"], base, keep)]
+    else:
+        with ThreadPoolExecutor() as both:
+            runs = [both.submit(in_machine, system, f".{name}", [f"{name}.sh"], base, False) for name in ("ordinary", "attacks")]
+            parts = [run.result() for run in runs]
+    (WORK / f"{system}.tsv").write_bytes(b"".join(parts))
+
+
 def network():
     """The network is simulated by the tests of the project, without a virtual machine."""
     print("network: cargo test", flush=True)
-    command = ["nice", "cargo", "test", "-q", "--test", "network", "--", "--nocapture"]
+    command = ["cargo", "test", "-q", "--test", "network", "--", "--nocapture"]
     out = subprocess.run(command, cwd=HERE.parent, capture_output=True, text=True)
     (WORK / "network.log").write_text(out.stdout + out.stderr)
     found = [l for l in out.stdout.splitlines() if re.match(r"(attack|ordinary)\t", l) and l.count("\t") >= 3]
@@ -251,6 +268,7 @@ def main():
     p.add_argument("systems", nargs="*", metavar="system", help=f"any of {', '.join(SYSTEMS)}; all without one")
     p.add_argument("--report", action="store_true", help="only show the last results again")
     p.add_argument("--techniques", action="store_true", help="only show the last results by ATT&CK technique")
+    p.add_argument("--one", action="store_true", help="use one machine at a time, which takes longer and less memory")
     p.add_argument("--keep", action="store_true", help="wait before throwing a machine away, to look around in it")
     a = p.parse_args()
     systems = a.systems or SYSTEMS
@@ -263,7 +281,7 @@ def main():
             p.error("build it first: sh contrib/release.sh")
         WORK.mkdir(parents=True, exist_ok=True)
         for system in systems:
-            network() if system == "network" else measure(system, a.keep)
+            network() if system == "network" else measure(system, a.keep, a.one)
     report(systems)
 
 

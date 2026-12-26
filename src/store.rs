@@ -40,6 +40,9 @@ pub const TALKS: Tier = Tier { name: "talks", step: 3600, name_len: 10, keep: us
 pub const TALKS_DAYS: i64 = 90;
 pub const TIERS: [&Tier; 3] = [&SECONDS, &MINUTES, &HOURS];
 
+/// A file that is there while someone waits for the newest seconds.
+const ASKED: &str = "flush";
+
 /// How often talks are written, in seconds.
 const TALKS_EVERY: i64 = 600;
 /// Hours of talks held back while the disk refuses them.
@@ -137,6 +140,19 @@ impl Store {
         // Reading `/proc/locks` would also work, but trying the lock is exact. It is released
         // again as the file closes.
         File::open(self.dir.join("lock")).is_ok_and(|f| !try_lock(&f))
+    }
+
+    /// Asks the recorder to write the seconds it still holds, which it does within a second.
+    pub fn ask_for_seconds(&self) {
+        // Without it, they arrive with the next minute.
+        let _ = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(self.dir.join(ASKED));
+    }
+
+    /// How large the newest file of seconds is, which tells whether more has been written.
+    pub fn newest_seconds(&self) -> Option<(PathBuf, u64)> {
+        let file = self.files(&SECONDS).ok()?.pop()?;
+        let size = fs::metadata(&file).ok()?.len();
+        Some((file, size))
     }
 
     /// Deletes talks that are too old.
@@ -437,6 +453,14 @@ impl Recorder {
         self.minute.add(&row);
         self.seconds.push(row);
         result
+    }
+
+    /// Writes the waiting seconds if someone asked for them. Call it about once a second.
+    pub fn answer(&mut self) -> io::Result<()> {
+        if fs::remove_file(self.store.dir.join(ASKED)).is_err() {
+            return Ok(());
+        }
+        self.seconds.flush(&self.store)
     }
 
     /// Takes in which names were looked up. Call it often, as the resolver doesn't wait for long.

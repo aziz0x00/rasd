@@ -4,7 +4,9 @@
 use super::{Guard, built};
 use crate::time;
 use crate::ways::firewall::{self, Access, Firewall};
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
@@ -37,11 +39,15 @@ pub struct Tampering {
     home: PathBuf,
     /// Since when the firewall has let everything in.
     open_since: Option<f64>,
+    /// How long each log and history was at the last look. A new one can take its place at once.
+    sizes: HashMap<PathBuf, u64>,
+    /// The numbers of the journal's files that were being written then.
+    journals: HashSet<u64>,
 }
 
 impl Tampering {
     pub fn new(root: &Path, home: &Path) -> Self {
-        Tampering { root: root.into(), home: home.into(), open_since: None }
+        Tampering { root: root.into(), home: home.into(), open_since: None, sizes: HashMap::new(), journals: HashSet::new() }
     }
 
     /// Returns whether a log or a history was found emptied.
@@ -51,7 +57,32 @@ impl Tampering {
         let firewall = if rules.is_some() { "the firewall, " } else { "" };
         g.log.status(CHECK, format!("{firewall}kernel protections, emptied logs and shell history"));
         self.look_at_firewall(g, rules, &wired_links(), time::awake());
+        self.look_at_journal(g);
+        let keys = self.home.join(".ssh/authorized_keys");
+        if fs::symlink_metadata(&keys).is_ok_and(|m| m.is_file() && m.nlink() > 1) {
+            let text = format!("{} has a second name, through which it can be changed unnoticed", keys.display());
+            g.report(CHECK, "linked keys", text);
+        }
         self.look_at_traces(g)
+    }
+
+    fn look_at_journal(&mut self, g: &mut Guard) {
+        let base = self.root.join("etc/systemd");
+        let more = fs::read_dir(base.join("journald.conf.d")).into_iter().flatten().flatten().map(|e| e.path());
+        let off = std::iter::once(base.join("journald.conf")).chain(more).find(|f| {
+            fs::read_to_string(f).is_ok_and(|t| t.lines().any(|l| l.replace(' ', "") == "Storage=none"))
+        });
+        let was_off = g.log.memory.get("state", "journal").is_some();
+        match off {
+            Some(file) if !was_off => {
+                let text = format!("Protection lowered: the journal keeps nothing anymore ({} sets Storage=none)", file.display());
+                if g.learning || g.report_again(CHECK, text) {
+                    g.log.memory.set("state", "journal", "off");
+                }
+            }
+            None if was_off => g.log.memory.remove("state", "journal"),
+            _ => {}
+        }
     }
 
     fn look_at_traces(&mut self, g: &mut Guard) -> bool {
@@ -68,13 +99,17 @@ impl Tampering {
             .collect();
         let journal = self.root.join("var/log/journal");
         traces.push((journal.clone(), "journal", journal_size(&journal)));
+        let journal_lost = self.lost_journal(&journal);
         let mut emptied = false;
         for (path, what, size) in traces {
             let key = format!("held {}", path.display());
             let held = g.log.memory.get("state", &key).is_some();
+            // An empty line is all that `echo >` leaves, and whoever writes it may have gone on.
+            let before = self.sizes.insert(path.clone(), size).filter(|b| *b >= HELD);
+            let gone = size <= 1 && held || before.is_some_and(|b| size < b / 4) || what == "journal" && journal_lost;
             if size >= HELD && !held {
                 g.log.memory.set("state", &key, "yes");
-            } else if size == 0 && held {
+            } else if gone {
                 g.log.memory.remove("state", &key);
                 if !g.learning && !rotated(&path) {
                     let text = format!("The {what} {} was emptied or removed", path.display());
@@ -84,6 +119,15 @@ impl Tampering {
             }
         }
         emptied
+    }
+
+    /// Whether a file that the journal was writing is gone. When it begins another one, it keeps the
+    /// last under a new name, and only ever deletes those.
+    fn lost_journal(&mut self, journal: &Path) -> bool {
+        let files = || journal_files(journal).filter_map(|f| Some((f.metadata().ok()?.ino(), f.file_name())));
+        let there: HashSet<u64> = files().map(|f| f.0).collect();
+        let written = files().filter(|f| f.1.to_str().is_some_and(|n| n.ends_with(".journal") && !n.contains('@'))).map(|f| f.0).collect();
+        !std::mem::replace(&mut self.journals, written).is_subset(&there)
     }
 
     fn look_at_protections(&mut self, g: &mut Guard) {
@@ -136,10 +180,13 @@ fn wired_links() -> Vec<String> {
 }
 
 /// What the journal holds, in all its folders.
-fn journal_size(journal: &Path) -> u64 {
+fn journal_files(journal: &Path) -> impl Iterator<Item = fs::DirEntry> {
     let folders = fs::read_dir(journal).into_iter().flatten().flatten();
-    let files = folders.flat_map(|f| fs::read_dir(f.path()).into_iter().flatten().flatten());
-    let journals = files.filter(|f| f.path().extension().is_some_and(|e| e == "journal"));
+    folders.flat_map(|f| fs::read_dir(f.path()).into_iter().flatten().flatten())
+}
+
+fn journal_size(journal: &Path) -> u64 {
+    let journals = journal_files(journal).filter(|f| f.path().extension().is_some_and(|e| e == "journal"));
     journals.filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()
 }
 
@@ -178,7 +225,7 @@ mod tests {
         assert!(!t.look_at_traces(&mut g));
         t.look_at_protections(&mut g);
 
-        fs::write(&history, "").unwrap();
+        fs::write(&history, "\n").unwrap();
         // Rotated, so no news.
         fs::rename(&other, root.join("var/log/syslog.1")).unwrap();
         fs::write(&other, "").unwrap();
@@ -193,6 +240,37 @@ mod tests {
         let found = g.found();
         assert!(found.len() == 1 && found[0].contains("randomize_va_space went from 2 to 0"), "{found:?}");
 
+        // Emptied, and written to again before the next look.
+        fs::write(&history, "x".repeat(900)).unwrap();
+        assert!(!t.look_at_traces(&mut g));
+        fs::write(&history, "x".repeat(60)).unwrap();
+        assert!(t.look_at_traces(&mut g) && !t.look_at_traces(&mut g));
+
+        // The journal keeps what it wrote under another name, unless somebody deletes it.
+        let folder = root.join("var/log/journal/0");
+        fs::create_dir_all(&folder).unwrap();
+        let [active, kept] = ["system.journal", "system@1.journal"].map(|n| folder.join(n));
+        fs::write(&active, "x".repeat(500)).unwrap();
+        assert!(!t.look_at_traces(&mut g));
+        fs::rename(&active, &kept).unwrap();
+        fs::write(&active, "x".repeat(500)).unwrap();
+        assert!(!t.look_at_traces(&mut g));
+        fs::rename(&active, top.join("deleted")).unwrap();
+        fs::write(&active, "x".repeat(500)).unwrap();
+        assert!(t.look_at_traces(&mut g) && !t.look_at_traces(&mut g));
+
+        let conf = root.join("etc/systemd/journald.conf");
+        fs::create_dir_all(conf.parent().unwrap()).unwrap();
+        fs::write(&conf, "[Journal]\n#Storage=none\n").unwrap();
+        t.look_at_journal(&mut g);
+        assert_eq!(g.found().len(), 1);
+        fs::write(&conf, "[Journal]\nStorage=none\n").unwrap();
+        t.look_at_journal(&mut g);
+        t.look_at_journal(&mut g);
+        assert_eq!(g.found().len(), 2);
+        g.log.memory.remove("state", "journal");
+        fs::remove_file(&conf).unwrap();
+
         let rules = |policy: &str| {
             let text = format!("#rasd nft\ntable inet f {{\n chain input {{\n  type filter hook input priority filter; policy {policy};\n }}\n}}\n");
             Some(Firewall::parse(&text))
@@ -200,11 +278,11 @@ mod tests {
         let links = ["eth0".to_string()];
         t.look_at_firewall(&mut g, rules("drop"), &links, 0.0);
         t.look_at_firewall(&mut g, rules("accept"), &links, 10.0);
-        assert_eq!(g.found().len(), 1);
+        assert_eq!(g.found().len(), 2);
         t.look_at_firewall(&mut g, rules("accept"), &links, 200.0);
         t.look_at_firewall(&mut g, rules("accept"), &links, 400.0);
         let found = g.found();
-        assert!(found.len() == 2 && found[1].starts_with("The firewall"), "{found:?}");
+        assert!(found.len() == 3 && found[2].starts_with("The firewall"), "{found:?}");
         fs::remove_dir_all(top).unwrap();
     }
 }

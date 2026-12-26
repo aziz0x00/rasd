@@ -7,11 +7,12 @@ leaves in each the traces that attacks leave, next to a day of ordinary use. Run
 sh contrib/release.sh
 bench/run            # all systems, one after another
 bench/run arch       # one of them
+bench/run --one arch # one machine at a time, for less memory
 bench/run network    # the simulated network, which needs no virtual machine
 bench/run --report   # the last results again
 ```
 
-It needs QEMU with KVM, `bsdtar`, about 15 GB of disk and 2.5 GB of free memory. Each system takes an image from its
+It needs QEMU with KVM, `bsdtar`, about 15 GB of disk and 5 GB of free memory, or 2.5 GB with `--one`. Each system takes an image from its
 distribution, checked against the published checksum, and keeps a second one with the tools installed, in
 `target/bench`. Delete that folder to start over.
 

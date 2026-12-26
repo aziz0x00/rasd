@@ -514,7 +514,8 @@ pub fn address(ui: &Ui, c: &mut Canvas, mut a: Area, addr: IpAddr) {
         } else if name.is_empty() {
             c.put(a.x + 10, y, more, t.faint);
         } else {
-            let end = c.bold(a.x + 10, y, &cut(name, a.w - 10), t.strong) + 2;
+            let end = c.put_cut(a.x + 10, y, a.w - 10, name, t.strong) + 2;
+            c.bold(a.x + 10, y, &cut(name, a.w - 10), t.strong);
             c.put(end, y, &cut(more, a.x + a.w - end), t.dim);
         }
     }
@@ -687,7 +688,14 @@ pub fn one(ui: &Ui, c: &mut Canvas, mut a: Area, pid: i32, start: u64, name: &st
         };
         c.graph(x, a.y + 1, graph_w, 6, at, |p| t.rise(fill_color(ui, t.res[0]), p));
     }
-    a = a.down(fact_rows(a));
+    // The full width, as the path can be long. Its end names the unit, and dragging over a cut one
+    // copies all of it.
+    let y = a.y + fact_rows(a) - 1;
+    if y < a.end && !task.cgroup.is_empty() {
+        c.put(a.x, y, "cgroup", t.dim);
+        c.put_end(a.x + 10, y, a.w - 10, &task.cgroup, t.strong);
+    }
+    a = a.down(fact_rows(a) + 1);
     if task.mem > 0.0 && a.tall() >= 3 {
         a = a.down(memory(ui, c, a, task));
     }
@@ -713,6 +721,8 @@ pub fn one(ui: &Ui, c: &mut Canvas, mut a: Area, pid: i32, start: u64, name: &st
     let mut right = a;
     if side {
         let (left, other) = a.split(a.w * 62 / 100);
+        c.region(left.x, left.y, left.w, left.tall());
+        c.region(other.x, other.y, other.w, other.tall());
         right = other;
         let kids = ui.family.iter().filter(|l| ui.live.tasks[l.task].parent == pid).count();
         c.lit = ui.focus == 0;
@@ -933,9 +943,7 @@ fn files(ui: &Ui, c: &mut Canvas, a: Area) {
             c.slide(x, y, w, &f.path, color);
         } else {
             // The end of a path says more than its start.
-            let over = len(&f.path) - w;
-            let end: String = f.path.chars().skip((over + 1).max(0) as usize).collect();
-            c.put(x, y, &if over > 0 { format!("…{end}") } else { f.path.clone() }, color);
+            c.put_end(x, y, w, &f.path, color);
         }
         c.hit(a.x - 1, y, a.w + 2, 1, Act::Held(f.fd));
     });

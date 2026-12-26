@@ -24,10 +24,12 @@ pub use Size::*;
 pub enum Helper {
     MapLookup = 1,
     MapUpdate = 2,
+    KtimeGetNs = 5,
     CurrentPidTgid = 14,
     CurrentUidGid = 15,
     SkStorageGet = 107,
     ProbeReadKernel = 113,
+    ProbeReadUserStr = 114,
     ProbeReadKernelStr = 115,
     CurrentTask = 158,
 }
@@ -88,6 +90,9 @@ impl Asm {
     }
     pub fn add(&mut self, dst: Reg, value: i32) {
         self.put(0x07, dst, 0, 0, value);
+    }
+    pub fn add_other(&mut self, dst: Reg, src: Reg) {
+        self.put(0x0f, dst, src as u8, 0, 0);
     }
     pub fn shift_right(&mut self, dst: Reg, bits: i32) {
         self.put(0x77, dst, 0, 0, bits);

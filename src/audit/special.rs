@@ -1,6 +1,8 @@
 //! Programs that give whoever starts them more rights than they have: those with the SUID or SGID
 //! bit, and those with capabilities.
 
+use super::progress;
+use std::sync::atomic::Ordering;
 use super::packages::{Origin, Packages};
 use super::{Level, Weak, quote};
 use std::collections::HashSet;
@@ -69,7 +71,7 @@ pub struct Special {
 }
 
 /// What a file's capabilities allow, one bit each.
-fn caps(path: &Path) -> u64 {
+pub fn caps(path: &Path) -> u64 {
     let Ok(path) = CString::new(path.as_os_str().as_bytes()) else { return 0 };
     let mut b = [0u8; 24];
     // SAFETY: both names are NUL-terminated, and the length is that of the buffer.
@@ -269,6 +271,8 @@ pub fn find(start: Vec<PathBuf>, skip: &Skip) -> (Vec<Special>, Vec<PathBuf>) {
                     }
                     let mut more = Vec::new();
                     for dir in mine.drain(..) {
+                        progress::FOLDERS.fetch_add(1, Ordering::Relaxed);
+                        progress::at(progress::At::Folders, &dir);
                         match look_in(&dir, skip, &mut found) {
                             Some(inside) => more.extend(inside),
                             None => closed.push(dir),

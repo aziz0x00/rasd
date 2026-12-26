@@ -235,3 +235,21 @@ fn talks_add_up_and_go_after_90_days() {
     Recorder::open(store.clone(), START + 99 * day).unwrap().close().unwrap();
     assert!(store.files(&TALKS).unwrap().is_empty());
 }
+
+#[test]
+fn writes_the_waiting_seconds_when_asked() {
+    let dir = Dir::new("asked");
+    let mut r = Recorder::open(dir.store(), START).unwrap();
+    record(&mut r, START, START + 30);
+    let store = dir.store();
+    let written = || store.range(&SECONDS, START, START + 60).unwrap().len();
+    r.answer().unwrap();
+    assert_eq!((written(), store.newest_seconds()), (0, None));
+    store.ask_for_seconds();
+    r.answer().unwrap();
+    assert_eq!(written(), 3);
+    // Once is enough for one request.
+    record(&mut r, START + 30, START + 40);
+    r.answer().unwrap();
+    assert_eq!(written(), 3);
+}

@@ -4,6 +4,7 @@
 //! part of it, as that can hold passwords.
 
 use super::log::plain;
+use super::identity::{self, Id};
 use super::starts::Start;
 use crate::app::{self, Info};
 use crate::procfs::{Proc, ticks_per_second};
@@ -30,6 +31,10 @@ pub struct Suspect {
     pub start: Option<u64>,
     pub uid: Option<u32>,
     pub path: Option<String>,
+    /// The file that it ran when it was noted, as its path can be one that holds only for itself.
+    pub file: Option<Id>,
+    /// The script that it was given to run, and whether it surely runs that one.
+    pub script: Option<(String, bool)>,
     pub parent: Option<(i32, String)>,
     /// Those above the parent, the closest first, where they were noted while they ran.
     pub above: Vec<(i32, String)>,
@@ -46,7 +51,7 @@ impl Suspect {
 
     pub fn noted(s: &Start, path: Option<String>) -> Self {
         let start = Some(s.start / (1_000_000_000 / ticks_per_second().max(1)));
-        Suspect { pid: s.pid, start, uid: Some(s.uid), path, parent: Some((s.parent, s.parent_name.clone())), ..Default::default() }
+        Suspect { pid: s.pid, start, uid: Some(s.uid), path, file: Some(s.file), parent: Some((s.parent, s.parent_name.clone())), ..Default::default() }
     }
 }
 
@@ -96,7 +101,7 @@ fn made(pid: i32) -> Option<u64> {
 fn info(proc: &mut Proc, pid: i32) -> Option<(Info, u64)> {
     let mut comm = Vec::new();
     let stat = proc.stat(pid, &mut None, &mut comm)?.0;
-    let (exe, comm) = (proc.exe(pid), String::from_utf8_lossy(&comm).into_owned());
+    let (exe, comm) = (identity::exe(pid), String::from_utf8_lossy(&comm).into_owned());
     let info = Info {
         ppid: stat.ppid,
         tty: stat.tty,

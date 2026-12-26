@@ -21,6 +21,8 @@ pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
     if a.w >= SIDE {
         let right;
         (a, right) = a.split((a.w * 3 / 10).clamp(30, 60));
+        c.region(a.x, a.y, a.w, a.tall());
+        c.region(right.x, right.y, right.w, right.tall());
         side(c, right, &lines);
     } else if a.tall() >= 16 {
         let tall = (lines.len() as i32).min(a.tall() / 3);

@@ -252,7 +252,7 @@ mod tests {
         let mut saw = |parent: &str, path: &str| {
             let start = Start {
                 pid: 2, uid: b.user, start: 0, parent: 1, parent_name: parent.into(), path: path.into(),
-                deleted: false, parent_deleted: false, file_system: 0, folder: 0, space: 0,
+                deleted: false, parent_deleted: false, file_system: 0, folder: 0, space: 0, file: Default::default(), users: 0, root: Default::default(), interpreted: false, args: Default::default(),
             };
             b.times.clear();
             b.saw(&start);

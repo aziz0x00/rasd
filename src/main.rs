@@ -486,16 +486,12 @@ fn agent_for(name: &str, session: Option<&str>) -> Done {
 }
 
 fn own_program(program: &str, args: &[&str]) -> Done {
-    let program = match program.contains('/') {
-        true => std::path::absolute(program)?,
-        false => agent::find(program).ok_or_else(|| format!("{program} isn't installed"))?,
-    };
-    let mut command = vec![program.display().to_string()];
-    command.extend(args.iter().map(|a| a.to_string()));
-    if command.iter().any(|w| w.chars().any(char::is_whitespace)) {
-        return Err("Spaces in the program or its arguments can't be kept. Put them in a script, and name that".into());
+    let words: Vec<&str> = [program].iter().chain(args).copied().collect();
+    let choice = Choice::own(&words, &std::env::var("HOME").unwrap_or_default())?;
+    if choice.changeable() {
+        println!("Safer where only root writes, such as /usr/local/bin.");
     }
-    choose(Choice::Command(command))
+    choose(choice)
 }
 
 /// Writes the choice where only root can.
@@ -596,6 +592,9 @@ fn sources(out: &mut String) -> Done {
 fn status(out: &mut String) -> Done {
     let store = store()?;
     *out += if store.is_recording() { "Recording\n" } else { "Not recording: start rasd-recorder\n" };
+    if rasd::setup::guard_is_old() {
+        *out += "The guard runs an older version: rasd setup updates it\n";
+    }
     let counting = Sampler::new()?.net().since().is_some();
     *out += if counting { "Counting network use per app\n" } else { "Not counting network use per app: see rasd net\n" };
     for tier in TIERS.into_iter().chain([&TALKS]) {

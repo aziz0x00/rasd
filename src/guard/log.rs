@@ -54,6 +54,17 @@ pub fn short(text: &str, max: usize) -> String {
     }
 }
 
+/// Reads a whole file, and never waits: a pipe put in its place would hold the guard for good.
+pub fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a file"));
+    }
+    let mut data = Vec::new();
+    io::Read::read_to_end(&mut file, &mut data)?;
+    Ok(data)
+}
+
 /// What the guard has seen before, by kind and name.
 pub struct Memory {
     path: PathBuf,
@@ -63,7 +74,7 @@ pub struct Memory {
 
 impl Memory {
     fn open(path: PathBuf) -> io::Result<Self> {
-        let text = match fs::read(&path) {
+        let text = match read_file(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             text => text?,
         };
@@ -225,7 +236,7 @@ fn append(dir: &Path, name: &str, line: &str) -> io::Result<()> {
     if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_SIZE) {
         fs::rename(&path, dir.join(format!("{name}.old")))?;
     }
-    let mut file = OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
+    let mut file = OpenOptions::new().append(true).create(true).mode(0o600).custom_flags(libc::O_NONBLOCK).open(path)?;
     file.write_all(line.as_bytes())
 }
 
@@ -260,7 +271,7 @@ fn read_in(dir: &Path, list: &str) -> io::Result<Vec<(u64, Finding)>> {
     let mut all = Vec::new();
     let mut n = 0;
     for name in [&format!("{list}.old"), list] {
-        let text = match fs::read(dir.join(name)) {
+        let text = match read_file(&dir.join(name)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             text => text?,
         };
@@ -280,7 +291,7 @@ fn read_in(dir: &Path, list: &str) -> io::Result<Vec<(u64, Finding)>> {
 
 /// Each check, and how far it reached when the recorder last ran.
 pub fn status(dir: &Path) -> io::Result<Vec<(String, String)>> {
-    let text = match fs::read(dir.join("guard/status")) {
+    let text = match read_file(&dir.join("guard/status")) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         text => text?,
     };

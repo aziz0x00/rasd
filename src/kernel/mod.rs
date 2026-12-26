@@ -31,6 +31,20 @@ pub(crate) fn offset(btf: &Btf, structure: &str, member: &str) -> Result<i16, Er
     btf.offset(structure, member).ok_or_else(|| Error::Unsupported(format!("it has no {structure}.{member}")))
 }
 
+/// Notes which file the entry `dentry` of a folder leads to, at `inode` and `device` in the entry that
+/// `entry` points to. Uses R1.
+pub(crate) fn note_file(a: &mut asm::Asm, btf: &Btf, dentry: asm::Reg, entry: asm::Reg, [inode, device]: [i16; 2]) -> Result<(), Error> {
+    use asm::*;
+    let at = |structure: &str, member: &str| offset(btf, structure, member);
+    a.load(U64, R1, dentry, at("dentry", "d_inode")?);
+    a.load(U64, R1, R1, at("inode", "i_ino")?);
+    a.store(U64, entry, inode, R1);
+    a.load(U64, R1, dentry, at("dentry", "d_sb")?);
+    a.load(U32, R1, R1, at("super_block", "s_dev")?);
+    a.store(U32, entry, device, R1);
+    Ok(())
+}
+
 /// Why the setup, or a part of it, failed.
 #[derive(Debug)]
 pub enum Error {
@@ -75,6 +89,7 @@ pub fn start(dir: &Path, uid: u32) -> Result<Vec<String>, Error> {
         ("Seeing every program start", crate::guard::starts::load(&btf)),
         ("Seeing keys and passwords being read", crate::guard::opens::load(&btf)),
         ("Seeing who changes startup files", crate::guard::opens::load_writes(&btf)),
+        ("Seeing files that lend root's rights", crate::guard::opens::load_rights(&btf)),
     ] {
         match part {
             Ok(p) => parts.push(p),

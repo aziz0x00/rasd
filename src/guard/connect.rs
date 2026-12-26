@@ -6,6 +6,8 @@
 
 use super::Guard;
 use super::cause::Suspect;
+use super::identity::{self, is_packaged};
+use super::starts::Start;
 use super::programs::{self, is_build, oddity, space, without_numbers};
 use super::{built, ways};
 use super::startup::{Owned, owner};
@@ -43,6 +45,8 @@ type Process = (i32, u64);
 pub struct Connections {
     /// Processes that were judged, and whether by a connection to an unusual port.
     done: HashSet<(Process, bool)>,
+    /// Those of which nothing was known at the last look.
+    unknown: HashSet<(Process, bool)>,
     /// Seconds watched since that was last written down.
     watched: i64,
 }
@@ -151,6 +155,30 @@ fn is_at_home(path: &str) -> bool {
     ["/home/", "/root/", "/var/home/"].iter().any(|h| path.starts_with(h))
 }
 
+/// Whether a program runs whatever script it is given.
+pub(super) fn runs_scripts(path: &str) -> bool {
+    is_interpreter(path) || ["sh", "bash", "dash", "zsh", "fish", "ksh", "nu"].contains(&file_name(path))
+}
+
+/// The script that a program was given as it started, and whether it surely runs that one. It lies
+/// where the program worked, or else its parent, most often.
+pub(super) fn script_given(s: &Start, path: &str) -> Option<(String, bool)> {
+    let (script, sure) = runs_scripts(path).then(|| s.script(!is_interpreter(path)))??;
+    let ran = programs::is_same(s.pid, s.start).then_some(s.pid);
+    let near = |pid: i32| {
+        let at = fs::canonicalize(fs::read_link(format!("/proc/{pid}/cwd")).ok()?.join(script)).ok()?;
+        at.is_file().then(|| at.to_string_lossy().into_owned())
+    };
+    let found = if script.starts_with('/') {
+        Some(fs::canonicalize(script).map_or_else(|_| script.to_string(), |p| p.to_string_lossy().into_owned()))
+    } else {
+        ran.and_then(near).map(|p| (p, true)).or_else(|| near(s.parent).map(|p| (p, false))).map(|(p, its)| if its || !is_packaged(&p) { p } else { format!("…/{script}") })
+    };
+    // A link can lead elsewhere by now, and in a view of its own a path says nothing.
+    let sure = sure && identity::sees_ours(s) && programs::noted_path(script).as_deref() == Some(script) && is_packaged(script);
+    Some((found.unwrap_or_else(|| format!("…/{script}")), sure))
+}
+
 /// The script that an interpreter was given, as far as it is a file. Nothing else of what it was
 /// started with is kept.
 pub(super) fn script_of(pid: i32) -> Option<String> {
@@ -251,8 +279,6 @@ fn judge(
             return Outcome::Later;
         }
         &stamp
-    } else if path.starts_with("/nix/store/") || path.starts_with("/gnu/store/") {
-        "package"
     } else {
         match ask(path) {
             Owned::By(_) => "package",
@@ -305,6 +331,7 @@ impl Connections {
             return OFF.into();
         }
         self.done.retain(|d| talking.contains_key(&d.0));
+        let before_this = std::mem::take(&mut self.unknown);
         let before = g.log.memory.get("state", "connections").and_then(|t| t.parse::<i64>().ok()).unwrap_or(0);
         self.watched += passed;
         let learning = before + self.watched < LEARNING;
@@ -326,10 +353,21 @@ impl Connections {
                 let copy = fs::metadata(format!("/proc/{}", process.0)).is_err();
                 let (above, comm) = copy.then(|| all.get(&process))??;
                 // A copy has the name of the one that made it. What ran in a container doesn't count.
-                (programs::name(above[0]) == *comm && !in_container(above[0])).then(|| who((above[0], 0)))?
+                let its = who((above[0], 0)).filter(|_| !in_container(above[0]))?;
+                let ended = fs::metadata(format!("/proc/{}", above[0])).is_err();
+                let same = match ended {
+                    // The kernel keeps 15 bytes of a name.
+                    true => its.path.as_deref().is_some_and(|p| !comm.is_empty() && file_name(p).bytes().take(15).eq(comm.bytes())),
+                    false => programs::name(above[0]) == *comm,
+                };
+                same.then_some(its)
             });
             let Some((suspect, path)) = known.and_then(|s| Some((s.clone(), s.path?))) else {
-                self.done.insert(judged);
+                // It may have started after the last look at what started, so the next one can tell.
+                match before_this.contains(&judged) {
+                    true => self.done.insert(judged),
+                    false => self.unknown.insert(judged),
+                };
                 continue;
             };
             let path = path.strip_suffix(" (deleted)").unwrap_or(&path);
@@ -341,8 +379,8 @@ impl Connections {
                 asked += 1;
                 if asked > PER_LOOK { Owned::Unclear } else { owner(path) }
             };
-            let script = (is_interpreter(path) && is_unusual(to)).then(|| script_of(process.0)).flatten();
-            let outcome = judge(g, suspect, path, script.filter(|s| is_at_home(s) || oddity(s).is_some()), to, learning, ask);
+            let script = (is_interpreter(path) && is_unusual(to)).then(|| suspect.script.clone().map(|s| s.0).or_else(|| script_of(process.0))).flatten();
+            let outcome = judge(g, suspect, path, script.filter(|s| is_at_home(s) || s.starts_with('…') || oddity(s).is_some()), to, learning, ask);
             packages &= outcome != Outcome::NoPackages;
             if outcome == Outcome::Done && asked <= PER_LOOK {
                 self.done.insert(judged);

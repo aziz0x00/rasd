@@ -40,7 +40,8 @@ cargo install --locked --git https://github.com/aziz0x00/rasd
 ```
 
 **3. Set up the rest.** History, alerts and network use per app need something that runs in the background. `./rasd setup`,
-or `S` inside Rasd, asks about one part at a time:
+or `S` inside Rasd, shows each part as a switch, with the commands it would run next to it. One button turns on
+what most people want:
 
 | Part | What it adds | Root |
 |---|---|---|

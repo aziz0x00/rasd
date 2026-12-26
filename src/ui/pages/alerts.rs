@@ -16,6 +16,8 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
         left.end = a.y + (rows as i32 + 2).clamp(3, a.tall() / 2);
         right.y = left.end;
     }
+    c.region(left.x - 1, left.y, left.w + 1, left.tall());
+    c.region(right.x, right.y, right.w, right.tall());
     // Column heads, as on the page of processes. A name of an alert is no title for a section.
     let names = ((left.w - 23) * 2 / 5).clamp(8, 26);
     if ui.sieve(0).is_some() || ui.mode == Mode::Filter {
@@ -80,7 +82,7 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
         let x = x + verdicts;
         let color = if f.serious && !f.cleared { t.warn } else if on || is_new { t.text } else { t.dim };
         let w = (left.x + left.w - x).max(0);
-        if on { c.slide(x, y, w, &f.reason, color) } else { c.put(x, y, &cut(&f.reason, w), color) };
+        if on { c.slide(x, y, w, &f.reason, color) } else { c.put_cut(x, y, w, &f.reason, color) };
     }
     mark(ui, c, Area { x: left.x + 20, w: left.w - 20, end: left.y + tall, ..left }, 0);
     edges(c, Area { end: left.y + tall, ..left }, rows, from, ui.alert);
@@ -102,13 +104,7 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
                 right = right.down(lines.len() as i32);
                 continue;
             }
-            for (i, line) in over::wrap(value, right.w - label).into_iter().enumerate() {
-                if right.tall() > 0 {
-                    c.put(right.x, right.y, if i == 0 { name } else { "" }, t.dim);
-                    c.put(right.x + label, right.y, &line, t.text);
-                    right = right.down(1);
-                }
-            }
+            right = fact(c, right, label, name, value, t.text);
         }
         if let Some((n, l)) = &f.looked {
             right = right.down(1);
@@ -118,24 +114,15 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
                     c.bold(right.x + label, right.y, v.text(), verdict_color(&t, v, f.cleared, true));
                     right = right.down(1);
                 }
-            for line in over::wrap(&l.note, right.w - label) {
-                if right.tall() > 0 && !l.note.is_empty() {
-                    c.put(right.x + label, right.y, &line, t.text);
-                    right = right.down(1);
-                }
+            if !l.note.is_empty() {
+                right = fact(c, right, label, "", &l.note, t.text);
             }
             let talk = format!("rasd talk {n}");
             for (name, value) in [("Session", &l.session), ("Talk to it", &talk)] {
                 if l.session.is_empty() {
                     break;
                 }
-                for (i, line) in over::wrap(value, right.w - label).into_iter().enumerate() {
-                    if right.tall() > 0 {
-                        c.put(right.x, right.y, if i == 0 { name } else { "" }, t.dim);
-                        c.put(right.x + label, right.y, &line, t.text);
-                        right = right.down(1);
-                    }
-                }
+                right = fact(c, right, label, name, value, t.text);
             }
         }
         right = right.down(1);
@@ -150,14 +137,22 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
     c.bold(right.x, right.y, "Stopped", t.strong);
     right = right.down(1);
     for (check, why) in stopped {
-        for (i, line) in over::wrap(why, right.w - label).into_iter().enumerate() {
-            if right.tall() > 0 {
-                c.put(right.x, right.y, if i == 0 { check } else { "" }, t.dim);
-                c.put(right.x + label, right.y, &line, t.warn);
-                right = right.down(1);
-            }
-        }
+        right = fact(c, right, label, check, why, t.warn);
     }
+}
+
+/// A name, and next to it what belongs to it over as many lines as it takes. Returns what is
+/// left below.
+fn fact(c: &mut Canvas, mut a: Area, label: i32, name: &str, value: &str, color: Rgb) -> Area {
+    let mut lines = over::wrap(value, a.w - label);
+    lines.truncate(a.tall().max(0) as usize);
+    c.paragraph(a.x + label, a.y, value, &lines);
+    for (i, line) in lines.iter().enumerate() {
+        c.put(a.x, a.y, if i == 0 { name } else { "" }, c.t.dim);
+        c.put(a.x + label, a.y, line, color);
+        a = a.down(1);
+    }
+    a
 }
 
 /// Only a risk that is still there stands out.

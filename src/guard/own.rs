@@ -14,8 +14,10 @@ pub const CHECK: &str = "Guard";
 
 /// Seconds of being off that are worth a word. A restart takes less.
 const AWAY: i64 = 5;
+/// Seconds of being off that are worth an alert.
+const LONG_AWAY: i64 = 60;
 
-fn boot() -> String {
+pub fn boot() -> String {
     fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default().trim().to_string()
 }
 
@@ -49,7 +51,12 @@ impl Own {
         }
         let stopped = g.log.memory.get("state", "off").and_then(|t| t.split_once(' ')).filter(|s| s.0 == boot);
         if let Some(away) = stopped.and_then(|s| s.1.parse::<i64>().ok()).map(|t| time::now() - t).filter(|a| *a >= AWAY) {
-            g.note(CHECK, &format!("off {}", time::now()), format!("The guard was switched off for {away} s, without a restart of the computer"));
+            let text = format!("The guard was switched off for {away} s, without a restart of the computer");
+            // Setting it up anew takes a moment. Longer is worth knowing.
+            match away < LONG_AWAY {
+                true => g.note(CHECK, &format!("off {}", time::now()), text),
+                false => g.report_again(CHECK, text),
+            };
         }
         g.log.memory.set("state", "running", &boot);
         // Not to be left unwritten if it is killed right away.
@@ -105,11 +112,11 @@ impl Own {
             return;
         }
         self.seen = now;
-        let data = fs::read(&path).unwrap_or_default();
+        let data = super::log::read_file(&path).unwrap_or_default();
         let before = g.log.memory.get("state", "list").and_then(|v| v.split_once(' ')).and_then(|(n, p)| Some((n.parse::<usize>().ok()?, p.to_string())));
         if let Some((len, old)) = before {
             let kept = |d: &[u8]| d.get(..len).is_some_and(|d| print(d) == old);
-            let older = fs::read(g.log.dir().join("findings.old")).unwrap_or_default();
+            let older = super::log::read_file(&g.log.dir().join("findings.old")).unwrap_or_default();
             if !kept(&data) && !kept(&older) {
                 g.report_again(CHECK, "The list of alerts was changed or emptied by something other than Rasd. The journal still has them".into());
                 // Including what was just said.
@@ -120,7 +127,7 @@ impl Own {
     }
 
     fn remember(&mut self, g: &mut Guard) {
-        let data = fs::read(g.log.dir().join("findings")).unwrap_or_default();
+        let data = super::log::read_file(&g.log.dir().join("findings")).unwrap_or_default();
         g.log.memory.set("state", "list", &format!("{} {}", data.len(), print(&data)));
     }
 

@@ -29,7 +29,7 @@ fn all(home: &Path) -> impl Iterator<Item = (PathBuf, &'static str)> {
 
 /// Those that are in place, and still as they were made.
 pub fn placed(home: &Path) -> Vec<PathBuf> {
-    let ours = |(at, text): &(PathBuf, &str)| fs::read_to_string(at).is_ok_and(|t| t == *text);
+    let ours = |(at, text): &(PathBuf, &str)| super::log::read_file(at).is_ok_and(|t| t == text.as_bytes());
     all(home).filter(ours).map(|b| b.0).collect()
 }
 

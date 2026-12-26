@@ -6,7 +6,8 @@ use crate::kernel::asm::*;
 use crate::kernel::bpf::{self, When};
 use crate::kernel::btf::Btf;
 use crate::kernel::ring::{self, Ring};
-use crate::kernel::{Error, Part, offset};
+use crate::kernel::{Error, Part, note_file, offset};
+use super::identity::Id;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
@@ -28,7 +29,19 @@ const PARENT_LINKS: i16 = 64;
 const SPACE: i16 = 68;
 const PATH: i16 = 72;
 const PATH_LEN: i16 = 176;
-const NUMBER_AGAIN: i16 = PATH + PATH_LEN;
+/// Which file it is, and the group of users that it belongs to.
+const FILE: i16 = PATH + PATH_LEN;
+const FILE_DEVICE: i16 = FILE + 8;
+const USERS: i16 = FILE + 12;
+/// Where its files start, which for a container is a place of its own.
+const ROOT: i16 = FILE + 16;
+const ROOT_DEVICE: i16 = ROOT + 8;
+/// Whether another program runs it, as is so for scripts.
+const INTERPRETED: i16 = ROOT + 12;
+/// The first words that it was started with, after its name.
+const ARGS: i16 = ROOT + 16;
+const ARG_LEN: i16 = 80;
+const NUMBER_AGAIN: i16 = ARGS + 2 * ARG_LEN;
 const SIZE: usize = NUMBER_AGAIN as usize + 8;
 
 /// The size is part of the name, so that a program built for another one doesn't open it.
@@ -119,6 +132,24 @@ fn program(btf: &Btf, ring: &OwnedFd, count: &OwnedFd) -> Result<Vec<[u8; 8]>, E
     a.set(R2, NAME_LEN as i32);
     a.call(Helper::ProbeReadKernel);
 
+    a.load(U64, R1, R9, at("task_struct", "cred")?);
+    a.load(U64, R1, R1, at("cred", "user_ns")?);
+    a.load(U32, R1, R1, at("user_namespace", "ns.inum")?);
+    a.store(U32, R7, USERS, R1);
+    a.load(U64, R6, R9, at("task_struct", "fs")?);
+    a.load(U64, R6, R6, at("fs_struct", "root.dentry")?);
+    note_file(&mut a, btf, R6, R7, [ROOT, ROOT_DEVICE])?;
+    // Two names, unless the file itself is what runs.
+    a.load(U64, R1, R8, at("linux_binprm", "filename")?);
+    a.load(U64, R2, R8, at("linux_binprm", "interp")?);
+    let itself = a.label();
+    a.store_value(U32, R7, INTERPRETED, 0);
+    a.if_same(R1, R2, itself);
+    a.store_value(U32, R7, INTERPRETED, 1);
+    a.place(itself);
+    a.load(U64, R6, R8, at("linux_binprm", "file")?);
+    a.load(U64, R6, R6, at("file", "f_path.dentry")?);
+    note_file(&mut a, btf, R6, R7, [FILE, FILE_DEVICE])?;
     a.load(U64, R1, R8, at("linux_binprm", "file")?);
     a.load(U64, R1, R1, at("file", "f_inode")?);
     a.load(U32, R2, R1, at("inode", "i_nlink")?);
@@ -131,6 +162,32 @@ fn program(btf: &Btf, ring: &OwnedFd, count: &OwnedFd) -> Result<Vec<[u8; 8]>, E
     a.add(R1, PATH as i32);
     a.set(R2, PATH_LEN as i32);
     a.call(Helper::ProbeReadKernelStr);
+
+    // They lie one after the other, and the settings of the environment after them. Those may hold
+    // passwords, so nothing is read past the end.
+    let [first, second] = [ARGS, ARGS + ARG_LEN];
+    let read = a.label();
+    for slot in [first, second] {
+        a.store_value(U64, R7, slot, 0);
+    }
+    a.load(U64, R6, R9, at("task_struct", "mm")?);
+    a.load(U64, R6, R6, at("mm_struct", "arg_start")?);
+    // Its name is only read to get past it.
+    for (to, slot) in [(FP, MINE - ARG_LEN), (R7, first), (R7, second)] {
+        a.copy(R1, to);
+        a.add(R1, slot as i32);
+        a.set(R2, ARG_LEN as i32);
+        a.copy(R3, R6);
+        a.call(Helper::ProbeReadUserStr);
+        a.if_not_positive(R0, read);
+        a.add_other(R6, R0);
+        // What was cut off leaves no telling where the next one starts.
+        a.if_u32_is(R0, ARG_LEN as u32, read);
+        a.load(U64, R1, R9, at("task_struct", "mm")?);
+        a.load(U64, R1, R1, at("mm_struct", "arg_end")?);
+        a.if_same(R6, R1, read);
+    }
+    a.place(read);
 
     a.load(U64, R1, FP, MINE);
     a.store(U64, R7, NUMBER_AGAIN, R1);
@@ -162,6 +219,15 @@ pub struct Start {
     pub folder: u64,
     /// The number of the group of processes that it can see.
     pub space: u64,
+    /// The file that runs. For a script, the program that runs it.
+    pub file: Id,
+    /// The number of the group of users that it belongs to.
+    pub users: u32,
+    pub root: Id,
+    /// Whether it is a script.
+    pub interpreted: bool,
+    /// The first words that it was started with, after its name. One that was too long is cut off.
+    pub args: [String; 2],
 }
 
 fn parse(b: &[u8; SIZE]) -> Start {
@@ -180,15 +246,37 @@ fn parse(b: &[u8; SIZE]) -> Start {
         file_system: eight(FILE_SYSTEM),
         folder: eight(FOLDER),
         space: four(SPACE) as u64,
+        file: Id { device: four(FILE_DEVICE), inode: eight(FILE) },
+        users: four(USERS),
+        root: Id { device: four(ROOT_DEVICE), inode: eight(ROOT) },
+        interpreted: four(INTERPRETED) != 0,
+        args: [0, 1].map(|i| text(ARGS + i * ARG_LEN, ARG_LEN)),
     }
 }
 
 /// Reads what the kernel noted.
 pub struct Starts(Ring);
 
+impl Start {
+    /// The script that it was told to run, as it was given, and whether that is certain: a word
+    /// after others can belong to one of those. `None` for code that was given as text.
+    pub fn script(&self, shell: bool) -> Option<(&str, bool)> {
+        // For a shell, `-e` is a setting.
+        let text = |a: &str| a.starts_with('-') && !a.starts_with("--") && a.contains(if shell { &['c'][..] } else { &['c', 'm', 'e', 'p'] });
+        let at = self.args.iter().take_while(|a| !text(a)).position(|a| !a.is_empty() && !a.starts_with('-'))?;
+        let whole = self.args[at].len() < ARG_LEN as usize - 1;
+        whole.then(|| (self.args[at].as_str(), at == 0))
+    }
+}
+
 impl Starts {
+    /// Where it has read to, see `Ring`.
+    pub fn ring(&mut self) -> &mut Ring {
+        &mut self.0
+    }
+
     pub fn new(dir: &Path) -> Self {
-        Starts(Ring::new(pin(dir), count_pin(dir), SIZE))
+        Starts(Ring::new(pin(dir), count_pin(dir), SIZE, PLACES))
     }
 
     /// The programs that started since the last call, or `None` if the kernel doesn't note them.
@@ -214,8 +302,13 @@ mod tests {
         b[PATH as usize..][..4].copy_from_slice(b"./x\0");
         let s = parse(&b);
         assert_eq!((s.pid, s.path.as_str(), s.deleted), (42, "./x", true));
+        let script = |shell, a: &str, b: &str| Start { args: [a.into(), b.into()], ..parse(&[0; SIZE]) }.script(shell).map(|(s, sure)| (s.to_string(), sure));
+        assert_eq!(script(false, "x.py", "-c"), Some(("x.py".into(), true)));
+        assert_eq!(script(false, "-u", "x.py"), Some(("x.py".into(), false)));
+        assert_eq!(script(true, "-e", "x.sh"), Some(("x.sh".into(), false)));
+        assert_eq!([script(false, "-c", "x.py"), script(true, "-lc", "x"), script(true, "", ""), script(false, &"a".repeat(79), "")], [None, None, None, None]);
         // A name that fills its place has no end mark.
-        b[PATH as usize..NUMBER_AGAIN as usize].fill(b'a');
+        b[PATH as usize..FILE as usize].fill(b'a');
         assert_eq!(parse(&b).path.len(), PATH_LEN as usize);
     }
 }

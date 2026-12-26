@@ -11,10 +11,10 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
-/// Places in each circle. A power of two.
+/// Places in a circle that a lot goes through. A power of two, as all are.
 pub const PLACES: u32 = 4096;
 /// The largest entry.
-const LARGEST: usize = 512;
+const LARGEST: usize = 1024;
 
 pub fn four(entry: &[u8], at: i16) -> u32 {
     entry.get(at as usize..).and_then(|e| e.first_chunk()).map_or(0, |b| u32::from_ne_bytes(*b))
@@ -61,17 +61,20 @@ pub struct Ring {
     pin: PathBuf,
     count_pin: PathBuf,
     size: usize,
+    places: u64,
     tables: Option<Tables>,
     /// How many have been read.
     read: u64,
     /// How many were overwritten before they could be read.
     pub missed: u64,
+    /// How far an earlier reader got, and in which setup.
+    before: Option<(u64, u64)>,
 }
 
 impl Ring {
-    pub fn new(pin: PathBuf, count_pin: PathBuf, size: usize) -> Self {
+    pub fn new(pin: PathBuf, count_pin: PathBuf, size: usize, places: u32) -> Self {
         assert!((16..=LARGEST).contains(&size));
-        Ring { pin, count_pin, size, tables: None, read: 0, missed: 0 }
+        Ring { pin, count_pin, size, places: places as u64, tables: None, read: 0, missed: 0, before: None }
     }
 
     /// The entries since the last call, or `None` if the kernel doesn't write them. The first call
@@ -83,7 +86,14 @@ impl Ring {
         if new {
             let open = |p: &PathBuf| bpf::open_map(p).ok();
             self.tables = Some(Tables { ring: open(&self.pin)?, count: open(&self.count_pin)?, id });
-            self.read = self.count().ok()?.saturating_sub(PLACES as u64);
+            let count = self.count().ok()?;
+            self.read = count.saturating_sub(self.places);
+            if let Some((setup, read)) = self.before.take()
+                && setup == id.1
+                && read <= count
+            {
+                self.read = self.read.max(read);
+            }
         }
         let entries = self.read_new().ok();
         if new {
@@ -93,6 +103,16 @@ impl Ring {
         entries
     }
 
+    /// Which setup is read, and how far, for a later reader to go on from.
+    pub fn position(&self) -> Option<(u64, u64)> {
+        self.tables.as_ref().map(|t| (t.id.1, self.read)).or(self.before)
+    }
+
+    /// Leaves out what an earlier reader has already read.
+    pub fn resume(&mut self, before: (u64, u64)) {
+        self.before = Some(before);
+    }
+
     fn count(&self) -> io::Result<u64> {
         let tables = self.tables.as_ref().ok_or(io::ErrorKind::NotFound)?;
         Ok(u64::from_ne_bytes(bpf::lookup(&tables.count, 0)?))
@@ -100,14 +120,14 @@ impl Ring {
 
     fn entry(&self, at: u64) -> io::Result<Vec<u8>> {
         let tables = self.tables.as_ref().ok_or(io::ErrorKind::NotFound)?;
-        let mut entry = bpf::lookup::<LARGEST>(&tables.ring, (at % PLACES as u64) as u32)?.to_vec();
+        let mut entry = bpf::lookup::<LARGEST>(&tables.ring, (at % self.places) as u32)?.to_vec();
         entry.truncate(self.size);
         Ok(entry)
     }
 
     fn read_new(&mut self) -> io::Result<Vec<Vec<u8>>> {
         let count = self.count()?;
-        let oldest = count.saturating_sub(PLACES as u64);
+        let oldest = count.saturating_sub(self.places);
         if self.read < oldest {
             self.missed += oldest - self.read;
             self.read = oldest;
@@ -125,7 +145,7 @@ impl Ring {
             self.read += 1;
         }
         // Whatever the kernel may have begun to overwrite meanwhile can be half of each.
-        let oldest = self.count()?.saturating_sub(PLACES as u64 - 1);
+        let oldest = self.count()?.saturating_sub(self.places - 1);
         let read = out.len();
         out.retain(|(at, _)| *at >= oldest);
         self.missed += (read - out.len()) as u64;

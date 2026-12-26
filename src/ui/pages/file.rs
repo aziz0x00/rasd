@@ -5,7 +5,11 @@ use super::*;
 pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
     let t = ui.theme;
     let Some(file) = &ui.file else { return };
-    for line in over::wrap(&file.path.display().to_string(), a.w).iter().take(3) {
+    let path = file.path.display().to_string();
+    let mut lines = over::wrap(&path, a.w);
+    lines.truncate(3);
+    c.paragraph(a.x, a.y, &path, &lines);
+    for line in &lines {
         c.bold(a.x, a.y, line, t.strong);
         a = a.down(1);
     }
@@ -13,7 +17,7 @@ pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
     for (name, value) in &file.facts {
         if a.tall() > 0 {
             c.put(a.x, a.y, name, t.dim);
-            c.put(a.x + 10, a.y, &cut(value, a.w - 10), t.text);
+            c.put_cut(a.x + 10, a.y, a.w - 10, value, t.text);
             a = a.down(1);
         }
     }
@@ -49,7 +53,7 @@ pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
             c.right(a.x + gutter - 2, y, &(i + 1).to_string(), t.faint);
         }
         let (x, w) = (a.x + gutter, a.w - gutter);
-        if on { c.slide(x, y, w, line, t.strong) } else { c.put(x, y, &cut(line, w), t.text) };
+        if on { c.slide(x, y, w, line, t.strong) } else { c.put_cut(x, y, w, line, t.text) };
     }
     mark(ui, c, Area { x: a.x + gutter, w: a.w - gutter, ..a }, 0);
     edges(c, a, rows.len(), from, at);

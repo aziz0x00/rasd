@@ -55,6 +55,8 @@ pub struct Task {
     pub parent: i32,
     pub app: App,
     pub name: String,
+    /// Its path in the cgroup tree.
+    pub cgroup: Rc<str>,
     pub user: Rc<str>,
     /// With its arguments. Empty for the kernel's own threads.
     pub command: Rc<str>,
@@ -111,6 +113,9 @@ pub struct Live {
     recent: VecDeque<Row>,
     /// Time, seconds covered and totals, for the last five minutes.
     pub trail: VecDeque<(i64, u32, [u64; SYS_COLS])>,
+    store: Store,
+    /// What the recorder had yet to write when this started.
+    late: Late,
     pub now: Option<Row>,
     machinist: Machinist,
     pub machine: Machine,
@@ -145,6 +150,19 @@ pub struct Live {
     pub talks: Vec<Talk>,
 }
 
+/// The recorder writes once a minute, so the last seconds before the start may come later.
+#[derive(Default)]
+struct Late {
+    /// The first second that was measured here.
+    from: Option<i64>,
+    /// What the newest file was like when it was last read.
+    read: Option<(PathBuf, u64)>,
+    done: bool,
+}
+
+/// After this many seconds, what has not been written never will be.
+const LATE: i64 = 150;
+
 pub const TRAIL: usize = 300;
 pub const TASK_TRAIL: usize = 120;
 const RECENT: usize = 4;
@@ -157,6 +175,7 @@ impl Live {
     /// Starts with what the recorder wrote last, which is at most about a minute old.
     pub fn start(store: &Store) -> Self {
         let now = time::now();
+        store.ask_for_seconds();
         let past = store.range(&SECONDS, now - TRAIL as i64, now).unwrap_or_default();
         let last = past.last().filter(|r| r.ts > now - 90).map_or(i64::MAX, |r| r.ts);
         let (send, starting) = mpsc::channel();
@@ -169,6 +188,8 @@ impl Live {
         });
         let mut machinist = Machinist::new();
         Live {
+            store: store.clone(),
+            late: Late::default(),
             looks: VecDeque::new(),
             taken: time::awake(),
             sampler: None,
@@ -234,6 +255,7 @@ impl Live {
         let row = sampler.sample(time::now())?;
         self.taken = time::awake();
         self.trail.push_back((row.ts, row.secs, row.sys));
+        self.catch_up(row.ts);
         // Seconds before a pause are older than their number says.
         self.trail.retain(|t| (0..TRAIL as i64).contains(&(row.ts - t.0)));
         // After a pause, the average of the pause would hide what happens now.
@@ -254,6 +276,26 @@ impl Live {
         self.looks.extend(self.sampler.as_ref().map(used));
         self.looks.drain(..self.looks.len().saturating_sub(RECENT));
         Ok(())
+    }
+
+    /// Takes what the recorder wrote about the time before the first second measured here.
+    fn catch_up(&mut self, now: i64) {
+        let from = *self.late.from.get_or_insert(now);
+        if self.late.done {
+            return;
+        }
+        self.late.done = now - from >= LATE;
+        let newest = self.store.newest_seconds();
+        if newest == self.late.read {
+            return;
+        }
+        let Ok(past) = self.store.range(&SECONDS, now - TRAIL as i64 + 1, from) else { return };
+        self.late.read = newest;
+        self.late.done |= past.last().is_some_and(|r| r.ts + r.secs as i64 >= from);
+        self.trail.retain(|t| t.0 >= from);
+        for r in past.iter().rev() {
+            self.trail.push_front((r.ts, r.secs, r.sys));
+        }
     }
 
     /// Chooses what to read about processes.
@@ -335,7 +377,7 @@ impl Live {
                     _ => [f64::NAN; 2],
                 };
                 tasks.push(Task {
-                    pid: p.pid, parent: p.parent, app: p.app.into(), name: p.name.into(), stat: *p.stat,
+                    pid: p.pid, parent: p.parent, app: p.app.into(), name: p.name.into(), cgroup: p.cgroup.into(), stat: *p.stat,
                     cpu: self.percent(p.stat.time.saturating_sub(had), *then),
                     mem: 0.0, shared: 0.0, swap: 0.0, disk, user: "".into(), command: "".into(),
                 });
@@ -970,5 +1012,26 @@ mod tests {
         assert_eq!(spread(&v, 1), [Some(2.0)]);
         assert_eq!(spread(&v[..2], 4), [Some(1.0), Some(1.0), Some(3.0), Some(3.0)]);
         assert_eq!(spread(&v[..2], 0), []);
+    }
+
+    #[test]
+    fn fills_in_what_was_written_late() {
+        let dir = std::env::temp_dir().join(format!("rasd-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = time::now();
+        let row = |ts| Row { ts, secs: 1, sys: [0; SYS_COLS], peak_ts: ts, peak_app: None, apps: Vec::new() };
+        let mut recorder = crate::store::Recorder::open(Store::open(&dir), now - 60).unwrap();
+        (now - 60..now - 30).for_each(|ts| recorder.push(row(ts)).unwrap());
+        let mut live = Live::start(&Store::open(&dir));
+        // The first second measured here, before the recorder wrote what it holds.
+        live.trail = VecDeque::from([(now, 1, [0; SYS_COLS])]);
+        live.catch_up(now);
+        (now - 30..now).for_each(|ts| recorder.push(row(ts)).unwrap());
+        recorder.answer().unwrap();
+        live.catch_up(now + 1);
+        let seconds: Vec<i64> = live.trail.iter().map(|t| t.0).collect();
+        assert_eq!(seconds, (now - 60..=now).collect::<Vec<_>>());
+        assert!(live.late.done);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

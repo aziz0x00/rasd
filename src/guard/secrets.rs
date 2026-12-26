@@ -1,5 +1,6 @@
 //! Which files hold keys and passwords, and which programs have a reason to read them.
 
+use super::identity::is_packaged;
 use super::managers;
 use std::path::Path;
 
@@ -100,13 +101,6 @@ fn usual(kind: Kind) -> &'static [&'static str] {
     }
 }
 
-/// Where packages put programs.
-fn is_packaged(path: &str) -> bool {
-    ["/usr/", "/opt/", "/bin/", "/sbin/", "/nix/store/", "/gnu/store/", "/var/lib/flatpak/", "/app/", "/snap/"]
-        .iter()
-        .any(|d| path.starts_with(d))
-}
-
 pub fn file_name(path: &str) -> &str {
     path.trim_end_matches(" (deleted)").rsplit('/').next().unwrap_or(path)
 }
@@ -141,7 +135,7 @@ pub fn is_own(path: &str) -> bool {
     let here = std::env::current_exe().ok();
     let Some(here) = here.as_deref().and_then(Path::parent) else { return false };
     ["rasd", "rasd-recorder"].contains(&name)
-        && (path.parent() == Some(here) || std::fs::read(path).is_ok_and(|a| std::fs::read(here.join(name)).is_ok_and(|b| a == b)))
+        && (path.parent() == Some(here) || super::log::read_file(path).is_ok_and(|a| super::log::read_file(&here.join(name)).is_ok_and(|b| a == b)))
 }
 
 #[cfg(test)]

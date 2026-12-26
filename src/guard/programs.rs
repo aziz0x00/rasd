@@ -2,6 +2,9 @@
 
 use super::Guard;
 use super::built::Family;
+pub use super::identity::exe;
+use super::identity::Id;
+use super::opens::Open;
 use super::startup::Owned;
 use super::starts::Start;
 use std::collections::{HashMap, HashSet};
@@ -35,6 +38,18 @@ const TEMPORARY: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/"];
 const TEMPORARY_FOLDER: &str = "was started from a folder for temporary files";
 const HIDDEN_FOLDER: &str = "was started from a hidden folder";
 const DELETED: &str = "deleted its own file as it started";
+
+/// Said instead if something else did it, as an update does.
+const REPLACED: &str = "lost its own file to another program as it started";
+
+/// Whether a program got rid of its own file, or whoever started it did and left nothing in its
+/// place. `None` if the kernel didn't note who it was.
+fn is_own_loss(lost: &[Open], pid: i32, parent: Option<i32>, file: Id, path: &str) -> Option<bool> {
+    let by = lost.iter().rev().find(|o| (o.device, o.inode) == (file.device, file.inode))?;
+    let under = |pid: i32| by.pid == pid || by.parents.contains(&pid);
+    // One that went on as a copy of itself still runs the same file.
+    Some(under(pid) || by.exe == file || parent.is_some_and(|p| p > 1 && under(p)) && !Path::new(path).exists())
+}
 
 /// Why a program shouldn't be running from where it is.
 pub fn oddity(path: &str) -> Option<&'static str> {
@@ -91,7 +106,7 @@ fn means_little(path: &str, why: &str) -> bool {
     }
 }
 
-fn in_system(path: &str) -> bool {
+pub fn in_system(path: &str) -> bool {
     ["/usr/", "/etc/", "/var/", "/opt/", "/bin/", "/lib/", "/boot/", "/run/"].iter().any(|d| path.starts_with(d))
 }
 
@@ -161,6 +176,8 @@ pub fn without_numbers(path: &str) -> String {
 
 /// Who started a program.
 pub struct Starter<'a> {
+    /// The program itself, if it may still run.
+    pub pid: Option<i32>,
     pub uid: Option<u32>,
     pub parent: Option<i32>,
     pub name: &'a str,
@@ -174,8 +191,22 @@ pub struct Starter<'a> {
 /// noted. It is reported if another sign comes with it: the program runs as root, an installer
 /// started it, or it goes on the network, which `connect` looks at.
 pub fn check_start(g: &mut Guard, path: &str, by: &Starter) {
-    let Some(why) = oddity(path) else { return };
+    let Some(mut why) = oddity(path) else { return };
     let shown = path.strip_suffix(" (deleted)").unwrap_or(path);
+    if why == DELETED
+        && let Some(pid) = by.pid
+        && let Some(file) = Id::of_process(pid)
+        && is_own_loss(&g.lost_files, pid, by.parent, file, shown) == Some(false)
+    {
+        why = REPLACED;
+        // Where it lies can still be odd.
+        if let Some(place) = oddity(shown) {
+            why = place;
+        } else {
+            g.note(STARTS, &format!("{shown} {why}"), format!("{shown} {why}"));
+            return;
+        }
+    }
     let build = is_build(shown, by.parent.and_then(exe).as_deref(), by.name)
         || shown.starts_with("/tmp/") && by.parent.is_some_and(|p| is_package_build(shown, p));
     if g.allowed(shown) || build {
@@ -288,7 +319,7 @@ pub fn check_noted(g: &mut Guard, s: &Start, family: &dyn Fn() -> Family) -> Opt
             }
         }
     };
-    check_start(g, &found, &Starter { uid: Some(s.uid), parent: Some(s.parent), name: &s.parent_name, family });
+    check_start(g, &found, &Starter { pid: Some(s.pid), uid: Some(s.uid), parent: Some(s.parent), name: &s.parent_name, family });
     Some(found).filter(|p| p.starts_with('/'))
 }
 
@@ -401,10 +432,6 @@ impl Poll {
         }
         out
     }
-}
-
-pub fn exe(pid: i32) -> Option<String> {
-    Some(fs::read_link(format!("/proc/{pid}/exe")).ok()?.to_string_lossy().into_owned())
 }
 
 /// The value of one line of `/proc/<pid>/status`.
@@ -664,6 +691,7 @@ mod tests {
             // No process has this id, so only what was noted counts.
             pid: i32::MAX, uid: 1000, start: 1, parent: i32::MAX, parent_name: "sh".into(), path: path.into(),
             deleted: false, parent_deleted: false, file_system: 0xef53, folder: 0xef53, space: 0,
+            file: Default::default(), users: 0, root: Default::default(), interpreted: false, args: Default::default(),
         };
         let check = |s: Start| {
             let mut g = Guard::for_test("noted");
@@ -709,7 +737,7 @@ mod tests {
             let mut g = Guard::for_test("weighs");
             g.sees_connections = sees;
             let family = || Family::by(parents);
-            check_start(&mut g, path, &Starter { uid: Some(uid), parent: None, name: parents[0], family: &family });
+            check_start(&mut g, path, &Starter { pid: None, uid: Some(uid), parent: None, name: parents[0], family: &family });
             (g.found().len(), g.noted().len())
         };
         let (shell, npm) = (&["zsh", "claude"][..], &["sh", "npm install", "zsh"][..]);
@@ -728,9 +756,26 @@ mod tests {
         // What was noted is told once root runs it.
         let mut g = Guard::for_test("weighs-later");
         for uid in [1000, 1000, 0, 0] {
-            check_start(&mut g, "/tmp/x", &Starter { uid: Some(uid), parent: None, name: "sh", family: &Family::default });
+            check_start(&mut g, "/tmp/x", &Starter { pid: None, uid: Some(uid), parent: None, name: "sh", family: &Family::default });
         }
         assert_eq!((g.found().len(), g.noted().len()), (1, 1));
+    }
+
+    #[test]
+    fn tells_who_took_a_program_away() {
+        let (me, gone, there) = (Id { device: 1, inode: 7 }, "/no/such/x", "/");
+        let shell = Id { device: 1, inode: 8 };
+        let by = |pid: i32, parents: [i32; 4], exe: Id| [Open { device: 1, inode: 7, pid, parents, exe, ..Open::default() }];
+        let own = |by: &[Open], path: &str| is_own_loss(by, 50, Some(40), me, path);
+        assert_eq!(own(&[], gone), None);
+        // Itself, what it started, or a copy of it that went on alone.
+        for by in [by(50, [40, 1, 0, 0], me), by(51, [50, 40, 1, 0], shell), by(60, [1, 0, 0, 0], me)] {
+            assert_eq!((own(&by, gone), own(&by, there)), (Some(true), Some(true)));
+        }
+        // Whoever started it, and then leaves nothing, or puts a new one there.
+        let starter = by(52, [40, 1, 0, 0], shell);
+        assert_eq!((own(&starter, gone), own(&starter, there)), (Some(true), Some(false)));
+        assert_eq!(own(&by(70, [60, 1, 0, 0], shell), gone), Some(false));
     }
 
     impl Start {

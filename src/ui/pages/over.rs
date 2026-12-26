@@ -20,7 +20,7 @@ const KEYS: [(&str, &[(&str, &str)]); 7] = [
         ("q", "quit"),
     ]),
     ("Time", &[("[ ]", "earlier, later"), ("- +", "longer, shorter")]),
-    ("Mouse", &[("click", "select, then open"), ("wheel", "move")]),
+    ("Mouse", &[("click", "select, then open"), ("wheel", "move"), ("drag", "copy text")]),
     ("Lists", &[
         ("h l", "sort column"),
         ("r", "reverse"),
@@ -75,6 +75,7 @@ fn window(c: &mut Canvas, w: i32, h: i32) -> Area {
     let (x, y) = ((c.w - w) / 2, (c.h - h) / 2);
     c.wipe(x, y, w, h, c.t.band);
     c.hit(x, y, w, h, Act::Nothing);
+    c.region(x + 1, y, w - 2, h);
     Area { x: x + 3, y: y + 1, w: w - 6, end: y + h - 1 }
 }
 

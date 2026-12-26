@@ -7,7 +7,7 @@ StartLimitIntervalSec=0
 
 [Service]
 User=%i
-ExecStart=/usr/local/bin/rasd-recorder
+ExecStart=/usr/local/lib/rasd/rasd-recorder
 # Whatever ends or freezes it, it starts again.
 Restart=always
 RestartSec=2

@@ -204,6 +204,10 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
         if c.w >= 110 {
             from = c.put(from, y, "or S for history and alerts", t.dim) + 3;
         }
+    } else if ui.guard_old {
+        c.hit(from, y - 1, 24, 3, Act::Press(Key::Char('S')));
+        from = c.put(from, y, "Guard out of date", t.warn) + 1;
+        from = c.bold(from, y, "S", t.text) + 3;
     } else if !ui.history.recording {
         // Who didn't want it doesn't have to be warned.
         from = c.put(from, y, "Not recording", if ui.config.setup == "skipped" { t.faint } else { t.warn }) + 3;
@@ -605,6 +609,7 @@ fn command_ink(ui: &Ui, text: &str, script: bool, program: bool, faint: bool) ->
 
 /// A command over several lines, of which `lines` are what [`over::wrap`] made of `text`.
 fn command_lines(c: &mut Canvas, x: i32, y: i32, text: &str, ink: &[Rgb], lines: &[String]) {
+    c.paragraph(x, y, text, lines);
     let all: Vec<char> = text.chars().collect();
     let mut at = 0;
     for (line, y) in lines.iter().zip(y..) {

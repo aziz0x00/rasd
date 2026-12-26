@@ -64,7 +64,9 @@ lists beside it, and `h` `l` switch between those lists. An address opens with t
 process any signal, chosen from a list or by its number, and `n` changes its priority. `space` tags
 processes, so that both go to all of them. `p` pauses the list. `Ctrl-O` goes
 back through the screens you were on and `Ctrl-I` forth again, or alt with the arrows where the terminal
-can't tell `Ctrl-I` from tab. `?` shows all keys. The mouse works too.
+can't tell `Ctrl-I` from tab. `?` shows all keys. The mouse works too, and dragging over text copies it. A drag stays in the column where it started, and
+wrapped or shortened text is copied whole. Where the terminal doesn't take what is copied, Shift and
+drag selects in its own way.
 
 ## From an alert to its cause
 

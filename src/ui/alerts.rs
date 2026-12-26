@@ -268,6 +268,12 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
         (a.name, a.reason, a.serious) = (name, reason.into(), serious);
     };
     match f.check.as_str() {
+        "Programs" if text.contains(" passed itself off as ") => {
+            let (path, claimed) = text.split_once(" passed itself off as ")?;
+            set(last(path), "borrowed name", true);
+            a.facts.push(("Program", path.into()));
+            a.facts.push(("Passed as", claimed.into()));
+        }
         "Programs" => {
             let (what, by) = match text.rsplit_once(", started by ") {
                 Some((what, by)) => (what, Some(by)),
@@ -589,6 +595,7 @@ mod tests {
             ("Tampering", "The shell history /home/a/.zsh_history was emptied or removed", ".zsh_history", "emptied", false),
             ("Tampering", "The firewall no longer keeps new connections out", "firewall", "switched off", true),
             ("Tampering", "Protection lowered: x (kernel.kptr_restrict went from 2 to 0)", "kernel.kptr_restrict", "protection lowered", true),
+            ("Programs", "/home/a/x passed itself off as /usr/bin/ssh", "x", "borrowed name", true),
             ("Programs", "/memfd:x was started from memory, without a file", "x", "running from memory", true),
             ("Startup", "New service of yours: /home/me/.config/systemd/user/a.service, which starts /x", "a.service", "new service", false),
             ("Startup", "Changed list of keys that can log in: /home/me/.ssh/authorized_keys", "authorized_keys", "changed login key", true),
