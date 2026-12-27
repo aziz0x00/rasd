@@ -1,47 +1,29 @@
-//! Tells when the guard itself was interfered with: it was killed, it was off for a while, its list
-//! of alerts was altered, or its part in the kernel was switched off.
-//!
-//! What runs as the user can do all of this. It can't be stopped, but it needn't go unnoticed.
-
 use super::Guard;
 use crate::time;
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 pub const CHECK: &str = "Guard";
 
-/// Seconds of being off that are worth a word. A restart takes less.
 const AWAY: i64 = 5;
-/// Seconds of being off that are worth an alert.
 const LONG_AWAY: i64 = 60;
 
 pub fn boot() -> String {
     fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default().trim().to_string()
 }
 
-fn print(data: &[u8]) -> String {
-    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Seconds that an update may take to put Rasd's own parts back.
 const UPDATE: f64 = 20.0;
 
 #[derive(Default)]
 pub struct Own {
-    /// The program that runs, the file it was, and since when that file is another.
     program: Option<(PathBuf, u64)>,
     replaced: Option<f64>,
-    /// Since when the kernel notes nothing.
     deaf: Option<f64>,
-    /// When the list of alerts last changed, and how long it was. A file's time can be set back,
-    /// but not the time its record changed.
     seen: Option<(i64, i64, u64)>,
 }
 
 impl Own {
-    /// Called once the guard has started. Tells what happened while it didn't run.
     pub fn started(&mut self, g: &mut Guard) {
         let program = std::env::current_exe().ok();
         self.program = program.and_then(|p| fs::metadata(&p).ok().map(|m| (p, m.ino())));
@@ -49,17 +31,25 @@ impl Own {
         if g.log.memory.get("state", "running") == Some(&boot) {
             g.report_again(CHECK, "The guard was ended without warning. What happened meanwhile may have gone unnoticed".into());
         }
-        let stopped = g.log.memory.get("state", "off").and_then(|t| t.split_once(' ')).filter(|s| s.0 == boot);
+        let stopped = g.log.memory.get("state", "off").map(String::from);
+        let stopped = stopped.as_deref().and_then(|t| t.split_once(' ')).filter(|s| s.0 == boot);
+        let update = self.program.as_ref().map(|p| p.1.to_string());
+        let same = update.as_deref() == g.log.memory.get("state", "program");
+        if let Some(program) = &update {
+            g.log.memory.set("state", "program", program);
+        }
+        let briefly = stopped.and_then(|s| s.1.parse::<i64>().ok()).is_some_and(|t| time::now() - t < AWAY);
+        if briefly && same {
+            g.note(CHECK, &format!("restarted {}", time::now()), "The guard was restarted, though it wasn't updated".into());
+        }
         if let Some(away) = stopped.and_then(|s| s.1.parse::<i64>().ok()).map(|t| time::now() - t).filter(|a| *a >= AWAY) {
             let text = format!("The guard was switched off for {away} s, without a restart of the computer");
-            // Setting it up anew takes a moment. Longer is worth knowing.
             match away < LONG_AWAY {
                 true => g.note(CHECK, &format!("off {}", time::now()), text),
                 false => g.report_again(CHECK, text),
             };
         }
         g.log.memory.set("state", "running", &boot);
-        // Not to be left unwritten if it is killed right away.
         let _ = g.log.memory.save();
     }
 
@@ -68,8 +58,6 @@ impl Own {
         g.log.memory.set("state", "off", &format!("{} {}", boot(), time::now()));
     }
 
-    /// An update replaces Rasd's program and restarts it. Replaced without a restart is another
-    /// matter.
     pub fn check_program(&mut self, g: &mut Guard) {
         let Some((path, was)) = &self.program else { return };
         if fs::metadata(path).is_ok_and(|m| m.ino() == *was) {
@@ -79,10 +67,8 @@ impl Own {
         }
     }
 
-    /// Processes made to look like something else.
     pub fn check_disguises(&mut self, g: &mut Guard) {
         for pid in super::programs::pids().unwrap_or_default() {
-            // Only the kernel's own tasks have names in brackets, and no program file.
             let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
             let name = line.split(|b| *b == 0).next().unwrap_or_default();
             if name.starts_with(b"[")
@@ -103,7 +89,6 @@ impl Own {
         }
     }
 
-    /// The list of alerts only ever grows, except when it is started anew.
     pub fn check_list(&mut self, g: &mut Guard) {
         let path = g.log.dir().join("findings");
         let meta = fs::metadata(&path).ok();
@@ -115,11 +100,10 @@ impl Own {
         let data = super::log::read_file(&path).unwrap_or_default();
         let before = g.log.memory.get("state", "list").and_then(|v| v.split_once(' ')).and_then(|(n, p)| Some((n.parse::<usize>().ok()?, p.to_string())));
         if let Some((len, old)) = before {
-            let kept = |d: &[u8]| d.get(..len).is_some_and(|d| print(d) == old);
+            let kept = |d: &[u8]| d.get(..len).is_some_and(|d| super::startup::hash(d) == old);
             let older = super::log::read_file(&g.log.dir().join("findings.old")).unwrap_or_default();
             if !kept(&data) && !kept(&older) {
                 g.report_again(CHECK, "The list of alerts was changed or emptied by something other than Rasd. The journal still has them".into());
-                // Including what was just said.
                 return self.remember(g);
             }
         }
@@ -128,10 +112,27 @@ impl Own {
 
     fn remember(&mut self, g: &mut Guard) {
         let data = super::log::read_file(&g.log.dir().join("findings")).unwrap_or_default();
-        g.log.memory.set("state", "list", &format!("{} {}", data.len(), print(&data)));
+        g.log.memory.set("state", "list", &format!("{} {}", data.len(), super::startup::hash(&data)));
     }
 
-    /// Told what the guard can see of starting programs, which needs the part in the kernel.
+    pub fn check_part(&mut self, g: &mut Guard, dir: &std::path::Path) {
+        const LOADER: &str = "/usr/local/bin/rasd-setup";
+        let number = |p: &std::path::Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino(), m.ctime()));
+        let Some((part, loader)) = number(dir).zip(number(LOADER.as_ref())) else { return };
+        let part = format!("{} {}.{}.{}", boot(), part.0, part.1, part.2);
+        let loader = format!("{}.{}", loader.1, loader.2);
+        let before = |k: &str| g.log.memory.get("state", k).map(String::from);
+        let (was, by) = (before("part"), before("loader"));
+        if was.as_ref() == Some(&part) {
+            return;
+        }
+        if was.is_some_and(|w| w.starts_with(&boot())) && by.as_ref() == Some(&loader) {
+            g.note(CHECK, &format!("part {part}"), "Rasd's part in the kernel was restarted, though it wasn't updated".into());
+        }
+        g.log.memory.set("state", "part", &part);
+        g.log.memory.set("state", "loader", &loader);
+    }
+
     pub fn kernel(&mut self, g: &mut Guard, there: bool) {
         let boot = boot();
         if there {
@@ -160,7 +161,6 @@ mod tests {
         g.report_again("x", "second".into());
         own.check_list(&mut g);
         assert_eq!(g.found().len(), 2);
-        // Moved aside, as Rasd does when it grows large.
         fs::rename(&list, list.with_extension("old")).unwrap();
         g.report_again("x", "third".into());
         own.check_list(&mut g);

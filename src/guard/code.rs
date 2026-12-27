@@ -1,13 +1,7 @@
-//! Signs in code that ordinary installers, build scripts and extensions don't show.
-//!
-//! Each one was tried on 55 well-known install scripts and is absent from all of them. What an
-//! installer also does, such as downloading a program and running it, isn't a sign.
-
 use super::install::{decodes, fetches, runs_input};
 use super::log::{plain, short};
 use super::shell;
 
-/// Files that hold passwords, keys or money. Paths are written the way code names them.
 const SECRETS: &[(&str, &str)] = &[
     (".ssh/id_", "SSH keys"),
     (".aws/credentials", "AWS keys"),
@@ -26,23 +20,18 @@ const SECRETS: &[(&str, &str)] = &[
     ("solana/id.json", "wallets"),
 ];
 
-/// How the sign for one of them starts.
 pub const KEYS: &str = "names files with";
-/// The same for three other signs.
 pub const PACKED: &str = "holds a long piece";
 pub const UNPACKS: &str = "runs code that it unpacks from text";
 pub const SPELLS: &str = "spells words as numbers";
-/// Places where data is dropped or picked up without a name attached.
 const DROPS: &[&str] = &[
     "pastebin.com/raw", "paste.rs", "termbin.com", "transfer.sh", "ngrok.io", "ngrok-free.app",
     "trycloudflare.com", "webhook.site", "requestbin", "oast.fun", "oast.pro", "interact.sh",
     "discord.com/api/webhooks", "discordapp.com/api/webhooks", "api.telegram.org/bot",
 ];
 
-/// Text without spaces that is this long is a program or data, not a name or a checksum.
 const LONG: usize = 400;
 
-/// What is wrong with a shell script, in a few words each. None is no proof that it is harmless.
 pub fn script_signs(text: &str) -> Vec<String> {
     let mut out = signs(text);
     let mut add = |what: &str, line: &str| out.push(format!("{what}: {}", short(&plain(line.trim()), 100)));
@@ -53,7 +42,6 @@ pub fn script_signs(text: &str) -> Vec<String> {
         add("opens a connection from the shell itself", l);
     }
     let commands = shell::commands(text);
-    // The last command that unpacks something, while what it writes is passed on.
     let (mut unpacks, mut decoded) = (None, None);
     for c in &commands {
         if !c.piped {
@@ -88,12 +76,10 @@ pub fn script_signs(text: &str) -> Vec<String> {
     out
 }
 
-/// Whether a line writes letters as numbers, as in `$'\x63url'`.
 pub fn spells_out(line: &str) -> bool {
     line.split("$'\\").skip(1).any(|r| r.starts_with(['x', 'u', 'U']) || r.starts_with(|c: char| c.is_digit(8)) && !r.starts_with("0'"))
 }
 
-/// The signs that mean the same in any language.
 pub fn signs(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut secrets: Vec<&str> = SECRETS.iter().filter(|(s, _)| text.contains(s)).map(|s| s.1).collect();
@@ -111,7 +97,6 @@ pub fn signs(text: &str) -> Vec<String> {
     if text.as_bytes().split(|c| !word(*c)).any(|w| w.len() >= LONG && is_packed(w)) {
         out.push(format!("{PACKED} of unreadable text"));
     }
-    // Eight in a row carry data. One or two are part of an emoji or of written Arabic.
     let (mut run, mut most) = (0, 0);
     for c in text.chars() {
         let hidden = matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2064}' | '\u{fe00}'..='\u{fe0f}'
@@ -125,7 +110,6 @@ pub fn signs(text: &str) -> Vec<String> {
     out
 }
 
-/// Whether a shell script feeds a download to a shell.
 pub fn runs_download(text: &str) -> Option<String> {
     let commands = shell::commands(text);
     let found = commands.windows(2).find(|c| {
@@ -134,15 +118,12 @@ pub fn runs_download(text: &str) -> Option<String> {
     found.map(|c| format!("runs what it downloads: {}", short(&plain(&c[0].words.join(" ")), 100)))
 }
 
-/// Signs in the JavaScript of an extension. Tried on 231 updates of 59 extensions, none of which
-/// showed any. Large programs name many files and servers, so not all signs count there.
 pub fn extension_signs(text: &str) -> Vec<String> {
     let mut out: Vec<String> = signs(text).into_iter().filter(|s| s.contains("invisible") || s.contains("without a name")).collect();
     out.extend(js_signs(text));
     out
 }
 
-/// The signs that only JavaScript has.
 pub fn js_signs(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let near = |a: &str, b: &[&str]| {
@@ -170,23 +151,19 @@ pub fn js_signs(text: &str) -> Vec<String> {
     out
 }
 
-/// Whether a long word looks encoded: letters of both cases and digits, or escaped bytes.
 fn is_packed(w: &[u8]) -> bool {
     let has = |f: fn(&u8) -> bool| w.iter().filter(|c| f(c)).count() > w.len() / 50;
     has(u8::is_ascii_digit) && has(u8::is_ascii_lowercase) && (has(u8::is_ascii_uppercase) || has(|c| *c == b'\\'))
 }
 
-/// A public IPv4 address right after `://`.
 fn bare_address(rest: &str) -> Option<String> {
     let end = rest.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len());
     let ip: std::net::Ipv4Addr = rest[..end].parse().ok()?;
     let next = rest[end..].chars().next();
     let ours = ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || ip.is_documentation();
-    // `1.2.3.4.example.org` is a name.
     (!ours && !next.is_some_and(|c| c.is_ascii_alphabetic() || c == '-')).then(|| ip.to_string())
 }
 
-/// Lines that aren't comments.
 fn lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines().filter(|l| !l.trim_start().starts_with('#'))
 }

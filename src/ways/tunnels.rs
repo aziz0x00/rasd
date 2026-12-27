@@ -1,21 +1,14 @@
-//! Programs that let others in without an open port: they connect to a server outside, which
-//! sends back whoever comes to it.
-
 use super::{args, pids};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tunnel {
     pub program: String,
-    /// Whether anyone on the internet may be let in, or only the server that it connects to.
     pub public: bool,
-    /// Where on this side it leads, if the command says so.
     pub to: Option<String>,
     pub pid: i32,
 }
 
-/// Programs that make tunnels, and a word that must be in the command, if they also do other
-/// things.
 const PROGRAMS: &[(&str, &[&str])] = &[
     ("cloudflared", &["tunnel", "--url"]),
     ("ngrok", &["http", "tcp", "tls", "start"]),
@@ -34,7 +27,6 @@ const PROGRAMS: &[(&str, &[&str])] = &[
     ("pagekite.py", &[]),
 ];
 
-/// The tunnel that a command makes. Nothing else of the command is kept.
 fn read(pid: i32, args: &[String]) -> Option<Tunnel> {
     let last = |a: &String| a.rsplit('/').next().unwrap_or(a).to_string();
     let first = last(args.first()?);
@@ -50,7 +42,6 @@ fn read(pid: i32, args: &[String]) -> Option<Tunnel> {
         return Some(Tunnel { program, public: false, to: end(to), pid });
     }
     let words = PROGRAMS.iter().find(|p| p.0 == program)?.1;
-    // Its setup commands make no tunnel.
     let setup = |a: &String| ["login", "list", "create", "delete", "info", "route", "status", "--version", "--help"].contains(&a.as_str());
     let named = |a: &String| words.contains(&a.split('=').next().unwrap_or(a));
     if args.iter().any(setup) || !words.is_empty() && !args.iter().any(named) {
@@ -59,8 +50,6 @@ fn read(pid: i32, args: &[String]) -> Option<Tunnel> {
     Some(Tunnel { program, public: true, to: target(args), pid })
 }
 
-/// Where a command says that its tunnel leads. Only the places meant for that are read, because
-/// others can hold passwords.
 fn target(args: &[String]) -> Option<String> {
     const FLAGS: [&str; 3] = ["--url", "--port", "-p"];
     const WORDS: [&str; 7] = ["http", "tcp", "tls", "local", "funnel", "public", "private"];
@@ -73,21 +62,18 @@ fn target(args: &[String]) -> Option<String> {
     flag.or_else(after)
 }
 
-/// Where the first `-R` of an SSH command leads. The outer `None` means that there is none.
 fn ssh(args: &[String]) -> Option<Option<String>> {
     const WITH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWwM";
     let mut words = 0;
     let mut args = args.iter();
     while let Some(a) = args.next() {
         let Some(letters) = a.strip_prefix('-') else {
-            // After the server comes what to run there.
             words += 1;
             if words == 2 {
                 return None;
             }
             continue;
         };
-        // `-M` takes a value with autossh only, where it comes with a number.
         let valued = |c: char| WITH_VALUE.contains(c) && (c != 'M' || args.as_slice().first().is_some_and(|n| n.parse::<u16>().is_ok()));
         let Some(at) = letters.find(valued) else { continue };
         let rest = &letters[at + 1..];
@@ -99,7 +85,6 @@ fn ssh(args: &[String]) -> Option<Option<String>> {
     None
 }
 
-/// The last two parts of `port:host:port`, which are the ones on this side.
 fn end(way: &str) -> Option<String> {
     let (rest, port) = way.rsplit_once(':')?;
     let host = match rest.rfind('[') {
@@ -109,7 +94,6 @@ fn end(way: &str) -> Option<String> {
     address(&format!("{host}:{port}"))
 }
 
-/// Reads `3000`, `localhost:3000` or `http://localhost:3000/x` as an address on this side.
 fn address(text: &str) -> Option<String> {
     let text = text.split_once("://").map_or(text, |t| t.1);
     let text = text.split(['/', '?', '#']).next()?;
@@ -120,12 +104,10 @@ fn address(text: &str) -> Option<String> {
     good.then(|| format!("{host}:{port}"))
 }
 
-/// All tunnels that run now.
 pub fn open() -> Vec<Tunnel> {
     Tunnels::default().look()
 }
 
-/// Remembers which processes were looked at, because most never change.
 #[derive(Default)]
 pub struct Tunnels {
     seen: HashMap<i32, (u8, Option<Tunnel>)>,
@@ -133,13 +115,11 @@ pub struct Tunnels {
 
 impl Tunnels {
     pub fn look(&mut self) -> Vec<Tunnel> {
-        // A process can become another program, most often right after it was made.
         const LOOKS: u8 = 3;
         let pids = pids();
         self.seen.retain(|p, _| pids.binary_search(p).is_ok());
         for pid in pids {
             let seen = self.seen.entry(pid).or_default();
-            // One that makes a tunnel is read each time, so that another with its id isn't taken for it.
             if seen.0 < LOOKS || seen.1.is_some() {
                 *seen = ((seen.0 + 1).min(LOOKS), read(pid, &args(pid)));
             }

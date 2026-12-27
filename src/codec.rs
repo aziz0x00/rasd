@@ -1,11 +1,3 @@
-//! The file format. A file is a series of frames, and each frame holds rows as compressed
-//! columns together with the app names it uses, so any frame can be read on its own and damage
-//! stays local.
-//!
-//! Frame: `RSD`, a version byte, the length as a little-endian u32, then zstd data with its own
-//! checksum. Most values keep five significant bits, which is within 1.6% of the original.
-//! Encoding a decoded row gives the same bytes again, so rewriting files loses nothing more.
-
 use crate::row::{APP_COLS, App, CPUS, MEM_TOTAL, Row, SYS_COLS};
 use std::collections::HashMap;
 use std::io;
@@ -13,19 +5,15 @@ use std::io;
 pub(crate) type Magic = [u8; 4];
 const MAGIC: Magic = *b"RSD\x01";
 const HEADER: usize = 8;
-/// No real frame is near this. It stops a damaged one from using up the memory.
 const MAX_PAYLOAD: usize = 64 << 20;
 
-/// Bits kept after the leading one.
 const BITS: u32 = 5;
 
-/// Rounds a value to a small code that keeps its order.
 pub(crate) fn quantize(v: u64) -> u64 {
     let extra = (u64::BITS - v.leading_zeros()).saturating_sub(BITS + 1);
     ((extra as u64) << BITS) + (v >> extra)
 }
 
-/// Returns the middle of the range that a code stands for.
 pub(crate) fn restore(code: u64) -> u64 {
     if code < 2 << BITS {
         return code;
@@ -35,7 +23,6 @@ pub(crate) fn restore(code: u64) -> u64 {
     (digits << extra) | (1 << extra >> 1)
 }
 
-/// The number of threads and the amount of memory never vary, so rounding them saves nothing.
 fn is_exact(sys_col: usize) -> bool {
     sys_col == CPUS || sys_col == MEM_TOTAL
 }
@@ -78,14 +65,12 @@ impl<'a> Reader<'a> {
         Some((v >> 1) as i64 ^ -((v & 1) as i64))
     }
 
-    /// A count of things that take at least one byte each, or one bit for `per_byte` of 8.
     pub(crate) fn count(&mut self) -> Option<usize> {
         let n = self.get()? as usize;
         (n <= MAX_PAYLOAD).then_some(n)
     }
 }
 
-/// Encodes rows into one frame. `level` is the zstd level.
 pub fn encode(rows: &[Row], level: i32) -> io::Result<Vec<u8>> {
     let mut names: Vec<App> = Vec::new();
     let mut index: HashMap<App, usize> = HashMap::new();
@@ -96,7 +81,6 @@ pub fn encode(rows: &[Row], level: i32) -> io::Result<Vec<u8>> {
             names.push(app.clone());
         }
     }
-    // Where each app appears: (row, position in that row).
     let mut places: Vec<Vec<(usize, usize)>> = vec![Vec::new(); names.len()];
     for (r, row) in rows.iter().enumerate() {
         for (i, (app, _)) in row.apps.iter().enumerate() {
@@ -149,7 +133,6 @@ pub fn encode(rows: &[Row], level: i32) -> io::Result<Vec<u8>> {
     seal(MAGIC, &p, level)
 }
 
-/// Compresses a payload into a frame.
 pub(crate) fn seal(magic: Magic, payload: &[u8], level: i32) -> io::Result<Vec<u8>> {
     let mut z = zstd::bulk::Compressor::new(level)?;
     z.include_checksum(true)?;
@@ -172,7 +155,6 @@ fn unpack(body: &[u8]) -> Option<Vec<u8>> {
 fn decode(payload: &[u8]) -> Option<Vec<Row>> {
     let mut p = Reader(payload);
     let (rows, sys_cols, app_cols, apps) = (p.count()?, p.count()?, p.count()?, p.count()?);
-    // Every row takes at least one byte, so these can't ask for more memory than the payload.
     if rows > payload.len() || apps > payload.len() {
         return None;
     }
@@ -205,7 +187,6 @@ fn decode(payload: &[u8]) -> Option<Vec<Row>> {
             r.peak_app = Some(names.get(i)?.clone());
         }
     }
-    // Columns this version doesn't know are read and dropped. Missing ones stay zero.
     for c in 0..sys_cols {
         let mut last = 0i64;
         for r in &mut out {
@@ -241,20 +222,16 @@ fn decode(payload: &[u8]) -> Option<Vec<Row>> {
     Some(out)
 }
 
-/// What reading a file found.
 pub struct Decoded<T = Row> {
     pub rows: Vec<T>,
     pub frames: usize,
-    /// Bytes that belong to no readable frame.
     pub damaged: usize,
 }
 
-/// Reads every intact frame, skipping over damage to the next one.
 pub fn read(data: &[u8]) -> Decoded {
     read_frames(MAGIC, data, decode)
 }
 
-/// Reads frames of any kind, given how to decode a payload.
 pub(crate) fn read_frames<T>(
     magic: Magic,
     data: &[u8],
@@ -340,7 +317,6 @@ mod tests {
         let one = encode(&sample(), 3).unwrap();
         let mut file = [one.clone(), one.clone(), one.clone()].concat();
         file[one.len() + 40] ^= 0xff;
-        // The last write was cut off, as after a power loss.
         file.extend_from_slice(&one[..one.len() / 2]);
         let got = read(&file);
         assert_eq!((got.rows.len(), got.frames), (100, 2));
@@ -355,7 +331,6 @@ mod tests {
             for bad in [0, 0x7f, 0xff] {
                 let mut p = payload.clone();
                 p[i] = bad;
-                // Decoded directly, because the checksum would catch the damage.
                 decode(&p);
                 decode(&p[..i]);
             }

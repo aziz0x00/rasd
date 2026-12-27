@@ -14,6 +14,7 @@ commands, where things are, and the first tasks.
 - **A false alarm is a bug too.** Test who does the same for good reasons.
 - **No new dependency** without asking.
 - **No `rustfmt`.** Keep the style of the lines around yours.
+- **No comments**, unless removing one would likely cause a serious mistake.
 
 `cargo run --release -- now` prints the monitor as text, for you to read. The interface needs a real terminal.
 
@@ -33,8 +34,7 @@ For a new or changed check:
 
 ## Words
 
-Short, plain English: what happened, which program did it, what to do. No filler, and no guess dressed up as a fact. Comments say why,
-not what.
+Short, plain English: what happened, which program did it, what to do. No filler, and no guess dressed up as a fact.
 
 ## Before you hand it over
 

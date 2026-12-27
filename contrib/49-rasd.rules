@@ -1,6 +1,3 @@
-// Lets the programs of one user hear which addresses the system's resolver finds for a name,
-// without a password. Rasd shows them as names of connections. Put your user name in, then copy
-// this to /etc/polkit-1/rules.d/. To undo it, delete it there.
 polkit.addRule(function(action, subject) {
     if (action.id == "org.freedesktop.resolve1.subscribe-query-results" && subject.user == "USER") {
         return polkit.Result.YES;

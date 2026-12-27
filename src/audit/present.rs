@@ -1,6 +1,3 @@
-//! What is there already: things that start by themselves, programs that run now, open ports, and
-//! system files that aren't as their package shipped them.
-
 use super::packages::{Origin, Packages};
 use super::progress;
 use super::system::{System, shell_signs, text};
@@ -17,14 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-/// Kinds of startup files that are worth a look one by one. Everyone has the others, such as a
-/// `.bashrc`, so only what is odd in them is told.
 const ONE_BY_ONE: &[&str] = &[
     "system service", "service for every user", "service of yours", "systemd generator", "scheduled job",
     "program started at login", "library loaded into every program", "pacman hook", "device rule",
     "sudo rule", "rule for rights (polkit)", "login rule (PAM)", "login module (PAM)",
 ];
-/// Rasd's own services, as `rasd setup` writes them.
 const SYSTEM_UNITS: &[(&str, &str)] = &[
     ("rasd-guard@.service", include_str!("../../contrib/rasd-guard@.service")),
     ("rasd-setup@.service", include_str!("../../contrib/rasd-setup@.service")),
@@ -34,13 +28,10 @@ const SYSTEM_UNITS: &[(&str, &str)] = &[
 ];
 const RECORDER: &str = include_str!("../../contrib/rasd-recorder.service");
 
-/// Whether a file is one of these to the letter, with nothing added next to it. Whatever else goes
-/// by such a name is told of like any other.
 fn own_unit(s: &System, path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
     let user = path == s.home.join(".config/systemd/user").join(name);
     let expected: Vec<String> = if user && name == "rasd-recorder.service" {
-        // Setup names the recorder that it came with.
         let beside = std::env::current_exe().ok().map(|e| e.with_file_name("rasd-recorder"));
         let programs = [beside, Some(s.home.join(".cargo/bin/rasd-recorder"))].into_iter().flatten();
         let written = programs.map(|p| RECORDER.replace("%h/.cargo/bin/rasd-recorder", &format!("\"{}\"", p.display().to_string().replace('%', "%%"))));
@@ -50,7 +41,6 @@ fn own_unit(s: &System, path: &Path) -> bool {
     } else {
         Vec::new()
     };
-    // Settings in a folder such as `rasd-guard@.service.d` could change what it runs.
     let stem = name.split(['@', '.']).next().unwrap_or(name);
     let added = || {
         let beside = path.parent().and_then(|d| fs::read_dir(d).ok()).into_iter().flatten().flatten();
@@ -62,17 +52,14 @@ fn own_unit(s: &System, path: &Path) -> bool {
 const START: &str = "It starts by itself, and isn't as a package shipped it. Look into what you don't know.";
 const RIGHTS: &str = "It decides who gets which rights, and isn't as a package shipped it. Look it over, but don't delete it: logging in can depend on it.";
 
-/// Whether a file is just what a package installed.
 fn packaged(packages: &Packages, path: &Path) -> bool {
     match packages.origin(path) {
         Origin::Package(_, w) => packages.same(w, path) != Some(false),
         Origin::Nobody => false,
-        // It can't be known, but there is no reason to list the whole system.
         Origin::Unknown => path.starts_with("/usr") && !path.starts_with("/usr/local"),
     }
 }
 
-/// What starts by itself. This reads the same places as the guard does.
 pub fn startup(s: &System, packages: &Packages) -> Vec<Weak> {
     let mut out = Vec::new();
     let places = startup::places(&s.root, &s.home);
@@ -81,7 +68,6 @@ pub fn startup(s: &System, packages: &Packages) -> Vec<Weak> {
         for (path, print) in startup::scan(&place.path).unwrap_or_default() {
             let mut file = path.clone();
             if print.starts_with("link ") {
-                // It switches on what is listed by itself, or came with a package.
                 let Ok(target) = fs::canonicalize(&path) else { continue };
                 let system = target.starts_with("/usr") && !target.starts_with("/usr/local") || target.starts_with("/dev");
                 if system || !target.is_file() || real.iter().any(|p| target.starts_with(p)) {
@@ -98,9 +84,8 @@ pub fn startup(s: &System, packages: &Packages) -> Vec<Weak> {
     out
 }
 
-/// `file` is where the content is, if `path` is a link.
 fn startup_file(what: &str, path: &Path, file: &Path, print: &str, packages: &Packages, out: &mut Vec<Weak>) {
-    let (name, id) = (path.display(), &startup::hash(print.as_bytes().to_vec())[..12]);
+    let (name, id) = (path.display(), &startup::hash(print.as_bytes())[..12]);
     let content = startup::read(file).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let mut add = |level, key: &str, what: String, why: &str, fix: String| {
         out.push(Weak { key: format!("{key} {name} {id}"), level, what, why: why.into(), fix });
@@ -111,7 +96,7 @@ fn startup_file(what: &str, path: &Path, file: &Path, print: &str, packages: &Pa
             let words: Vec<&str> = line.split_whitespace().collect();
             let Some(i) = words.iter().position(|w| ["ssh-", "ecdsa-", "sk-"].iter().any(|k| w.starts_with(k))) else { continue };
             let comment = words.get(i + 2..).unwrap_or_default().join(" ");
-            let key = startup::hash(words.get(i + 1).unwrap_or(&"").as_bytes().to_vec());
+            let key = startup::hash(words.get(i + 1).unwrap_or(&"").as_bytes());
             let who = if comment.is_empty() { "a key without a name".to_string() } else { format!("the key named {}", short(&comment, 60)) };
             add(Level::Look, &format!("key {}", &key[..12]), format!("{who} ({}) can log in as you over SSH", words[i]), "Whoever has the other half of this key can log in without a password.", format!("remove its line from {name} if you don't know it"));
         }
@@ -127,7 +112,6 @@ fn startup_file(what: &str, path: &Path, file: &Path, print: &str, packages: &Pa
         return;
     }
     let program = startup::started_by(file);
-    // A drop-in that starts nothing only changes settings, and a timer goes with its service.
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     if extension == "conf" && program.is_none() || ["timer", "socket", "path"].contains(&extension) && path.with_extension("service").exists() {
         return;
@@ -152,7 +136,6 @@ fn startup_file(what: &str, path: &Path, file: &Path, print: &str, packages: &Pa
     };
     let odd = odd.map(|o| format!(", {o}")).unwrap_or_default();
     let rights = ["sudo", "login", "rule for"].iter().any(|r| what.starts_with(r));
-    // Debian writes these itself when a login method is added.
     if rights && content.contains("pam-auth-update") {
         return;
     }
@@ -160,12 +143,10 @@ fn startup_file(what: &str, path: &Path, file: &Path, print: &str, packages: &Pa
     add(level, "starts", format!("{what} {name}{starts}{odd}"), if rights { RIGHTS } else { START }, format!("{sudo}{look}"));
 }
 
-/// Login rules that let people in, or that run a program.
 pub fn pam(s: &System, packages: &Packages) -> Vec<Weak> {
     let mut out = Vec::new();
     for dir in ["etc/pam.d", "usr/lib/pam.d"] {
         for (path, print) in startup::scan(&s.root.join(dir)).unwrap_or_default() {
-            // Some packages ship such a rule for good reasons, as for systemd's own services.
             if matches!(packages.origin(&path), Origin::Package(_, w) if packages.same(w, &path) == Some(true)) {
                 continue;
             }
@@ -180,7 +161,7 @@ pub fn pam(s: &System, packages: &Packages) -> Vec<Weak> {
                 }
                 let program = words[i + 1..].iter().find(|w| w.starts_with('/')).unwrap_or(&"a program");
                 out.push(Weak {
-                    key: format!("pam {} {} {}", path.display(), words[i], &startup::hash(print.as_bytes().to_vec())[..12]),
+                    key: format!("pam {} {} {}", path.display(), words[i], &startup::hash(print.as_bytes())[..12]),
                     level: if lets_in { Level::Serious } else { Level::Weak },
                     what: if lets_in { format!("{} lets people in without a password", path.display()) } else { format!("{} runs {program} at each login", path.display()) },
                     why: "These rules decide who gets in. What runs there can also take down the password.".into(),
@@ -192,15 +173,12 @@ pub fn pam(s: &System, packages: &Packages) -> Vec<Weak> {
     out
 }
 
-/// Programs in odd places and hidden processes that run right now, and modules in the kernel that
-/// didn't come with it. Also returns what couldn't be looked at.
 pub fn running(allowed: impl Fn(&str) -> bool) -> (Vec<Weak>, Vec<String>) {
     let (mut out, mut missed) = (Vec::new(), Vec::new());
     let mut told = BTreeSet::new();
     let pids = programs::pids().unwrap_or_default();
     for &pid in &pids {
         let Some(exe) = programs::exe(pid) else { continue };
-        // One that was updated has lost its file as well.
         let path = if exe.starts_with("/memfd:") { &exe } else { exe.trim_end_matches(" (deleted)") };
         let Some(why) = programs::oddity(path) else { continue };
         let parent = programs::parent(pid);
@@ -256,7 +234,6 @@ fn modules(out: &mut Vec<Weak>) -> Result<(), String> {
         add(&name, "isn't among those installed for this kernel");
     }
     for name in loaded.lines().filter_map(|l| l.split(' ').next()) {
-        // The kernel marks those that weren't made along with it.
         if !text(&Path::new("/sys/module").join(name).join("taint")).contains(['O', 'E']) {
             continue;
         }
@@ -268,7 +245,6 @@ fn modules(out: &mut Vec<Weak>) -> Result<(), String> {
     Ok(())
 }
 
-/// Ports that the network can reach.
 pub fn ports() -> Vec<Weak> {
     let open = ports::open().unwrap_or_default();
     let mut owners = Owners::default();
@@ -279,7 +255,6 @@ pub fn ports() -> Vec<Weak> {
         let (kind, owner) = (if p.tcp { "TCP" } else { "UDP" }, owners.of(p));
         let port = if p.picked { "any".to_string() } else { p.port.to_string() };
         let key = format!("port {kind} {port} {}", owner.name);
-        // It is there twice with IPv6.
         if out.iter().any(|w| w.key == key) {
             continue;
         }
@@ -304,8 +279,6 @@ pub fn ports() -> Vec<Weak> {
     out
 }
 
-/// Compares the system's own programs and libraries with what their packages shipped. Returns how
-/// many it compared, and those that can't be read without root.
 pub fn changed(packages: &Packages, only: Option<&[PathBuf]>) -> (Vec<Weak>, usize, Vec<PathBuf>) {
     let core = packages.core();
     let core: Vec<_> = core.into_iter().filter(|c| only.is_none_or(|o| o.contains(&c.0))).collect();
@@ -348,7 +321,6 @@ pub fn changed(packages: &Packages, only: Option<&[PathBuf]>) -> (Vec<Weak>, usi
     (out, core.len(), closed)
 }
 
-/// The same for Debian, whose own tool has compared them. `None` elsewhere.
 pub fn changed_debian(packages: &Packages) -> Option<Vec<Weak>> {
     let found = packages.changed_by_dpkg()?.into_iter().filter(|p| !p.starts_with("/etc/"));
     Some(found.map(|path| Weak {
@@ -401,7 +373,6 @@ mod tests {
         write(s.home.join("elsewhere/linked.service"), "[Service]\nExecStart=/dev/shm/y\n");
         fs::create_dir_all(s.root.join("etc/systemd/system")).unwrap();
         std::os::unix::fs::symlink(s.home.join("elsewhere/linked.service"), s.root.join("etc/systemd/system/linked.service")).unwrap();
-        // A name whose letters take several bytes each.
         fs::create_dir_all(s.home.join("プログラム")).unwrap();
         fs::create_dir_all(s.home.join(".config/autostart")).unwrap();
         std::os::unix::fs::symlink(s.home.join("プログラム"), s.home.join(".config/autostart/x.desktop")).unwrap();

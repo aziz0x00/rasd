@@ -1,6 +1,3 @@
-//! What `/` looks for. Each word has to be in one of the fields of a row. `:80` is the start of a
-//! port, and `@root` a user, in lists that have those.
-
 use std::collections::HashSet;
 use std::fs;
 
@@ -16,7 +13,6 @@ pub struct Filter {
     words: Vec<Word>,
 }
 
-/// What the rows of a list have besides text.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Has {
     Text,
@@ -27,7 +23,6 @@ pub enum Has {
 impl Filter {
     pub fn new(text: &str, has: Has) -> Self {
         let word = |w: &str| match (w.split_at_checked(1), has) {
-            // An address of the new kind starts with two of them.
             (Some((":", port)), Has::Ports | Has::Users) if port.bytes().all(|b| b.is_ascii_digit()) => Word::Port(port.into()),
             (Some(("@", user)), Has::Users) => Word::User(user.into()),
             _ => Word::Text(w.into()),
@@ -35,12 +30,10 @@ impl Filter {
         Filter { words: text.to_lowercase().split_whitespace().map(word).collect() }
     }
 
-    /// Whether a row has them all.
     pub fn fits(&self, fields: &[&str], port: Option<u16>) -> bool {
         self.fits_with(fields, |start| port.is_some_and(|p| p.to_string().starts_with(start)), |_| false)
     }
 
-    /// The same where ports and users have to be asked for.
     pub fn fits_with(&self, fields: &[&str], port: impl Fn(&str) -> bool, user: impl Fn(&str) -> bool) -> bool {
         self.words.iter().all(|w| match w {
             Word::Text(text) => fields.iter().any(|f| f.to_lowercase().contains(text)),
@@ -56,7 +49,6 @@ impl Filter {
         })
     }
 
-    /// The start of a port, if there is more to it than the colon.
     pub fn port(&self) -> Option<&str> {
         self.words.iter().find_map(|w| match w {
             Word::Port(start) if !start.is_empty() => Some(&**start),
@@ -64,7 +56,6 @@ impl Filter {
         })
     }
 
-    /// What to mark in the rows, and whether only at the start of a word.
     pub fn marks(&self) -> Vec<(&str, bool)> {
         let of = self.words.iter().map(|w| match w {
             Word::Text(w) => (w.as_str(), false),
@@ -74,8 +65,6 @@ impl Filter {
     }
 }
 
-/// The processes that use a local port which starts like this, and whether some of them can't be
-/// known without root.
 pub fn holders(start: &str) -> (HashSet<i32>, bool) {
     let mut sockets: HashSet<String> = HashSet::new();
     for table in ["tcp", "tcp6", "udp", "udp6"] {
@@ -100,11 +89,9 @@ pub fn holders(start: &str) -> (HashSet<i32>, bool) {
     (found, !left.is_empty())
 }
 
-/// The socket behind a line of such a table, if its local port starts like this.
 fn socket(line: &str, start: &str) -> Option<String> {
     let mut f = line.split_whitespace();
     let port = u16::from_str_radix(f.nth(1)?.rsplit_once(':')?.1, 16).ok()?;
-    // Connections that are over belong to nobody.
     let socket = f.nth(7).filter(|s| *s != "0")?;
     port.to_string().starts_with(start).then(|| socket.into())
 }
@@ -118,10 +105,8 @@ mod tests {
         let fits = |text, has, fields: &[&str], port| Filter::new(text, has).fits(fields, port);
         assert!(fits("", Has::Text, &["a"], None) && fits("SYNC net", Has::Text, &["syncthing", "Network"], None));
         assert!(!fits("sync local", Has::Text, &["syncthing", "network"], None));
-        // The start of a port, and not any part of it.
         assert!(fits(":80", Has::Ports, &[], Some(8080)) && fits(":", Has::Ports, &[], Some(1)));
         assert!(!fits(":80", Has::Ports, &["80"], Some(1080)) && !fits(":80", Has::Ports, &[], None));
-        // Without ports, a colon is only text, as it is within an address.
         assert!(fits(":80", Has::Text, &["a:80"], None) && fits("::1", Has::Ports, &["::1"], Some(5)));
         let f = Filter::new("@Root :22 ssh", Has::Users);
         assert_eq!((f.user(), f.port(), f.marks()), (Some("root"), Some("22"), vec![("root", true), ("22", true), ("ssh", false)]));

@@ -1,7 +1,3 @@
-//! What a scan is doing, for a person to watch: each check with what it found, how far along the
-//! whole is and how long is left. The scan only marks and counts, and a thread of its own draws, so
-//! that the scan isn't held up.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -11,13 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// Files compared with their packages, and how many there are to compare.
 pub static COMPARED: AtomicUsize = AtomicUsize::new(0);
 pub static TO_COMPARE: AtomicUsize = AtomicUsize::new(0);
-/// Folders looked through for programs with extra rights.
 pub static FOLDERS: AtomicUsize = AtomicUsize::new(0);
 
-/// Which of the two that go through many files tells where it is.
 #[derive(Clone, Copy)]
 pub enum At {
     Files,
@@ -27,7 +20,6 @@ pub enum At {
 static WANTED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 static WHERE: [Mutex<String>; 2] = [Mutex::new(String::new()), Mutex::new(String::new())];
 
-/// Notes where a check is now. It costs nothing unless the drawing asked for it.
 pub fn at(which: At, path: &Path) {
     let i = which as usize;
     if WANTED[i].load(Relaxed) && WANTED[i].swap(false, Relaxed) {
@@ -35,13 +27,9 @@ pub fn at(which: At, path: &Path) {
     }
 }
 
-/// One check.
 pub struct Step {
-    /// The name it is timed under.
     pub key: &'static str,
     name: &'static str,
-    /// Checks of one lane follow each other, and the lanes run side by side. What is in the last
-    /// lane waits for all the others.
     lane: u8,
 }
 
@@ -51,7 +39,6 @@ const fn step(key: &'static str, name: &'static str, lane: u8) -> Step {
     Step { key, name, lane }
 }
 
-/// The checks of a scan, in the order they are listed.
 pub const SCAN: &[Step] = &[
     step("packages", "What the packages installed", 0),
     step("files", "System files against their packages", 0),
@@ -63,7 +50,6 @@ pub const SCAN: &[Step] = &[
     step("ports", "Open ports", AFTER),
 ];
 
-/// The checks that need root.
 pub const AS_ROOT: &[Step] = &[
     step("root.packages", "What the packages installed", 0),
     step("root.sudo", "Sudo rules", 0),
@@ -72,7 +58,6 @@ pub const AS_ROOT: &[Step] = &[
     step("root.closed", "Folders only root can open", 0),
 ];
 
-/// How long each check took the last time, in seconds, and the number of folders there were.
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct Times(pub BTreeMap<String, f64>);
 
@@ -92,11 +77,9 @@ impl Times {
         Self::parse(&fs::read_to_string(dir.join(TIMES)).unwrap_or_default())
     }
 
-    /// Keeps the new ones next to what wasn't measured this time.
     pub fn keep(&self, dir: &Path) {
         let mut all = Self::read(dir);
         all.0.extend(self.0.clone());
-        // Without it, the next scan only knows less.
         let _ = fs::write(dir.join(TIMES), all.text());
     }
 
@@ -109,7 +92,6 @@ impl Times {
 enum State {
     Waiting,
     Running(Instant),
-    /// With what it found, and whether that needs a look.
     Done(String, bool),
 }
 
@@ -119,11 +101,9 @@ struct Board {
     last: Times,
     now: Times,
     start: Instant,
-    /// The furthest the bar was, so that it never runs back.
     bar: f64,
 }
 
-/// Seconds that a check still needs, or `None` if nothing tells.
 fn left(key: &str, state: &State, last: &Times, counted: (usize, usize)) -> Option<f64> {
     let State::Running(since) = state else {
         return match state {
@@ -137,13 +117,11 @@ fn left(key: &str, state: &State, last: &Times, counted: (usize, usize)) -> Opti
     if done == 0 || done >= all || spent < 2.0 {
         return by_last;
     }
-    // The pace of this run counts for more the further it is.
     let by_pace = spent * (all - done) as f64 / done as f64;
     let share = done as f64 / all as f64;
     Some(by_last.map_or(by_pace, |l| share * by_pace + (1.0 - share) * l))
 }
 
-/// Seconds that all of them still need.
 fn all_left(steps: &[Step], each: impl Fn(usize) -> Option<f64>) -> Option<f64> {
     let mut lanes = [0.0; AFTER as usize + 1];
     for (i, s) in steps.iter().enumerate() {
@@ -162,7 +140,6 @@ pub fn about(secs: f64) -> String {
     }
 }
 
-/// One line of the list: a mark, the check, and what it says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Line {
     pub mark: char,
@@ -170,11 +147,9 @@ pub struct Line {
     pub said: String,
 }
 
-/// What is shown at one time.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct View {
     pub lines: Vec<Line>,
-    /// How far along in percent, and what goes with it. `None` when it is over.
     pub bar: Option<(u8, String)>,
 }
 
@@ -200,7 +175,6 @@ impl View {
     }
 }
 
-/// A bar of `width` cells.
 pub fn bar(percent: u8, width: usize) -> String {
     let full = width * percent.min(100) as usize / 100;
     "█".repeat(full) + &"░".repeat(width - full)
@@ -239,14 +213,12 @@ impl Board {
         let done = self.states.iter().filter(|s| matches!(s, State::Done(..))).count();
         let spent = self.start.elapsed().as_secs_f64();
         let each = |i: usize| left(self.steps[i].key, &self.states[i], &self.last, counted(self.steps[i].key));
-        // Times of the last scan here are needed for every check, or none are given.
         let timed = self.steps.iter().all(|s| self.last.get(s.key).is_some());
         let (share, said) = match all_left(self.steps, each) {
             Some(left) if timed => (spent / (spent + left.max(0.5)), format!("{} left", about(left))),
             _ => {
                 let said = format!("{done} of {} checks done", self.steps.len());
                 let longer = if timed { ", taking longer than last time" } else { "" };
-                // With times, the bar stays where it was.
                 (if timed { 0.0 } else { done as f64 / self.steps.len() as f64 }, said + longer)
             }
         };
@@ -255,17 +227,12 @@ impl Board {
     }
 }
 
-/// Where the list goes.
 pub enum Sink {
-    /// Nowhere.
     None,
-    /// The error output, redrawn in place. `size` is that of the terminal behind it.
     Terminal { columns: usize, rows: usize },
-    /// A file, for another screen to show.
     File(PathBuf),
 }
 
-/// What the scan tells.
 pub struct Progress {
     board: Arc<Mutex<Board>>,
     stop: Arc<AtomicBool>,
@@ -283,7 +250,6 @@ fn paint(line: &Line, columns: usize, wide: usize) -> String {
     let mut said = line.said.clone();
     let n = said.chars().count();
     if n > room {
-        // The end of a path says the most, so the start of it is what goes.
         let (head, path) = said.split_once('/').map_or((said.as_str(), None), |(h, p)| (h, Some(p)));
         said = match path.filter(|_| head.chars().count() + 4 < room) {
             Some(path) => {
@@ -299,7 +265,6 @@ fn paint(line: &Line, columns: usize, wide: usize) -> String {
     format!("  \x1b[{code}m{}\x1b[0m {dim}{name:wide$}\x1b[0m  \x1b[2m{said}\x1b[0m", line.mark)
 }
 
-/// The lines for a terminal. A window too low for the list only gets the bar.
 fn frame(v: &View, columns: usize, rows: usize) -> Vec<String> {
     let wide = v.lines.iter().map(|l| l.name.chars().count()).max().unwrap_or(0);
     let wide = wide.min(columns.saturating_sub(30).max(20));
@@ -327,7 +292,6 @@ impl Progress {
                 let mut up = 0;
                 for turn in 0.. {
                     let over = stopped.load(Relaxed);
-                    // Where it is changes twice a second, which the eye can follow.
                     if turn % 2 == 0 {
                         WANTED.iter().for_each(|w| w.store(true, Relaxed));
                     }
@@ -342,7 +306,6 @@ impl Progress {
                         }
                         Sink::File(path) => {
                             let part = path.with_extension("part");
-                            // Without it, the other screen only shows less.
                             let _ = fs::write(&part, view.text()).and_then(|()| fs::rename(&part, path));
                         }
                         Sink::None => {}
@@ -372,12 +335,10 @@ impl Progress {
         self.set(key, State::Running(Instant::now()));
     }
 
-    /// Ends a check, or says anew what one that has ended found.
     pub fn end(&self, key: &str, said: impl Into<String>, odd: bool) {
         self.set(key, State::Done(said.into(), odd));
     }
 
-    /// Draws the end of it, and returns how long everything took.
     pub fn finish(mut self) -> Times {
         self.halt();
         let mut b = self.board.lock().unwrap();
@@ -406,7 +367,6 @@ impl Drop for Progress {
     }
 }
 
-/// The list on the error output, if a person can see it.
 pub fn terminal(wanted: bool, (columns, rows): (usize, usize)) -> Sink {
     if !wanted || !io::stderr().is_terminal() {
         return Sink::None;

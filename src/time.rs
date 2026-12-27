@@ -1,5 +1,3 @@
-//! Local time, through the C library so that the system's time zone rules apply.
-
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now() -> i64 {
@@ -9,18 +7,15 @@ pub fn now() -> i64 {
     }
 }
 
-/// Seconds since boot, not counting sleep.
 pub fn awake() -> f64 {
     clock(libc::CLOCK_MONOTONIC)
 }
 
-/// Seconds since boot, with sleep.
 pub fn since_start() -> f64 {
     clock(libc::CLOCK_BOOTTIME)
 }
 
 fn clock(which: libc::clockid_t) -> f64 {
-    // SAFETY: `t` is valid for writing.
     let t = unsafe {
         let mut t: libc::timespec = std::mem::zeroed();
         libc::clock_gettime(which, &mut t);
@@ -29,14 +24,11 @@ fn clock(which: libc::clockid_t) -> f64 {
     t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
 }
 
-/// How long to wait to land in the middle of the next second of the clock. Staying away from its
-/// edges means that no second is counted twice or skipped.
 pub fn to_next_second() -> f64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     1.5 - since.subsec_nanos() as f64 / 1e9
 }
 
-/// Formats a time as `2026-12-24 15:04:05`, in local time.
 pub fn format(ts: i64) -> String {
     let t = broken_down(ts);
     format!(
@@ -45,7 +37,6 @@ pub fn format(ts: i64) -> String {
     )
 }
 
-/// A moment in local time. Weekdays count from Monday, which is 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Local {
     pub year: i64,
@@ -64,10 +55,7 @@ pub fn local(ts: i64) -> Local {
     Local { year: t.tm_year as i64 + 1900, month, day, hour, minute, second, weekday }
 }
 
-/// The start of an hour in local time. Days and hours past the end of a month or day carry over,
-/// so `day - 1` is always yesterday, also when the clocks change.
 pub fn at(year: i64, month: i64, day: i64, hour: i64) -> i64 {
-    // SAFETY: an all-zero `tm` is valid, and mktime only reads and normalizes it.
     unsafe {
         let mut t: libc::tm = std::mem::zeroed();
         (t.tm_year, t.tm_mon, t.tm_mday) = (year as i32 - 1900, month as i32 - 1, day as i32);
@@ -77,7 +65,6 @@ pub fn at(year: i64, month: i64, day: i64, hour: i64) -> i64 {
 }
 
 fn broken_down(ts: i64) -> libc::tm {
-    // SAFETY: both pointers are valid, and an all-zero `tm` is a valid value.
     unsafe {
         let mut t: libc::tm = std::mem::zeroed();
         libc::localtime_r(&(ts as libc::time_t), &mut t);
@@ -85,7 +72,6 @@ fn broken_down(ts: i64) -> libc::tm {
     }
 }
 
-/// Reads `2025-11-14`, `2025-11-14 21` or `2025-11-14 21:30`, in local time.
 pub fn parse(text: &str) -> Option<i64> {
     let mut words = text.split([' ', 'T']).filter(|w| !w.is_empty());
     let mut date = words.next()?.split('-').map(|p| p.parse::<i32>().ok());
@@ -96,14 +82,12 @@ pub fn parse(text: &str) -> Option<i64> {
     if !fits || date.next().is_some() || time.next().is_some() || words.next().is_some() {
         return None;
     }
-    // SAFETY: an all-zero `tm` is valid, and mktime only reads and normalizes it.
     let ts = unsafe {
         let mut t: libc::tm = std::mem::zeroed();
         (t.tm_year, t.tm_mon, t.tm_mday) = (y - 1900, m - 1, d);
         (t.tm_hour, t.tm_min, t.tm_isdst) = (h, min, -1);
         libc::mktime(&mut t)
     };
-    // mktime turns February 30 into March 2, so check that the date survived.
     let t = broken_down(ts);
     ((t.tm_mon, t.tm_mday) == (m - 1, d)).then_some(ts)
 }

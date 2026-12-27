@@ -1,10 +1,3 @@
-//! Reads the build scripts that AUR helpers download, before they run.
-//!
-//! In June 2026, attackers took over more than a thousand abandoned AUR packages and added
-//! `npm install <their package>` to them. Most put it in the install script, which pacman runs
-//! as root. So a download there is always worth a warning, and elsewhere it is when the last
-//! version didn't have it.
-
 use super::Guard;
 use super::code::spells_out;
 use super::log::short;
@@ -17,41 +10,30 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 
 pub const CHECK: &str = "Installs";
-/// Commands and servers remembered per package. A real one has a few.
 const MAX_ACTIONS: usize = 100;
-/// Findings per package and look. The rest are only counted.
 const MAX_FINDINGS: usize = 5;
 const MAX_SCRIPT: u64 = 1 << 20;
-/// How many versions back a package seen for the first time is compared with.
 const VERSIONS_BACK: usize = 3;
 
-/// Where AUR helpers keep one folder per package.
 pub fn helper_dirs(cache: &Path) -> Vec<PathBuf> {
     ["yay", "paru/clone"].iter().map(|d| cache.join(d)).collect()
 }
 
-/// Whether a file can be one of the scripts, going by its name. An install script may have any.
 pub fn may_be_script(name: &str) -> bool {
     !name.starts_with('.') && !matches!(name, "src" | "pkg")
 }
 
-/// How a compiled program starts.
 const PROGRAM: &[u8; 4] = b"\x7fELF";
-/// Stands before the name of one that is part of a package itself, and not of its downloads.
 const READY: &str = "(ready-made program) ";
 
 struct Script {
     text: String,
-    /// Whether pacman runs it, which it does as root.
     as_root: bool,
 }
 
-/// What one version of a package's scripts would do that matters here.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Actions {
-    /// Downloads and disguised code in install scripts.
     as_root: BTreeSet<String>,
-    /// The same in the rest, and servers that are named anywhere.
     build: BTreeSet<String>,
     hosts: BTreeSet<String>,
 }
@@ -68,7 +50,6 @@ impl Actions {
             let risky = |c: &Command| {
                 shell::runs(&c.words).any(|w| fetches(w) || decodes(w) || (c.piped && runs_input(w)))
             };
-            // Rare in install scripts, and what is given to an interpreter can't be read here.
             let inline = |w: &[String]| {
                 let name = base(&w[0]);
                 (name.starts_with("python") || matches!(name, "perl" | "node" | "ruby" | "php"))
@@ -76,7 +57,6 @@ impl Actions {
             };
             let odd = |c: &Command| match as_root {
                 true => shell::runs(&c.words).any(inline) || c.words.iter().any(|w| w.contains("/dev/tcp/")),
-                // makepkg runs as the user, and has no reason to ask for more.
                 false => shell::runs(&c.words).any(|w| matches!(base(&w[0]), "sudo" | "doas" | "pkexec")),
             };
             for line in text.lines().filter(|l| spells_out(l)).take(3) {
@@ -93,10 +73,8 @@ impl Actions {
     }
 }
 
-/// Whether a command downloads something, which package managers may also run right away.
 pub fn fetches(words: &[String]) -> bool {
     let word = |i: usize| words.get(i).map_or("", |w| w.as_str());
-    // Options can come before the subcommand, with values of their own.
     let any = |subs: &[&str]| words.iter().skip(1).any(|w| subs.contains(&w.as_str()));
     let first = |subs: &[&str]| {
         words.iter().skip(1).find(|w| !w.starts_with(['-', '+'])).is_some_and(|w| subs.contains(&w.as_str()))
@@ -129,7 +107,6 @@ pub fn decodes(words: &[String]) -> bool {
     }
 }
 
-/// Whether a command runs whatever it is given as a script.
 pub fn runs_input(words: &[String]) -> bool {
     let name = base(&words[0]);
     let interpreter = shell::is_shell(name) || name.starts_with("python") || matches!(name, "perl" | "node" | "bun");
@@ -137,10 +114,8 @@ pub fn runs_input(words: &[String]) -> bool {
     interpreter && (input && shell::is_shell(name) || words[1..].iter().all(|w| w.starts_with('-') && w != "-c" && w != "-e"))
 }
 
-/// The servers named in a script.
 fn hosts(text: &str) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
-    // The project's website is only shown to people, unless something else refers to it.
     let shown = !(text.contains("$url") || text.contains("${url"));
     let skip = |l: &str| l.starts_with('#') || shown && l.starts_with("url=");
     for line in text.lines().filter(|l| !skip(l.trim_start())) {
@@ -156,8 +131,6 @@ fn hosts(text: &str) -> BTreeSet<String> {
     found
 }
 
-/// Commands without their version numbers, options and braces, so that an ordinary update looks
-/// the same.
 fn unversioned(set: &BTreeSet<String>) -> BTreeSet<String> {
     let one = |s: &String| {
         let mut out = String::new();
@@ -167,7 +140,6 @@ fn unversioned(set: &BTreeSet<String>) -> BTreeSet<String> {
                 '0'..='9' if out.ends_with('#') => {}
                 '0'..='9' => out.push('#'),
                 '.' if out.ends_with('#') => {}
-                // As it will be read back.
                 _ => out.push_str(&super::log::plain(c.encode_utf8(&mut [0; 4]))),
             }
         }
@@ -176,8 +148,6 @@ fn unversioned(set: &BTreeSet<String>) -> BTreeSet<String> {
     set.iter().map(one).collect()
 }
 
-/// Opens an ordinary file only. A package could hold a link to anything, or a pipe that never
-/// ends.
 fn read_script(path: &Path) -> io::Result<String> {
     let f = File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
     if !f.metadata()?.is_file() {
@@ -188,14 +158,12 @@ fn read_script(path: &Path) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
-/// The files that `install=` names in a build script, and whether one couldn't be worked out.
 fn install_files(build: &str) -> (BTreeSet<String>, bool) {
     let mut values: Vec<(String, String)> = Vec::new();
     let (mut files, mut unclear) = (BTreeSet::new(), false);
     for line in build.lines() {
         let Some((key, value)) = line.trim_start().split_once('=') else { continue };
         let value = value.split([' ', '\t', ';', '#']).next().unwrap_or("").replace(['"', '\''], "");
-        // Every value a name was given counts, as packages that are built together share a file.
         let mut full = vec![value];
         for (k, v) in &values {
             for form in [format!("${{{k}}}"), format!("${k}")] {
@@ -215,7 +183,6 @@ fn install_files(build: &str) -> (BTreeSet<String>, bool) {
     (files, unclear)
 }
 
-/// Picks the scripts out of a package's files. `read` returns a file's text.
 fn pick(names: &[String], read: impl Fn(&str) -> Option<String>) -> Option<(Vec<Script>, bool)> {
     let build = read("PKGBUILD")?;
     let (install, unclear) = install_files(&build);
@@ -236,8 +203,6 @@ fn scripts(dir: &Path) -> Option<(Vec<Script>, bool)> {
     let mut tracked = None;
     for e in fs::read_dir(dir).ok()?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        // Downloads land in the same folder, so other scripts only count if they are part of
-        // the package.
         if name.ends_with(".sh") {
             let tracked = tracked.get_or_insert_with(|| git(dir, &["ls-files"]).unwrap_or_default());
             if !tracked.lines().any(|l| l == name) {
@@ -247,7 +212,6 @@ fn scripts(dir: &Path) -> Option<(Vec<Script>, bool)> {
         names.push(name);
     }
     let mut picked = pick(&names, |n| read_script(&dir.join(n)).ok())?;
-    // A program that is part of the package itself, and not of what it downloads.
     let tracked = tracked.or_else(|| git(dir, &["ls-files"])).unwrap_or_default();
     for name in tracked.lines().filter(|n| names.iter().any(|m| m == n)) {
         let mut start = [0; 4];
@@ -259,7 +223,6 @@ fn scripts(dir: &Path) -> Option<(Vec<Script>, bool)> {
     Some(picked)
 }
 
-/// Runs git without letting the repository choose any program for it to run.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let out = Process::new("timeout")
         .args(["10", "git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "--no-pager", "-C"])
@@ -274,7 +237,6 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The scripts as they were a few versions ago, if the package has a history.
 fn earlier_scripts(dir: &Path) -> Option<Vec<Script>> {
     let count = format!("-{}", VERSIONS_BACK + 1);
     let log = git(dir, &["log", "--format=%H", "--first-parent", &count, "HEAD"])?;
@@ -287,12 +249,10 @@ fn earlier_scripts(dir: &Path) -> Option<Vec<Script>> {
     Some(scripts)
 }
 
-/// Checks one package's folder and remembers what is in it. Returns whether it is an update to one
-/// that was there before.
 pub fn check(g: &mut Guard, dir: &Path) -> bool {
     let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else { return false };
     let Some((now, unclear)) = scripts(dir) else { return false };
-    let version = super::startup::hash(now.iter().flat_map(|s| s.text.bytes()).collect());
+    let version = super::startup::hash(&now.iter().flat_map(|s| s.text.bytes()).collect::<Vec<u8>>());
     let now = Actions::read(&now);
     let mut found = Findings::default();
     if unclear {
@@ -305,7 +265,6 @@ pub fn check(g: &mut Guard, dir: &Path) -> bool {
         );
     }
 
-    // Remembered as commands, then servers.
     let (build, hosts) = (unversioned(&now.build), &now.hosts);
     let pack: Vec<&str> = build.iter().map(String::as_str).chain(["//"]).chain(hosts.iter().map(String::as_str)).collect();
     let pack = super::log::plain(&pack.join(" ⏎ "));
@@ -315,7 +274,6 @@ pub fn check(g: &mut Guard, dir: &Path) -> bool {
             let build = parts.by_ref().take_while(|p| *p != "//").map(String::from).collect();
             Some((build, parts.map(String::from).collect::<BTreeSet<_>>()))
         }
-        // Everything is new to a guard that starts for the first time.
         None if g.learning => None,
         None => earlier_scripts(dir).map(|s| {
             let a = Actions::read(&s);
@@ -349,19 +307,15 @@ pub fn check(g: &mut Guard, dir: &Path) -> bool {
     updated
 }
 
-/// The names of the packages that are built in a folder. It can be several.
 pub fn package_names(dir: &Path) -> Vec<String> {
     let text = read_script(&dir.join(".SRCINFO")).unwrap_or_default();
     let names = text.lines().filter_map(|l| l.trim().strip_prefix("pkgname = "));
     names.chain(dir.file_name().and_then(|n| n.to_str())).map(|n| n.trim().to_string()).collect()
 }
 
-/// Checks the install script of a package that was just installed, wherever it came from.
-/// One from the AUR was read before, and isn't reported again.
 pub fn installed(g: &mut Guard, name: &str, manager: &str, text: &str) {
     let mut found = Findings::default();
     for command in &Actions::read(&[Script { text: text.into(), as_root: true }]).as_root {
-        // The distributions' own scripts call Perl and Python on a line all the time.
         let first = command.split_whitespace().next().unwrap_or("");
         let inline = ["perl", "python"].iter().any(|i| base(first).starts_with(i)) && !command.contains("/dev/tcp/");
         if manager != "pacman" && inline {
@@ -373,7 +327,6 @@ pub fn installed(g: &mut Guard, name: &str, manager: &str, text: &str) {
     found.report(g, name);
 }
 
-/// What was found in one package, so that one with thousands can't drown out everything else.
 #[derive(Default)]
 struct Findings(Vec<(String, String)>);
 
@@ -382,7 +335,6 @@ impl Findings {
         self.0.push((key.to_string(), text));
     }
 
-    /// Returns whether everything was written down.
     fn report(self, g: &mut Guard, name: &str) -> bool {
         let more = self.0.len().saturating_sub(MAX_FINDINGS);
         let mut all = true;
@@ -397,20 +349,14 @@ impl Findings {
 }
 
 pub struct Answer {
-    /// Installed packages that came from the AUR or were built by hand.
     installed: Vec<String>,
-    /// Those of them that the AUR was asked about.
     asked: Vec<String>,
-    /// Who maintains the ones that the AUR has. Nobody is an empty name.
     pub maintainers: Vec<(String, String)>,
 }
 
-/// Asks the AUR who maintains the installed packages that came from it, or only those in `only`.
-/// Runs on its own thread, because the answer can take a while.
 pub fn maintainers(only: Option<&BTreeSet<String>>) -> Result<Answer, String> {
     let run = |p: &mut Process| p.stdin(Stdio::null()).env("LC_ALL", "C").output().map_err(|e| e.to_string());
     let out = run(Process::new("pacman").arg("-Qmq")).map_err(|_| "no pacman".to_string())?;
-    // It also fails when there are none, but then without saying anything.
     if !out.status.success() && !out.stderr.is_empty() {
         return Err("pacman failed".into());
     }
@@ -434,7 +380,6 @@ pub fn maintainers(only: Option<&BTreeSet<String>>) -> Result<Answer, String> {
     Ok(Answer { installed, asked, maintainers })
 }
 
-/// Reads `Name` and `Maintainer` out of the AUR's answer.
 fn parse_maintainers(json: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let (mut name, mut maintainer) = (None, None);
@@ -447,7 +392,6 @@ fn parse_maintainers(json: &str) -> Vec<(String, String)> {
                 while let Some(c) = chars.next() {
                     match c {
                         '"' => break,
-                        // Names have no escapes, so the exact value doesn't matter.
                         '\\' => text.extend(chars.next().map(|_| '?')),
                         c => text.push(c),
                     }
@@ -476,7 +420,6 @@ fn parse_maintainers(json: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Compares the answer with the last one.
 pub fn compare_maintainers(g: &mut Guard, now: &Answer) {
     for (name, new) in &now.maintainers {
         let text = match g.log.memory.get("maintainer", name) {
@@ -499,7 +442,6 @@ pub fn compare_maintainers(g: &mut Guard, now: &Answer) {
         if !now.installed.contains(&name) {
             g.log.memory.remove("maintainer", &name);
         } else if now.asked.contains(&name) && !now.maintainers.iter().any(|(n, _)| *n == name) {
-            // The last maintainer stays remembered, in case someone else uploads it again.
             g.report(CHECK, &format!("{name} removed"), format!("{name}: the AUR no longer has this package"));
         }
     }
@@ -576,7 +518,6 @@ mod tests {
             g.found()
         };
         assert_eq!(ask(&["a", "b", "own"], &[("a", "ann"), ("b", "")]).len(), 0);
-        // The AUR forgets a package, and someone else uploads it again.
         assert!(ask(&["a", "b", "own"], &[("b", "")])[0].contains("no longer"));
         assert_eq!(ask(&[], &[]).len(), 1);
         let found = ask(&["a", "b", "own"], &[("a", "eve"), ("b", "eve")]);
@@ -600,7 +541,6 @@ mod tests {
         fs::write(dir.join(".SRCINFO"), "pkgbase = tool\n\tpkgver = 2\n\npkgname = tool-a\npkgname = tool-b\n").unwrap();
         assert_eq!(package_names(&dir), ["tool-a", "tool-b", "tool"]);
 
-        // The others aren't gone just because the AUR wasn't asked about them.
         g.log.memory.set("maintainer", "other", "ann");
         let names = |n: &[&str]| n.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         let maintainers = vec![("tool".to_string(), "bob".to_string())];

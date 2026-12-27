@@ -1,6 +1,3 @@
-//! How the system is set up: accounts, what root runs, sudo, SSH, private keys and the firewall.
-//! Apart from what is said to need root, all of it can be read by any user.
-
 use super::{Level, Weak, quote};
 use crate::guard::code;
 use crate::guard::programs::matches;
@@ -11,16 +8,13 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// Where to look, and for whom. Tests use folders of their own.
 #[derive(Clone)]
 pub struct System {
     pub root: PathBuf,
     pub home: PathBuf,
-    /// The user that Rasd runs for.
     pub uid: u32,
 }
 
-/// Groups whose members can become root or read what they shouldn't, and how.
 const GROUPS: &[(&str, Level, &str)] = &[
     ("docker", Level::Serious, "which is as good as being root: a container can be told to change any file here"),
     ("lxd", Level::Serious, "which is as good as being root: a container can be told to change any file here"),
@@ -32,7 +26,6 @@ const GROUPS: &[(&str, Level, &str)] = &[
     ("input", Level::Weak, "which lets every program of that user read all that is typed, passwords included"),
 ];
 
-/// Files and folders that root reads or runs by itself. A `*` stands for any name.
 const ROOTS_OWN: &[&str] = &[
     "etc", "etc/passwd", "etc/shadow", "etc/group", "etc/gshadow", "etc/sudoers", "etc/sudoers.d", "etc/sudoers.d/*", "etc/doas.conf",
     "etc/pam.d", "etc/pam.d/*", "etc/security", "etc/security/*", "etc/crontab", "etc/anacrontab", "etc/cron.d", "etc/cron.d/*", "etc/cron.hourly",
@@ -46,16 +39,13 @@ const ROOTS_OWN: &[&str] = &[
     "usr/local/lib/systemd/system", "usr/local/lib/systemd/system/*",
 ];
 
-/// Folders with system services, the most important first.
 const UNITS: &[&str] = &["etc/systemd/system", "run/systemd/system", "usr/local/lib/systemd/system", "usr/lib/systemd/system", "lib/systemd/system"];
 
-/// Files in a home folder that hold keys and passwords.
 const KEYS: &[&str] = &[
     ".ssh/*", ".gnupg/private-keys-v1.d/*", ".aws/credentials", ".netrc", ".git-credentials", ".config/git/credentials", ".kube/config",
     ".docker/config.json", ".config/gh/hosts.yml", ".pgpass", ".my.cnf", ".npmrc", ".pypirc", ".cargo/credentials.toml", ".config/rclone/rclone.conf",
 ];
 
-/// Programs that people type passwords into, or that are trusted with keys.
 pub(crate) const TRUSTED: &[&str] = &["sudo", "sudoedit", "su", "doas", "pkexec", "passwd", "ssh", "ssh-add", "ssh-agent", "gpg", "gpg-agent", "login", "polkit", "cryptsetup"];
 
 const CHANGE: &str = "Any program that runs with those rights could change it, and have root run what it wants.";
@@ -72,16 +62,13 @@ pub fn group_name(gid: u32) -> String {
 
 struct Account {
     name: String,
-    /// Whether no password is asked for. The usual `x` says that it is in another file.
     open: bool,
     uid: u32,
     gid: u32,
 }
 
-/// The accounts and groups, to say who may change a file.
 struct People {
     accounts: Vec<Account>,
-    /// Name, number and members.
     groups: Vec<(String, u32, BTreeSet<String>)>,
     me: u32,
 }
@@ -118,18 +105,14 @@ impl People {
         self.accounts.iter().find(|a| a.uid == uid).map_or(format!("user {uid}"), |a| a.name.clone())
     }
 
-    /// Who but root may change what is at a path, going by itself and every folder above it.
-    /// Returns the file or folder that lets them.
     fn who_can_change(&self, root: &Path, path: &Path) -> Option<(PathBuf, String)> {
         let real = fs::canonicalize(path).ok()?;
         let one = |p: &Path| {
             let m = fs::symlink_metadata(p).ok()?;
             if m.uid() != 0 {
-                // On some systems, the rules for rights belong to the program that reads them.
                 let own = p.ends_with("polkit-1/rules.d") && self.user(m.uid()).starts_with("polkit");
                 return (!own).then(|| (p.to_path_buf(), self.user(m.uid())));
             }
-            // A link has no rights of its own, and in a folder like `/tmp` one can't touch what is others'.
             if m.is_symlink() || m.is_dir() && m.mode() & 0o1000 != 0 {
                 return None;
             }
@@ -141,16 +124,13 @@ impl People {
             others.then(|| (p.to_path_buf(), format!("group {}", group.0)))
         };
         let above = |p: &Path| p.ancestors().take_while(|a| *a != root).map(Path::to_path_buf).collect::<Vec<_>>();
-        // The way there can lead over a link in a folder that others may change.
         let mut all = above(&real);
         all.extend(above(path));
-        // The highest one, as it is behind all below.
         all.sort_by_key(|p| p.components().count());
         all.iter().find_map(|p| one(p))
     }
 }
 
-/// The files that a pattern below a folder stands for.
 fn expand(base: &Path, pattern: &str) -> Vec<PathBuf> {
     let mut all = vec![base.to_path_buf()];
     for part in pattern.split('/').filter(|p| !p.is_empty()) {
@@ -166,7 +146,6 @@ fn expand(base: &Path, pattern: &str) -> Vec<PathBuf> {
     all
 }
 
-/// The files that a command line runs: the program, and the script if that is an interpreter's.
 fn programs_of(root: &Path, line: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for command in shell::commands(line) {
@@ -183,7 +162,6 @@ fn programs_of(root: &Path, line: &str) -> Vec<PathBuf> {
     out.iter().map(|p| root.join(&p[1..])).filter(|p| p.is_file()).collect()
 }
 
-/// What system services run as root, each with the service's name.
 fn service_programs(root: &Path) -> Vec<(PathBuf, String)> {
     let mut units: BTreeMap<String, String> = BTreeMap::new();
     let mut extra: BTreeMap<String, String> = BTreeMap::new();
@@ -207,7 +185,6 @@ fn service_programs(root: &Path) -> Vec<(PathBuf, String)> {
         let is_root = matches!(user, "" | "root" | "0") && !settings.iter().any(|s| s.0 == "DynamicUser" && matches!(s.1, "yes" | "true" | "1"));
         for (_, line) in settings.iter().filter(|s| s.0.starts_with("Exec") && !s.0.starts_with("ExecSearch")) {
             let command = line.trim_start_matches(['-', '@', ':', '+', '!', '|']);
-            // These two run it with full rights, whoever the user is.
             let full = line[..line.len() - command.len()].contains(['+', '!']);
             if is_root || full {
                 out.extend(programs_of(root, command).into_iter().map(|p| (p, name.clone())));
@@ -217,8 +194,6 @@ fn service_programs(root: &Path) -> Vec<(PathBuf, String)> {
     out
 }
 
-/// Whether nothing starts a service: it waits to be switched on, nothing has done that, nothing
-/// else asks for it, and it doesn't run now. If in doubt, it is on.
 fn switched_off(root: &Path, unit: &str) -> bool {
     let Some(stem) = unit.strip_suffix(".service").filter(|s| !s.contains('@')) else { return false };
     let files: Vec<PathBuf> = UNITS.iter().flat_map(|d| fs::read_dir(root.join(d)).into_iter().flatten().flatten().map(|e| e.path())).collect();
@@ -230,18 +205,15 @@ fn switched_off(root: &Path, unit: &str) -> bool {
         if name.ends_with(".wants") || name.ends_with(".requires") {
             return p.join(unit).symlink_metadata().is_ok();
         }
-        // Such as another service that wants it, or a drop-in that does.
         let inside = if name.ends_with(".d") { expand(p, "*.conf") } else { vec![p.clone()] };
         others.iter().any(|o| named(p, o))
             || !named(p, unit) && inside.iter().any(|f| text(f).lines().filter(|l| !l.trim_start().starts_with('#')).any(|l| l.split([' ', '=', '\t']).any(|w| w == unit)))
     });
-    // It can also go by another name, as a link to it.
     let linked = files.iter().any(|p| !named(p, unit) && fs::read_link(p).is_ok_and(|to| to.file_name().is_some_and(|n| n == unit)));
     let runs = root.join("sys/fs/cgroup/system.slice").join(unit).exists();
     waits && !asked && !linked && !runs
 }
 
-/// What scheduled jobs run as root.
 fn cron_programs(root: &Path) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
     for file in [expand(root, "etc/crontab"), expand(root, "etc/cron.d/*")].concat() {
@@ -258,7 +230,6 @@ fn cron_programs(root: &Path) -> Vec<(PathBuf, String)> {
     out
 }
 
-/// The same for root's own scheduled jobs, which only root can read.
 pub fn root_cron_programs(root: &Path) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
     for file in ["var/spool/cron/root", "var/spool/cron/crontabs/root"] {
@@ -271,16 +242,11 @@ pub fn root_cron_programs(root: &Path) -> Vec<(PathBuf, String)> {
     out
 }
 
-/// Why it matters who can change a file.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Role {
-    /// Root reads it, or finds programs in it.
     Own,
-    /// A service or a scheduled job of root's runs it.
     RunBy(String),
-    /// A service that is switched off would run it.
     Idle(String),
-    /// Every program may take libraries from it, because this file says so.
     Libraries(PathBuf),
 }
 
@@ -288,7 +254,6 @@ pub fn run_by(files: Vec<(PathBuf, String)>) -> impl Iterator<Item = (PathBuf, R
     files.into_iter().map(|(p, by)| (p, Role::RunBy(by)))
 }
 
-/// Which of these files others than root may change.
 pub fn changeable(s: &System, files: impl IntoIterator<Item = (PathBuf, Role)>) -> Vec<Weak> {
     let people = People::read(s);
     let (mut told, mut looked) = (HashSet::new(), HashSet::new());
@@ -305,7 +270,6 @@ pub fn changeable(s: &System, files: impl IntoIterator<Item = (PathBuf, Role)>) 
         let below = if at == path { String::new() } else { format!(", and so {}", path.display()) };
         let place = quote(&at.to_string_lossy());
         let (matters, fix) = match &role {
-            // Taking over a folder that is only on the way there, such as someone's home, would do harm.
             Role::Own if path.starts_with(&at) && !at.starts_with(&s.home) && !at.starts_with(s.root.join("home")) => {
                 ("which root relies on".to_string(), format!("sudo chown root {place} && sudo chmod go-w {place}"))
             }
@@ -326,7 +290,6 @@ pub fn changeable(s: &System, files: impl IntoIterator<Item = (PathBuf, Role)>) 
         let what = format!("{who} can change {shown}{below}, {matters}");
         out.push(Weak {
             key: format!("change {shown} {who}"),
-            // A service with an account of its own is a smaller step.
             level: if matches!(role, Role::Idle(_)) || at.symlink_metadata().is_ok_and(|m| (1..1000).contains(&m.uid())) { Level::Weak } else { Level::Serious },
             what,
             why: CHANGE.into(),
@@ -336,7 +299,6 @@ pub fn changeable(s: &System, files: impl IntoIterator<Item = (PathBuf, Role)>) 
     out
 }
 
-/// Files that root relies on and others may change.
 fn roots_files(s: &System, out: &mut Vec<Weak>) {
     let own = ROOTS_OWN.iter().flat_map(|p| expand(&s.root, p)).map(|p| (p, Role::Own));
     let mut libraries = Vec::new();
@@ -347,7 +309,6 @@ fn roots_files(s: &System, out: &mut Vec<Weak>) {
     }
     let (idle, on): (Vec<_>, Vec<_>) = service_programs(&s.root).into_iter().partition(|(_, unit)| switched_off(&s.root, unit));
     let run = run_by(on).chain(run_by(cron_programs(&s.root)));
-    // What runs comes first, as a folder is told of only once.
     out.extend(changeable(s, own.chain(libraries).chain(run).chain(idle.into_iter().map(|(p, by)| (p, Role::Idle(by))))));
 }
 
@@ -372,7 +333,6 @@ fn accounts(s: &System, out: &mut Vec<Weak>) {
         let Some((_, _, members)) = people.groups.iter().find(|g| g.0 == *group) else { continue };
         for m in members {
             let account = people.accounts.iter().find(|a| a.name == *m);
-            // The system's own accounts are in some of these for good reasons.
             if account.is_none_or(|a| a.uid < 1000 || a.uid == 65534) {
                 continue;
             }
@@ -411,14 +371,11 @@ fn no_password(name: &str) -> Weak {
     }
 }
 
-/// Accounts without a password, in the file that only root can read.
 pub fn shadow(root: &Path) -> Vec<Weak> {
     let open = |l: &str| l.split_once(':').filter(|(n, rest)| !n.is_empty() && rest.starts_with(':')).map(|(n, _)| no_password(n));
     text(&root.join("etc/shadow")).lines().filter_map(open).collect()
 }
 
-/// The settings of the SSH server that count, the first of each name.
-/// Returns a file or folder of them that can't be read, as others in it could say the opposite.
 fn ssh_settings(root: &Path, file: &Path, depth: usize, out: &mut HashMap<String, String>) -> Option<PathBuf> {
     let Ok(content) = fs::read(file) else { return Some(file.into()) };
     let mut closed = None;
@@ -427,7 +384,6 @@ fn ssh_settings(root: &Path, file: &Path, depth: usize, out: &mut HashMap<String
         let Some((key, value)) = line.split_once(|c: char| c.is_whitespace() || c == '=') else { continue };
         let (key, value) = (key.to_lowercase(), value.trim_matches(|c: char| c.is_whitespace() || c == '=' || c == '"'));
         match key.as_str() {
-            // What follows is only for some.
             "match" => return closed,
             "include" if depth < 8 => {
                 for pattern in value.split_whitespace() {
@@ -449,12 +405,10 @@ fn ssh_settings(root: &Path, file: &Path, depth: usize, out: &mut HashMap<String
     closed
 }
 
-/// What of the SSH server's settings can't be read, if something can't.
 pub fn closed_ssh(root: &Path) -> Option<PathBuf> {
     ssh_settings(root, &root.join("etc/ssh/sshd_config"), 0, &mut HashMap::new())
 }
 
-/// Whether the SSH server runs or is set to start.
 pub fn has_ssh(root: &Path) -> bool {
     let wants = ["multi-user.target.wants", "sockets.target.wants"].iter().flat_map(|w| {
         ["sshd.service", "ssh.service", "sshd.socket", "ssh.socket"].map(|u| root.join("etc/systemd/system").join(w).join(u))
@@ -471,13 +425,11 @@ fn ssh(s: &System, out: &mut Vec<Weak>) {
     }
     let is = |key: &str, usual: &str| set.get(key).map_or(usual, |v| v).to_lowercase();
     let asks = is("kbdinteractiveauthentication", &is("challengeresponseauthentication", "yes")) == "yes" && is("usepam", "no") == "yes";
-    // With several steps, a password is only one of them.
     let methods = is("authenticationmethods", "any");
     let key_too = methods.split_whitespace().all(|list| list.split(',').any(|m| m.starts_with("publickey")));
     let passwords = !key_too && (is("passwordauthentication", "yes") == "yes" || asks);
     let includes = text(&config).lines().any(|l| l.to_lowercase().starts_with("include"));
     let fix = |lines: &[&str]| match includes {
-        // The first value counts, so this goes before the others.
         true => format!("printf '%s\\n' '{}' | sudo tee -a /etc/ssh/sshd_config.d/00-rasd.conf && sudo systemctl reload sshd", lines.join("' '")),
         false => format!("set {} in /etc/ssh/sshd_config, then sudo systemctl reload sshd", lines.join(" and ")),
     };
@@ -510,8 +462,6 @@ fn ssh(s: &System, out: &mut Vec<Weak>) {
     }
 }
 
-/// Whether others than the owner can read a file, with every folder on the way letting them.
-/// Folders above the root, which only tests have, don't count.
 fn others_can_read(s: &System, people: &People, path: &Path) -> bool {
     let Ok(m) = fs::metadata(path) else { return false };
     let shared = |gid: u32, uid: u32| {
@@ -522,7 +472,6 @@ fn others_can_read(s: &System, people: &People, path: &Path) -> bool {
     m.is_file() && lets(&m, 0o004) && path.ancestors().skip(1).take_while(|d| Some(*d) != s.root.parent()).all(|d| fs::metadata(d).is_ok_and(|m| lets(&m, 0o001)))
 }
 
-/// Whether a file is a private key. Only its first line is read.
 fn is_private_key(path: &Path) -> bool {
     use std::io::Read;
     let mut start = [0; 64];
@@ -548,7 +497,6 @@ fn keys(s: &System, out: &mut Vec<Weak>) {
     }
 }
 
-/// Programs that stand in the way of the ones that people type their passwords into.
 fn impostors(s: &System, out: &mut Vec<Weak>) {
     let mut dirs: Vec<PathBuf> = [".local/bin", "bin", ".cargo/bin"].iter().map(|d| s.home.join(d)).collect();
     dirs.extend(["usr/local/bin", "usr/local/sbin"].map(|d| s.root.join(d)));
@@ -571,7 +519,6 @@ fn impostors(s: &System, out: &mut Vec<Weak>) {
     }
 }
 
-/// All that is cheap enough to look at again every few minutes.
 pub fn quick(s: &System) -> Vec<Weak> {
     let mut out = Vec::new();
     accounts(s, &mut out);
@@ -583,7 +530,6 @@ pub fn quick(s: &System) -> Vec<Weak> {
     out
 }
 
-/// Password hashes are for root alone.
 fn hashes(s: &System, out: &mut Vec<Weak>) {
     for name in ["etc/shadow", "etc/gshadow"] {
         let path = s.root.join(name);
@@ -599,7 +545,6 @@ fn hashes(s: &System, out: &mut Vec<Weak>) {
     }
 }
 
-/// One line of the sudo rules, with those that go on in the next line put together.
 fn sudo_lines(root: &Path, file: &Path, depth: usize, out: &mut Vec<String>) {
     for line in text(file).replace("\\\n", " ").lines().map(str::trim) {
         let include = ["@include ", "#include "].iter().find_map(|i| line.strip_prefix(i)).map(|f| (f, false));
@@ -608,12 +553,10 @@ fn sudo_lines(root: &Path, file: &Path, depth: usize, out: &mut Vec<String>) {
             Some((path, all)) if depth < 8 => {
                 let path = path.trim().trim_matches('"');
                 let path = path.strip_prefix('/').map_or_else(|| file.with_file_name(path), |p| root.join(p));
-                // It leaves out names like these, as they may be an editor's.
                 let counts = |p: &PathBuf| p.file_name().is_some_and(|n| !n.to_string_lossy().contains('.') && !n.to_string_lossy().ends_with('~'));
                 let files = if all { expand(&path, "*").into_iter().filter(counts).collect() } else { vec![path] };
                 files.iter().for_each(|f| sudo_lines(root, f, depth + 1, out));
             }
-            // `#` with a number is a user's ID.
             _ if line.starts_with('#') && !line[1..].starts_with(|c: char| c.is_ascii_digit()) => {}
             _ => {
                 let end = line.find(" #").unwrap_or(line.len());
@@ -623,7 +566,6 @@ fn sudo_lines(root: &Path, file: &Path, depth: usize, out: &mut Vec<String>) {
     }
 }
 
-/// Loose sudo rules. Only root can read them.
 pub fn sudo(root: &Path) -> Vec<Weak> {
     let mut lines = Vec::new();
     sudo_lines(root, &root.join("etc/sudoers"), 0, &mut lines);
@@ -637,7 +579,6 @@ pub fn sudo(root: &Path) -> Vec<Weak> {
         add(Level::Serious, format!("sudo {l}"), format!("sudo never asks for a password: {l}"), FREE);
     }
     for line in lines.iter().filter(|l| !l.starts_with("Defaults") && !l.contains("_Alias")) {
-        // Such as `%wheel ALL=(ALL:ALL) NOPASSWD: /usr/bin/a, /usr/bin/b`.
         let Some((left, right)) = line.split_once('=') else { continue };
         let who = left.split_whitespace().next().unwrap_or("");
         if who == "root" {
@@ -649,7 +590,6 @@ pub fn sudo(root: &Path) -> Vec<Weak> {
             None => who.to_string(),
         };
         let right = right.trim();
-        // As whom, if that is said. Without it, as root.
         let (target, commands) = match right.strip_prefix('(').and_then(|r| r.split_once(')')) {
             Some((target, rest)) => (target, rest.trim()),
             None => ("root", right),
@@ -660,7 +600,6 @@ pub fn sudo(root: &Path) -> Vec<Weak> {
         let (mut free, mut some) = (false, Vec::new());
         for part in commands.split(',') {
             let mut part = part.trim();
-            // Tags count until the opposite is said.
             while let Some((tag, rest)) = part.split_once(':').filter(|(t, _)| t.trim().bytes().all(|b| b.is_ascii_uppercase() || b == b'_')) {
                 free = match tag.trim() {
                     "NOPASSWD" => true,
@@ -676,7 +615,6 @@ pub fn sudo(root: &Path) -> Vec<Weak> {
         if some.contains(&"ALL") {
             add(Level::Serious, format!("sudo free {who}"), format!("{shown} can run anything as root without a password"), FREE);
         } else if !some.is_empty() {
-            // Only the programs, because arguments can hold secrets.
             let programs: Vec<&str> = some.iter().map(|c| c.split_whitespace().next().unwrap_or(c)).collect();
             add(
                 Level::Weak,
@@ -691,10 +629,7 @@ pub fn sudo(root: &Path) -> Vec<Weak> {
     out
 }
 
-/// Whether the kernel's firewall keeps out what nothing asked for. This only reads the rules.
-/// `None` if they can't be read, which takes root, or can't be followed.
 pub fn filters(root: &Path) -> Option<bool> {
-    // Asking would load these parts of the kernel if they aren't there yet.
     let built_in = || {
         let release = text(Path::new("/proc/sys/kernel/osrelease"));
         text(&Path::new("/usr/lib/modules").join(release.trim()).join("modules.builtin")).contains("/nf_tables.ko")
@@ -706,10 +641,8 @@ pub fn filters(root: &Path) -> Option<bool> {
     Firewall::parse(&firewall::list().ok()?).on(&firewall::links())
 }
 
-/// Signs of harm in a script or in a file that a shell reads at each start.
 pub fn shell_signs(text: &str) -> Vec<String> {
     let usual = [code::KEYS, code::PACKED, "names a server"];
-    // What comes after the colon is the line itself, which can hold passwords.
     let kind = |s: String| s.split(": ").next().unwrap_or("").to_string();
     let signs = code::script_signs(text).into_iter().filter(|s| !usual.iter().any(|u| s.starts_with(u)));
     signs.chain(code::runs_download(text)).map(kind).collect()
@@ -779,7 +712,6 @@ mod tests {
 
     #[test]
     fn tells_who_can_change_a_file() {
-        // Whoever runs the tests owns these files. As root, there would be nothing to find.
         let f = Fake::new("change");
         f.write("opt/tool/run", "");
         let me = fs::metadata(&f.0.root).unwrap().uid();
@@ -789,7 +721,6 @@ mod tests {
             assert_eq!(found[0].key, format!("change {} you", f.0.root.join("opt").display()));
             assert_eq!(found[0].level, Level::Serious);
         }
-        // A link in root's folder that leads into a home.
         f.write("usr/local/bin/.keep", "");
         fs::create_dir_all(s.home.join("p")).unwrap();
         fs::write(s.home.join("p/tool"), "").unwrap();

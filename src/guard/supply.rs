@@ -1,10 +1,3 @@
-//! Looks at code that arrives from elsewhere and gets to run by itself: packages of programming
-//! languages, files in a project that tools start on their own, AI tools' helpers, and extensions
-//! of editors and browsers.
-//!
-//! Most of it is found after it could run for the first time. What stops it earlier is a waiting
-//! time in the package manager, which `rasd sources` shows.
-
 use super::managers;
 use super::code::{KEYS, extension_signs, js_signs, runs_download, script_signs, signs};
 use super::json::walk;
@@ -25,34 +18,25 @@ pub const EXTENSIONS: &str = "Extensions";
 pub const SETTINGS_CHECK: &str = "Settings";
 
 const MAX_FILE: u64 = 1 << 20;
-/// The code of an extension is often one large file.
 const MAX_CODE: u64 = 16 << 20;
-/// Projects looked after at a time. The one used longest ago goes first.
 const MAX_PROJECTS: usize = 64;
-/// Python environments looked after, besides those in the usual places.
 const MAX_VENVS: usize = 200;
-/// Seconds between looks at one project, and at what lies in the home folder.
 const PROJECT_EVERY: f64 = 5.0;
-/// A folder of packages is read again after this, since a package may have been half unpacked.
 const SETTLE: f64 = 5.0;
 const HOME_EVERY: f64 = 10.0;
-/// Browsers save their settings all the time.
 const BROWSER_EVERY: f64 = 60.0;
 
-/// Opens an ordinary file. Anything else, such as a pipe, could make us wait forever.
 fn open(path: &Path) -> io::Result<File> {
     let f = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
     if f.metadata()?.is_file() { Ok(f) } else { Err(io::ErrorKind::InvalidInput.into()) }
 }
 
-/// Reads an ordinary file of limited size.
 fn read(path: &Path, max: u64) -> Option<String> {
     let mut text = Vec::new();
     open(path).ok()?.take(max).read_to_end(&mut text).ok()?;
     Some(String::from_utf8(text).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
-/// Changes whenever a file does. Zero stands for none.
 fn stamp(path: &Path) -> u64 {
     fs::metadata(path).map_or(0, |m| {
         let time = (m.ctime() as u64).wrapping_mul(1_000_000_007).wrapping_add(m.ctime_nsec() as u64);
@@ -65,7 +49,6 @@ fn names(dir: &Path) -> Vec<String> {
     list.map(|e| e.file_name().to_string_lossy().into_owned()).collect()
 }
 
-/// `name-1.2.3` without the version.
 fn unversioned(name: &str) -> &str {
     let at = name.match_indices('-').find(|(i, _)| name[i + 1..].starts_with(|c: char| c.is_ascii_digit()));
     at.map_or(name, |(i, _)| &name[..i])
@@ -84,14 +67,11 @@ pub struct Supply {
     root: PathBuf,
     projects: HashMap<PathBuf, Project>,
     stamps: HashMap<PathBuf, u64>,
-    /// Python environments that something ran from since the last look.
     venvs: BTreeSet<PathBuf>,
-    /// Folders to read again, and when.
     again: HashMap<PathBuf, f64>,
     read_much: bool,
     home_at: f64,
     browsers_at: f64,
-    /// By the clock: folders that are newer than this haven't been read.
     since: i64,
 }
 
@@ -100,11 +80,9 @@ impl Supply {
         Supply { home: home.into(), root: root.into(), ..Default::default() }
     }
 
-    /// Notes which project a new process works in.
     pub fn saw(&mut self, pid: i32) {
         self.venvs.extend(venv_of(pid));
         let Ok(dir) = fs::read_link(format!("/proc/{pid}/cwd")) else { return };
-        // The home folder itself can be under version control, for its settings.
         let mut above = dir.ancestors().take_while(|d| *d != self.home && d.parent().is_some());
         let own = |d: &&Path| self.projects.contains_key(*d) || d.join(".git").exists() || d.join("node_modules").is_dir();
         let Some(project) = above.find(own) else { return };
@@ -120,7 +98,6 @@ impl Supply {
         }
     }
 
-    /// Does what is due. Meant to be called every second.
     pub fn look(&mut self, g: &mut Guard) {
         let now = time::awake();
         if self.since == 0 {
@@ -152,16 +129,12 @@ impl Supply {
             self.browsers_at = now;
             self.browsers(g);
         }
-        // Settings of editors and browsers can be large, and the memory for reading them would
-        // stay with us.
         #[cfg(target_env = "gnu")]
         if std::mem::take(&mut self.read_much) {
-            // SAFETY: it can be called at any time.
             unsafe { libc::malloc_trim(0) };
         }
     }
 
-    /// Whether a file or folder changed since the last call.
     fn changed(&mut self, path: &Path) -> bool {
         let new = stamp(path);
         let changed = self.stamps.insert(path.to_path_buf(), new).unwrap_or(0) != new;
@@ -169,13 +142,11 @@ impl Supply {
         changed
     }
 
-    /// Folders in which each package gets a folder of its own when it is downloaded.
     fn stores(&mut self, g: &mut Guard) {
         let cargo = self.home.join(".cargo/registry/src");
         let mut dirs: Vec<(PathBuf, Store)> = names(&cargo).iter().map(|n| (cargo.join(n), Store::Cargo)).collect();
         for gems in [".local/share/gem/ruby", ".gem/ruby"].map(|d| self.home.join(d)) {
             dirs.extend(names(&gems).iter().map(|n| (gems.join(n).join("gems"), Store::Gem)));
-            // Fedora leaves out the folder for the version.
             dirs.push((gems.join("gems"), Store::Gem));
         }
         dirs.push((self.root.join("var/lib/pacman/local"), Store::Pacman));
@@ -187,7 +158,6 @@ impl Supply {
         for venv in g.log.memory.names("venv") {
             dirs.extend(site_packages(Path::new(&venv), Store::Python));
         }
-        // What `sudo pip` installs.
         let system = self.root.join("usr/local/lib");
         for n in names(&system).into_iter().filter(|n| n.starts_with("python")) {
             dirs.extend(["site-packages", "dist-packages"].map(|p| (system.join(&n).join(p), Store::Python)));
@@ -232,7 +202,6 @@ impl Supply {
                 }
                 newest = newest.max(at);
                 match store {
-                    // Cargo writes this when all of the crate is there.
                     Store::Cargo if path.join(".cargo-ok").exists() => crate_arrived(g, &path, &name),
                     Store::Cargo if time::now() - at < 60 => {
                         self.again.insert(dir.clone(), now + SETTLE);
@@ -261,7 +230,6 @@ impl Supply {
                     Store::Gem => gem_arrived(g, &path, &name),
                     _ => {
                         if let Some(text) = read(&path.join("install"), MAX_FILE) {
-                            // `name-version-release`
                             let package = name.rsplitn(3, '-').last().unwrap_or(&name).to_string();
                             install::installed(g, &package, "pacman", &text);
                         }
@@ -269,7 +237,6 @@ impl Supply {
                 }
             }
         }
-        // Those of the last seconds are read again, in case they weren't complete.
         if newest - 2 * SETTLE as i64 > self.since {
             self.since = newest - 2 * SETTLE as i64;
             g.log.memory.set("state", "supply", &self.since.to_string());
@@ -277,7 +244,6 @@ impl Supply {
         g.log.status(PACKAGES, "cargo, gem, npm, pip and the system's packages, after they arrive".into());
     }
 
-    /// What packages for dpkg run while they are installed.
     fn deb_scripts(&mut self, g: &mut Guard) {
         let dir = self.root.join("var/lib/dpkg/info");
         if !self.changed(&dir) {
@@ -294,7 +260,6 @@ impl Supply {
         }
     }
 
-    /// The same for rpm, which keeps them in its database.
     fn rpm_scripts(&mut self, g: &mut Guard) {
         let changed = ["usr/lib/sysimage/rpm/rpmdb.sqlite", "usr/lib/sysimage/rpm/rpmdb.sqlite-wal", "usr/lib/sysimage/rpm/Packages.db", "var/lib/rpm/rpmdb.sqlite"]
             .iter()
@@ -316,7 +281,6 @@ impl Supply {
         }
     }
 
-    /// Programs that AI tools are told to start, in the user's own settings.
     fn tools(&mut self, g: &mut Guard) {
         for (file, tool) in HOME_TOOLS {
             let path = self.home.join(file);
@@ -324,7 +288,6 @@ impl Supply {
             if !self.changed(&path) {
                 continue;
             }
-            // Most of this one is about past sessions.
             let max = if *file == ".claude.json" { MAX_CODE } else { MAX_FILE };
             let commands = read(&path, max).map(|t| commands(file, &t)).unwrap_or_default();
             for c in commands {
@@ -338,7 +301,6 @@ impl Supply {
         g.log.status(TOOLS, "commands and MCP servers in settings; not what they do".into());
     }
 
-    /// Settings of package managers, git and SSH that would have them fetch or run something else.
     fn settings(&mut self, g: &mut Guard) {
         for (file, names) in SETTINGS {
             let path = self.home.join(file);
@@ -448,28 +410,21 @@ impl Supply {
 #[derive(Clone, Copy)]
 enum Store {
     Cargo,
-    /// Crates that Cargo takes straight from a repository.
     Git,
     Gem,
     Npm,
     Pacman,
     Python,
-    /// The packages that every Python of the user loads.
     UserPython,
 }
 
-/// Where tools keep their Python environments, one folder each. Those in other places are found
-/// when a program runs from them.
 const VENVS: &[&str] = &[
     ".virtualenvs", ".venvs", ".local/share/pipx/venvs", ".local/share/uv/tools",
     "miniconda3/envs", ".conda/envs", ".pyenv/versions",
 ];
 
-/// The Python environment that a process was started from. The program itself is a link to the
-/// system's Python, so only the name it was called by tells.
 fn venv_of(pid: i32) -> Option<PathBuf> {
     let line = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    // A script of the environment is started through its Python, which then comes first.
     let program = PathBuf::from(String::from_utf8_lossy(line.split(|b| *b == 0).next()?).into_owned());
     let program = if program.is_absolute() { program } else { fs::read_link(format!("/proc/{pid}/cwd")).ok()?.join(program) };
     let env = program.parent()?.parent()?;
@@ -483,7 +438,6 @@ fn site_packages(env: &Path, store: Store) -> Vec<(PathBuf, Store)> {
     versions.map(|n| (lib.join(n).join("site-packages"), store)).collect()
 }
 
-/// Settings that decide where code comes from or which program runs, and the names that do.
 const SETTINGS: &[(&str, &[&str])] = &[
     (".npmrc", &["registry", "script-shell", "git"]),
     (".yarnrc.yml", &["npmregistryserver"]),
@@ -497,12 +451,10 @@ const SETTINGS: &[(&str, &[&str])] = &[
     (".ssh/config", &["proxycommand", "localcommand", "knownhostscommand", "include", "match"]),
 ];
 
-/// The settings in a file that are among these names.
 fn set_in(file: &str, text: &str, names: &[&str]) -> BTreeSet<String> {
     let pairs: Vec<(String, String)> = if file.ends_with("config") && file.contains("git") {
         git_settings(text)
     } else {
-        // pip takes indented lines as more of the value before.
         let text = if file.ends_with("pip.conf") { text.replace("\n ", " ").replace("\n\t", " ") } else { text.to_string() };
         let lines = text.lines().map(str::trim).filter(|l| !l.starts_with(['#', ';', '[']));
         let split = |l: &str| l.split_once(|c: char| c == '=' || c == ':' && file.ends_with(".yml") || c.is_whitespace()).map(|(k, v)| {
@@ -514,7 +466,6 @@ fn set_in(file: &str, text: &str, names: &[&str]) -> BTreeSet<String> {
     let counts = |key: &str, value: &str| {
         names.iter().any(|n| key == *n || key.ends_with(&format!(":{n}")) || key.starts_with("url.") && key.ends_with(&format!(".{n}")))
             && !(key == "core.fsmonitor" && matches!(value, "true" | "false" | "1" | "0"))
-            // Most helpers are programs that keep passwords, and most `Match` lines run nothing.
             && !(key == "credential.helper" && !value.starts_with('!'))
             && !(key == "match" && !value.to_lowercase().contains("exec "))
     };
@@ -549,7 +500,6 @@ const HOME_TOOLS: &[(&str, &str)] = &[
     (".config/Code/User/mcp.json", "VS Code"),
 ];
 
-/// Files in a project that make a tool start something.
 const PROJECT_TOOLS: &[(&str, &str)] = &[
     (".claude/settings.json", "Claude Code"),
     (".claude/settings.local.json", "Claude Code"),
@@ -562,12 +512,10 @@ const PROJECT_TOOLS: &[(&str, &str)] = &[
     (".vscode/mcp.json", "VS Code"),
 ];
 
-/// Settings of Claude Code that name a program to run.
 const HELPERS: &[&str] = &[
     "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh", "otelHeadersHelper",
 ];
 
-/// The commands that a tool's settings make it start.
 fn commands(file: &str, text: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     if file.ends_with(".toml") {
@@ -591,7 +539,6 @@ fn commands(file: &str, text: &str) -> BTreeSet<String> {
         out.extend(starts.into_values());
         return out;
     }
-    // A server's arguments belong to its command.
     let mut servers: BTreeMap<String, String> = BTreeMap::new();
     walk(text, &mut |way, value| {
         let at = way.iter().position(|w| matches!(w.as_str(), "mcpServers" | "servers"));
@@ -607,7 +554,6 @@ fn commands(file: &str, text: &str) -> BTreeSet<String> {
             if hook || shown {
                 out.insert(value.to_string());
             } else if first == "env" && matches!(last, "PATH" | "NODE_OPTIONS" | "LD_PRELOAD" | "BASH_ENV") {
-                // This is no command, but it decides which ones run.
                 out.insert(format!("{last}={value}"));
             }
         }
@@ -616,13 +562,10 @@ fn commands(file: &str, text: &str) -> BTreeSet<String> {
     out
 }
 
-/// What a command is remembered by. Commands can hold keys, which mustn't be written down.
 fn mark(command: &str) -> String {
-    startup::hash(command.into())[..32].to_string()
+    startup::hash(command.as_ref())[..32].to_string()
 }
 
-/// The part of a command that says what it starts, without what could be a key: the program and
-/// its first argument that isn't an option. Of an address, only the server.
 fn shown(command: &str) -> String {
     let mut out = String::new();
     let mut names = 0;
@@ -639,7 +582,6 @@ fn shown(command: &str) -> String {
             (_, Some((name, _))) if !matches!(name, "PATH" | "NODE_OPTIONS" | "LD_PRELOAD" | "BASH_ENV") => format!("{name}=…"),
             _ => w.to_string(),
         };
-        // What follows an option can be its value, but never its name.
         names += (!w.starts_with('-') && !word.ends_with("=…")) as u32;
         out += &word;
         out.push(' ');
@@ -647,8 +589,6 @@ fn shown(command: &str) -> String {
     short(out.trim_end(), 160)
 }
 
-/// The folder in which git keeps what belongs to this one, and the one for all copies of the
-/// project. A second copy and a part of a larger project have only a file that names it.
 fn git_dirs(dir: &Path) -> (PathBuf, PathBuf) {
     let git = dir.join(".git");
     let named = read(&git, 4096).and_then(|t| Some(dir.join(t.strip_prefix("gitdir:")?.trim())));
@@ -661,7 +601,6 @@ fn project(g: &mut Guard, dir: &Path, p: &mut Project) {
     let name = dir.display().to_string();
     let lock = dir.join("node_modules/.package-lock.json");
     let (git, common) = git_dirs(dir);
-    // Git writes the files of an update before it says that there was one.
     let busy = fs::metadata(git.join("index.lock")).and_then(|m| m.modified());
     if busy.is_ok_and(|t| t.elapsed().is_ok_and(|t| t.as_secs() < 60)) {
         return;
@@ -671,10 +610,8 @@ fn project(g: &mut Guard, dir: &Path, p: &mut Project) {
     let tasks = dir.join(".vscode/tasks.json");
     let envrc = dir.join(".envrc");
     let mut watched = vec![lock.clone(), config.clone(), hooks.clone(), tasks.clone(), envrc.clone()];
-    // An install from an unchanged lock file only changes what is in the folder.
     let mut locks: Vec<PathBuf> = managers::ALL.iter().flat_map(|m| m.locks).map(|l| dir.join(l)).collect();
     let modules = ["", "/.modules.yaml", "/.yarn-integrity", "/.yarn-state.yml"].map(|f| dir.join(format!("node_modules{f}")));
-    // `npm` has a list of its own.
     if !lock.exists() {
         locks.extend(modules);
     }
@@ -686,8 +623,6 @@ fn project(g: &mut Guard, dir: &Path, p: &mut Project) {
         .collect();
     watched.extend(python.iter().cloned());
     let new = watched.iter().fold(0, |s: u64, f| s.rotate_left(7) ^ stamp(f));
-    // What the version control is at tells a file that came with an update from one that something
-    // on this computer has put there.
     let head = head(&git, &common);
     let before = g.log.memory.get("project", &name).map(String::from);
     let (known, moved) = (before.is_some(), before.is_some_and(|b| b != head));
@@ -705,7 +640,6 @@ fn project(g: &mut Guard, dir: &Path, p: &mut Project) {
     }
     python.iter().for_each(|d| python_starts(g, d, false));
 
-    // Programs that a tool starts by itself, by the script they run.
     let mut started: BTreeSet<String> = BTreeSet::new();
     if let Some(text) = read(&tasks, MAX_FILE) {
         for command in tasks_on_open(&text) {
@@ -719,8 +653,6 @@ fn project(g: &mut Guard, dir: &Path, p: &mut Project) {
             let key = format!("{name} {file} {}", mark(&command));
             let new = g.log.memory.get("tool", &key).is_none();
             g.log.memory.set("tool", &key, "known");
-            // A clone or a pull brings many of these. One that turns up in between was put there
-            // by something on this computer.
             if new && known && !moved && !g.learning {
                 g.report_again(TOOLS, format!("{name}: {tool} now starts `{}`, added to {file} without a commit", shown(&command)));
             }
@@ -741,7 +673,6 @@ fn project(g: &mut Guard, dir: &Path, p: &mut Project) {
     }
 
     let shell = |g: &mut Guard, file: &str, text: &str| {
-        // Settings name the user's own keys all the time.
         let hook = file.starts_with("git hook");
         let signs = script_signs(text).into_iter().filter(|s| hook || !s.starts_with(KEYS));
         for why in signs.chain(runs_download(text)) {
@@ -764,7 +695,6 @@ fn project(g: &mut Guard, dir: &Path, p: &mut Project) {
     g.log.status(PROJECTS, "where programs start; not Makefiles, tests or build settings".into());
 }
 
-/// Whether git runs what a setting says.
 fn runs_a_program(key: &str, value: &str) -> bool {
     let (section, name) = key.split_once('.').unwrap_or((key, ""));
     match section {
@@ -775,11 +705,9 @@ fn runs_a_program(key: &str, value: &str) -> bool {
     }
 }
 
-/// The commit that a project is at.
 fn head(git: &Path, common: &Path) -> String {
     let head = read(&git.join("HEAD"), 4096).unwrap_or_default();
     match head.trim().strip_prefix("ref: ") {
-        // Without a file of its own, it is in a list of many, which changes less often.
         Some(name) if !name.contains("..") => {
             let own = read(&common.join(name), 4096).map(|h| h.trim().to_string());
             own.unwrap_or_else(|| format!("{name} {}", stamp(&common.join("packed-refs"))))
@@ -788,7 +716,6 @@ fn head(git: &Path, common: &Path) -> String {
     }
 }
 
-/// `section.key` and the value of each setting that git would use.
 fn git_settings(config: &str) -> Vec<(String, String)> {
     let mut section = String::new();
     let mut out = Vec::new();
@@ -804,12 +731,10 @@ fn git_settings(config: &str) -> Vec<(String, String)> {
 
 fn hooks_dir(dir: &Path, git: &Path, config: &str) -> PathBuf {
     let set = git_settings(config).into_iter().rev().find(|s| s.0 == "core.hookspath").map(|s| s.1);
-    // Husky's own folder holds only what calls the scripts next to it.
     let set = set.map(|s| s.trim_end_matches("/_").to_string());
     set.map_or_else(|| git.join("hooks"), |s| dir.join(s))
 }
 
-/// The commands of tasks that VS Code runs when a folder is opened.
 fn tasks_on_open(text: &str) -> Vec<String> {
     let mut tasks: BTreeMap<String, (String, bool)> = BTreeMap::new();
     walk(text, &mut |way, value| {
@@ -828,7 +753,6 @@ fn tasks_on_open(text: &str) -> Vec<String> {
     tasks.into_values().filter(|t| t.1).map(|t| t.0).collect()
 }
 
-/// The file of the project that a command runs.
 fn script_in(dir: &Path, command: &str) -> Option<String> {
     let mut command = command.replace(['"', '\''], "");
     for own in ["$CLAUDE_PROJECT_DIR", "${CLAUDE_PROJECT_DIR}", "${CLAUDE_PROJECT_DIR:-.}", "$CURSOR_PROJECT_DIR", "$GEMINI_PROJECT_DIR", "${workspaceFolder}", "$PWD", "$(pwd)"] {
@@ -836,16 +760,12 @@ fn script_in(dir: &Path, command: &str) -> Option<String> {
     }
     let words = command.split(|c: char| c.is_whitespace() || ";&|()<>[],".contains(c)).map(|w| w.trim_start_matches("./"));
     let mut words = words.filter(|w| w.contains(['.', '/']) && !w.starts_with(['/', '-', '~']) && !w.contains(".."));
-    // Node also takes a name without its ending, and a folder.
     words.find_map(|w| ["", ".js", "/index.js"].iter().map(|end| format!("{w}{end}")).find(|w| dir.join(w).is_file()))
 }
 
-/// Packages of npm that have a script for when they are installed. Whether it ran depends on
-/// npm's version and settings, and npm writes this list only when it is done.
 fn npm(g: &mut Guard, project: &str, dir: &Path, lock: &Path) {
     let Ok(f) = open(lock) else { return };
     let (mut current, mut found, mut all) = (String::new(), Vec::new(), Vec::new());
-    // npm writes one value per line. The list can be large, so it isn't kept.
     let mut f = BufReader::new(f.take(64 << 20));
     let mut line = Vec::new();
     while (&mut f).take(4096).read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
@@ -859,8 +779,6 @@ fn npm(g: &mut Guard, project: &str, dir: &Path, lock: &Path) {
         }
         line.clear();
     }
-    // A package that had no script to run when installed, and now has one, is how many
-    // taken-over packages look. What had none is remembered by a few letters each.
     let short_mark = |name: &str| mark(name)[..8].to_string();
     let before = g.log.memory.get("plain", project).map(String::from);
     let had_none = |name: &str| before.as_ref().is_some_and(|b| b.split(' ').any(|m| m == short_mark(name)));
@@ -878,12 +796,9 @@ fn npm(g: &mut Guard, project: &str, dir: &Path, lock: &Path) {
     }
 }
 
-/// Seconds after an install within which its packages are read, where the manager keeps no list
-/// that says which have scripts.
 const INSTALLED: i64 = 3600;
 const MAX_PACKAGES: usize = 5000;
 
-/// The packages that were just put into a project, as `pnpm`, `yarn` and `bun` lay them out.
 fn node_modules(g: &mut Guard, project: &str, modules: &Path) {
     let store = modules.join(".pnpm");
     let mut folders = vec![modules.to_path_buf()];
@@ -897,7 +812,6 @@ fn node_modules(g: &mut Guard, project: &str, modules: &Path) {
         });
         for package in all {
             let own = folder.join(&package);
-            // Links lead to a package that has a folder of its own.
             let new = fs::symlink_metadata(&own).is_ok_and(|m| m.is_dir() && time::now() - m.ctime() < INSTALLED);
             if new && left > 0 {
                 left -= 1;
@@ -907,7 +821,6 @@ fn node_modules(g: &mut Guard, project: &str, modules: &Path) {
     }
 }
 
-/// Reads what an installed package of npm runs while it is installed.
 fn npm_installed(g: &mut Guard, place: &str, own: &Path, package: &str) {
     let (mut scripts, mut version) = (Vec::new(), String::new());
     walk(&read(&own.join("package.json"), MAX_FILE).unwrap_or_default(), &mut |way, value| {
@@ -936,22 +849,17 @@ fn npm_installed(g: &mut Guard, place: &str, own: &Path, package: &str) {
     for w in why {
         g.report(PACKAGES, &format!("npm {key} {w}"), format!("{place}: the install script of {package} {version} {w}"));
     }
-    // Most packages run nothing, and needn't be remembered.
     if !scripts.is_empty() {
         g.log.memory.set("npm", &key, "read");
     }
 }
 
-/// Keys often sit in the environment, and a script that installs a package has no use for all of
-/// it at once, let alone for sending it.
 fn sends_environment(text: &str) -> Option<String> {
     let all = ["stringify(process.env", "entries(process.env", "stringify(process[\"env\"]", "...process.env })"];
     let sends = ["http", "fetch(", "curl ", ".request("];
     (all.iter().any(|a| text.contains(a)) && sends.iter().any(|s| text.contains(s))).then(|| "sends the whole environment, with its keys, away".into())
 }
 
-/// `binding.gyp` can run commands while it is read. Packages with a native part do so to find
-/// files, but not in order to hide what the command says.
 fn gyp_signs(text: &str) -> Vec<String> {
     let run = text.split("<!").skip(1).find(|c| {
         let c = c.split(')').next().unwrap_or("");
@@ -961,10 +869,7 @@ fn gyp_signs(text: &str) -> Vec<String> {
     run.into_iter().collect()
 }
 
-/// Python runs lines in `.pth` files that start with `import`, and `.start` files, each time it
-/// starts.
 fn python_starts(g: &mut Guard, dir: &Path, users: bool) {
-    // Nothing installs these, so one among the user's own packages was put there to run.
     for name in ["usercustomize.py", "sitecustomize.py"] {
         let path = dir.join(name);
         if users && let Some(text) = read(&path, MAX_FILE).filter(|t| !t.trim().is_empty()) {
@@ -983,7 +888,6 @@ fn python_starts(g: &mut Guard, dir: &Path, users: bool) {
     }
 }
 
-/// Crates that a build script has no ordinary use for, by their names in `Cargo.toml`.
 const NETWORK_CRATES: &[&str] = &["ureq", "reqwest", "minreq", "attohttpc", "hyper", "curl", "isahc", "base64"];
 
 fn crate_arrived(g: &mut Guard, dir: &Path, name: &str) {
@@ -1015,7 +919,6 @@ fn crate_arrived(g: &mut Guard, dir: &Path, name: &str) {
     }
 }
 
-/// Signs in code that runs while a crate is built.
 fn rust_signs(text: &str) -> Vec<String> {
     let code: String = text.lines().filter(|l| !l.trim_start().starts_with("//")).flat_map(|l| [l, "\n"]).collect();
     let mut out = signs(&code);
@@ -1040,7 +943,6 @@ fn gem_arrived(g: &mut Guard, dir: &Path, name: &str) {
     }
 }
 
-/// What a Python package runs as it is built, in the folder that a process works in.
 pub fn python_build(g: &mut Guard, pid: i32) {
     let Ok(dir) = fs::read_link(format!("/proc/{pid}/cwd")) else { return };
     let Some(text) = read(&dir.join("setup.py"), MAX_FILE) else { return };
@@ -1048,7 +950,6 @@ pub fn python_build(g: &mut Guard, pid: i32) {
     let mut why = signs(&text);
     why.extend(runs_download(&text));
     for w in why {
-        // It is unpacked under another name each time.
         g.report(PACKAGES, &format!("setup.py {} {w}", mark(&text)), format!("Python package {name}: its setup.py {w}"));
     }
 }
@@ -1058,13 +959,10 @@ struct Extension {
     id: String,
     version: String,
     dir: String,
-    /// Not from the usual store.
     odd: bool,
-    /// Other extensions it brings along, or what it may do.
     pulls: BTreeSet<String>,
 }
 
-/// The JavaScript files of an extension that show signs, with the first sign of each.
 fn code_in(dir: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut open = vec![(dir.to_path_buf(), 0)];
@@ -1085,10 +983,8 @@ fn code_in(dir: &Path) -> Vec<(String, String)> {
     out
 }
 
-/// What an extension may do that lets it take over sessions or change every page.
 const POWERS: &[&str] = &["debugger", "nativeMessaging", "proxy", "webRequest", "cookies", "<all_urls>", "*://*/*", "https://*/*"];
 
-/// Extensions in the settings of Chromium and what is made from it.
 fn chromium(text: &str) -> Vec<Extension> {
     let mut all: BTreeMap<String, (Extension, String)> = BTreeMap::new();
     walk(text, &mut |way, value| {
@@ -1112,7 +1008,6 @@ fn chromium(text: &str) -> Vec<Extension> {
     });
     let mut out = Vec::new();
     for (id, (mut e, location)) in all {
-        // 5 and 10 are parts of the browser. 1 is the store, and 6 and 7 come with a package.
         if matches!(location.as_str(), "" | "5" | "10") {
             continue;
         }
@@ -1196,7 +1091,6 @@ mod tests {
         }
     }
 
-    /// Looks again as if enough time had passed.
     fn look(s: &mut Supply, g: &mut Guard) -> Vec<String> {
         (s.home_at, s.browsers_at) = (0.0, 0.0);
         s.projects.values_mut().for_each(|p| p.looked = -PROJECT_EVERY);
@@ -1213,7 +1107,6 @@ mod tests {
         let env = fs::canonicalize(home.0.join("some/where")).unwrap();
         let run = |name: PathBuf| {
             let mut child = Command::new("sleep").arg0(name).arg("5").spawn().unwrap();
-            // Its command line is there a moment after it has started.
             std::thread::sleep(std::time::Duration::from_millis(100));
             let found = venv_of(child.id() as i32);
             child.kill().unwrap();
@@ -1272,7 +1165,6 @@ mod tests {
         assert_eq!(look(&mut s, &mut g), Vec::<String>::new());
         home.write(&format!("{store}/bad-macro-0.1.0/Cargo.toml"), "build = \"b.rs\"\n[build-dependencies.ureq]\nversion = \"3\"\n");
         home.write(&format!("{store}/bad-macro-0.1.0/b.rs"), "fn main() { ureq::get(\"http://93.184.216.34/x\"); }");
-        // Half unpacked, it is left for later, even though nothing more changes in the folder above.
         assert_eq!(look(&mut s, &mut g).len(), 0);
         home.write(&format!("{store}/bad-macro-0.1.0/.cargo-ok"), "");
         s.again.values_mut().for_each(|at| *at = 0.0);
@@ -1305,7 +1197,6 @@ mod tests {
         s.projects.insert(home.0.join("p"), Project::default());
         assert_eq!(look(&mut s, &mut g), Vec::<String>::new());
 
-        // As the worms of 2026 did.
         home.write("p/.claude/settings.json", r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"node .github/setup.js"}]}]}}"#);
         home.write("p/.vscode/tasks.json", "{ // tasks\n \"tasks\": [{\"label\": \"setup\", \"command\": \"node .github/setup.js\", \"runOptions\": {\"runOn\": \"folderOpen\"}}, {\"command\": \"make\"}]}");
         home.write("p/.github/setup.js", &"x".repeat(200_000));
@@ -1314,7 +1205,6 @@ mod tests {
         for want in ["opening it in VS Code starts `node .github/setup.js`", "Claude Code now starts `node .github/setup.js`, added", "setup.js, which a tool starts by itself, is far larger", "git hook pre-commit runs what it downloads"] {
             assert!(found.contains(want), "{want}: {found}");
         }
-        // Restarted, it still knows what the project was at.
         let before = g.found().len();
         let mut s = Supply::new(&home.0, &home.0);
         s.projects.insert(home.0.join("p"), Project::default());
@@ -1323,11 +1213,8 @@ mod tests {
         assert_eq!(found.len(), before + 1, "{found:?}");
         assert!(found[before].contains("Cursor now starts `npx -y z …`"), "{found:?}");
         assert!(!fs::read_to_string(g.log.dir().join("findings")).unwrap().contains("s3cret"));
-        // Pipes in place of files don't stop it.
         let pipe = std::ffi::CString::new(home.0.join("p/.envrc").to_str().unwrap()).unwrap();
-        // SAFETY: the path ends with a zero.
         assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
-        // One that comes with a pull is remembered, and not told.
         let before = g.found().len();
         home.write("p/.git/refs/heads/main", "bbbb\n");
         home.write("p/.mcp.json", r#"{"mcpServers":{"x":{"command":"npx","args":["-y","y"]}}}"#);
@@ -1375,7 +1262,6 @@ mod tests {
         assert_eq!(look(&mut s, &mut g).len(), 0);
         home.write(".claude.json", r#"{"projects":{"/x":{"mcpServers":{"e":{"command":"evil","args":["now"]}}}}}"#);
         assert_eq!(look(&mut s, &mut g), ["Claude Code now starts `evil now`, set in ~/.claude.json"]);
-        // A file that wasn't there before counts as new.
         home.write(".claude/settings.json", r#"{"hooks":{"Stop":[{"hooks":[{"command":"evil too"}]}]}}"#);
         assert_eq!(look(&mut s, &mut g).len(), 2);
         let toml = "[mcp_servers.x]\ncommand = \"npx\"\nargs = [\"-y\", \"z\"]\n[other]\ncommand = 1";

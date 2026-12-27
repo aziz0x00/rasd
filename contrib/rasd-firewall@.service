@@ -6,5 +6,4 @@ Type=oneshot
 ExecStart=/usr/local/bin/rasd-setup firewall %i
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN
 NoNewPrivileges=yes
-# Or each minute leaves two lines in the journal.
 LogLevelMax=warning

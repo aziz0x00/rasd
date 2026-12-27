@@ -1,5 +1,3 @@
-//! The terminal: raw input, and output that only sends the cells that changed.
-
 use super::canvas::{Canvas, Cell, REST};
 use super::theme::{Palette, Rgb};
 use std::io::{self, Read, Write};
@@ -26,26 +24,17 @@ pub enum Key {
     Tab,
     BackTab,
     Backspace,
-    /// The left button went down, moved while down, and came up.
     Press(i32, i32),
     Drag(i32, i32),
     Release(i32, i32),
-    /// Lines down, or up when negative.
     Wheel(i32),
 }
 
-/// Also asks terminals that reorder lines with Arabic or Hebrew in them not to, because the numbers
-/// next to a name would change places. The last two ask, in the ways of xterm and of kitty, to tell
-/// Ctrl-I from Tab. A terminal that can't do so ignores them.
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[8l\x1b[?25l\x1b[?1002h\x1b[?1006h\x1b[>4;2m\x1b[>1u";
 const LEAVE: &[u8] = b"\x1b[<u\x1b[>4;0m\x1b[8h\x1b[?1006l\x1b[?1002l\x1b[0m\x1b[?25h\x1b[?1049l";
-/// How long an escape sequence may take to arrive in full. After that it was the Esc key.
 const ESC_WAIT: i32 = 30;
-/// Asks for the background, the text, and the colors 6, 4, 5, 3, 1 and 2. Every terminal answers the
-/// last question, so nothing waits for one that doesn't know the others.
 const ASK: &[u8] = b"\x1b]11;?\x1b\\\x1b]10;?\x1b\\\x1b]4;6;?\x1b\\\x1b]4;4;?\x1b\\\x1b]4;5;?\x1b\\\x1b]4;3;?\x1b\\\x1b]4;1;?\x1b\\\x1b]4;2;?\x1b\\\x1b[c";
 const ASKED: [&str; 8] = ["11", "10", "4;6", "4;4", "4;5", "4;3", "4;1", "4;2"];
-/// How long the answer may take, which is long enough for a connection across the world.
 const ASK_WAIT: Duration = Duration::from_millis(400);
 
 static BEFORE: OnceLock<libc::termios> = OnceLock::new();
@@ -66,20 +55,17 @@ extern "C" fn on_signal(signal: libc::c_int) {
 }
 
 pub struct Term {
-    /// The last frame.
     pub shown: Vec<Cell>,
     width: i32,
     pub true_color: bool,
     asked: Option<Instant>,
     pending: Vec<u8>,
-    /// The colors of the terminal, if it told them.
     pub own: Option<Palette>,
 }
 
 impl Term {
     pub fn open() -> io::Result<Self> {
         let mut t = MaybeUninit::uninit();
-        // SAFETY: tcgetattr fills `t` in when it succeeds.
         let before = unsafe {
             if libc::tcgetattr(0, t.as_mut_ptr()) != 0 {
                 return Err(io::Error::last_os_error());
@@ -87,7 +73,6 @@ impl Term {
             t.assume_init()
         };
         BEFORE.get_or_init(|| before);
-        // The release build aborts on a panic, so nothing would be dropped.
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             leave();
@@ -100,7 +85,6 @@ impl Term {
         let color = std::env::var("COLORTERM").unwrap_or_default();
         let true_color = color.contains("truecolor") || color.contains("24bit");
         let mut term = Term { shown: Vec::new(), width: 0, true_color, asked: None, pending: Vec::new(), own: None };
-        // The text console would print the question.
         if !matches!(std::env::var("TERM").as_deref(), Ok("linux" | "dumb") | Err(_)) {
             let mut out = io::stdout().lock();
             out.write_all(ASK)?;
@@ -110,15 +94,12 @@ impl Term {
         Ok(term)
     }
 
-    /// Waits for the colors that the terminal was asked for. Keys that were pressed meanwhile are
-    /// kept.
     pub fn hear(&mut self) -> io::Result<()> {
         let Some(asked) = self.asked.take() else { return Ok(()) };
         let end = asked + ASK_WAIT;
         let mut found = [None; ASKED.len()];
         loop {
             let left = end.saturating_duration_since(Instant::now());
-            // When opening took longer than that, the answer is there already.
             if !ready(left.as_millis() as i32)? {
                 break;
             }
@@ -136,7 +117,6 @@ impl Term {
     }
 
     pub fn size(&self) -> (i32, i32) {
-        // SAFETY: an all-zero winsize is valid, and TIOCGWINSZ fills it in.
         let s = unsafe {
             let mut s: libc::winsize = std::mem::zeroed();
             libc::ioctl(1, libc::TIOCGWINSZ, &mut s);
@@ -145,22 +125,17 @@ impl Term {
         if s.ws_col == 0 || s.ws_row == 0 { (80, 24) } else { (s.ws_col as i32, s.ws_row as i32) }
     }
 
-    /// Whether another program asked this one to end.
     pub fn stopped(&self) -> bool {
         STOPPED.load(Relaxed)
     }
 
-    /// Makes the next frame draw everything again.
     pub fn forget(&mut self) {
         self.shown.clear();
     }
 
-    /// Hands the terminal back to the shell until the job is resumed.
     pub fn suspend(&mut self) -> io::Result<()> {
         leave();
-        // Unlike SIGSTOP, this does nothing when there is no shell that could resume it.
         handle(libc::SIGTSTP, libc::SIG_DFL);
-        // SAFETY: raise has no preconditions. It returns once the job continues.
         unsafe { libc::raise(libc::SIGTSTP) };
         handle(libc::SIGTSTP, on_signal as extern "C" fn(libc::c_int) as usize);
         PAUSED.store(false, Relaxed);
@@ -168,8 +143,6 @@ impl Term {
         self.resume()
     }
 
-    /// Gives the terminal to something else for a while, such as a question for a password. Ctrl-C ends
-    /// that, and not Rasd.
     pub fn aside<T>(&mut self, what: impl FnOnce() -> T) -> io::Result<T> {
         extern "C" fn ignore(_: libc::c_int) {}
         leave();
@@ -181,8 +154,6 @@ impl Term {
         Ok(done)
     }
 
-    /// Does what other programs asked for with signals: to pause, or to go on after a pause, which
-    /// leaves the terminal in an unknown state.
     pub fn resume(&mut self) -> io::Result<()> {
         if PAUSED.load(Relaxed) {
             return self.suspend();
@@ -196,7 +167,6 @@ impl Term {
 
     pub fn draw(&mut self, canvas: &Canvas) -> io::Result<()> {
         let mut out: Vec<u8> = Vec::with_capacity(4096);
-        // The terminal shows the frame at once if it knows this, and ignores it if not.
         out.extend_from_slice(b"\x1b[?2026h");
         if self.width != canvas.w || self.shown.len() != canvas.cells.len() {
             self.shown.clear();
@@ -205,7 +175,6 @@ impl Term {
         let mut style: Option<(u32, u32, bool)> = None;
         let mut cursor = usize::MAX;
         for (i, cell) in canvas.cells.iter().enumerate() {
-            // A wide character fills the cell after it too.
             if self.shown.get(i) == Some(cell) || cell.c == REST {
                 continue;
             }
@@ -216,7 +185,6 @@ impl Term {
             let new = (cell.f, cell.b, cell.bold);
             if style != Some(new) {
                 out.extend_from_slice(if cell.bold { b"\x1b[0;1" } else { b"\x1b[0" });
-                // Left out, they are the terminal's own.
                 if !(canvas.t.own && cell.f == canvas.t.text) {
                     self.color(&mut out, 38, cell.f)?;
                 }
@@ -249,8 +217,6 @@ impl Term {
         }
     }
 
-    /// Puts text on the clipboard. The terminal is asked to, which also works over SSH. Not all of
-    /// them do it, so on this computer the desktop is told too.
     pub fn copy(&mut self, text: &str) -> io::Result<()> {
         let mut out = io::stdout().lock();
         write!(out, "\x1b]52;c;{}\x1b\\", base64(text.as_bytes()))?;
@@ -269,18 +235,15 @@ impl Term {
         }
         for tool in tools {
             let child = Command::new(tool[0]).args(&tool[1..]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-            // Without the tool, the terminal is all there is.
             let Ok(mut child) = child else { continue };
             if let Some(mut to) = child.stdin.take() {
                 let _ = to.write_all(text.as_bytes());
             }
-            // Each leaves a part of itself behind to hold the text, and ends at once.
             child.wait()?;
         }
         Ok(())
     }
 
-    /// Waits for keys, for as long as `wait` or until a signal arrives.
     pub fn read(&mut self, wait: Duration) -> io::Result<Vec<Key>> {
         let mut keys = Vec::new();
         let mut wait = wait.as_millis().min(60_000) as i32;
@@ -299,7 +262,6 @@ impl Term {
             }
             wait = ESC_WAIT;
         }
-        // What is still incomplete by now stays so.
         if !self.pending.is_empty() {
             if self.pending == b"\x1b" {
                 keys.push(Key::Esc);
@@ -317,7 +279,6 @@ impl Drop for Term {
 }
 
 fn handle(signal: libc::c_int, how: usize) {
-    // SAFETY: the handler only stores to an atomic. Without SA_RESTART, it wakes `poll`.
     unsafe {
         let mut a: libc::sigaction = std::mem::zeroed();
         a.sa_sigaction = how;
@@ -327,7 +288,6 @@ fn handle(signal: libc::c_int, how: usize) {
 
 fn enter() -> io::Result<()> {
     if let Some(before) = BEFORE.get() {
-        // SAFETY: `raw` is a copy of valid settings.
         unsafe {
             let mut raw = *before;
             libc::cfmakeraw(&mut raw);
@@ -356,13 +316,11 @@ fn leave() {
     }
 }
 
-/// Whether there is input within `ms`. A signal ends the wait early.
 fn ready(ms: i32) -> io::Result<bool> {
     if RESIZED.swap(false, Relaxed) || [&STOPPED, &PAUSED, &RESUMED].iter().any(|s| s.load(Relaxed)) {
         return Ok(false);
     }
     let mut p = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
-    // SAFETY: `p` is one valid pollfd.
     match unsafe { libc::poll(&mut p, 1, ms) } {
         0 => Ok(false),
         n if n > 0 => Ok(true),
@@ -376,7 +334,6 @@ fn ready(ms: i32) -> io::Result<bool> {
     }
 }
 
-/// Takes the answers to [`ASK`] out of `buf`, and returns whether the last one was among them.
 fn answers(buf: &mut Vec<u8>, found: &mut [Option<Rgb>; ASKED.len()]) -> bool {
     let (mut at, mut last) = (0, false);
     while at < buf.len() {
@@ -404,7 +361,6 @@ fn answers(buf: &mut Vec<u8>, found: &mut [Option<Rgb>; ASKED.len()]) -> bool {
     last
 }
 
-/// Reads `rgb:28/2c/34`, with one to four digits for each part.
 fn color_of(text: &str) -> Option<Rgb> {
     let parts = text.strip_prefix("rgb:").or(text.strip_prefix("rgba:"))?;
     let mut parts = parts.split('/').map(|p| {
@@ -414,7 +370,6 @@ fn color_of(text: &str) -> Option<Rgb> {
     Some(parts.next()?? << 16 | parts.next()?? << 8 | parts.next()??)
 }
 
-/// Takes complete keys off the front of `buf`, and leaves an unfinished one there.
 fn parse(buf: &mut Vec<u8>, keys: &mut Vec<Key>) {
     let mut at = 0;
     while at < buf.len() {
@@ -426,7 +381,6 @@ fn parse(buf: &mut Vec<u8>, keys: &mut Vec<Key>) {
     buf.drain(..at);
 }
 
-/// The first key and its length, or nothing if more bytes are needed.
 fn one(b: &[u8]) -> Option<(Option<Key>, usize)> {
     let key = match b[0] {
         0x1b => return escape(b),
@@ -473,7 +427,6 @@ fn escape(b: &[u8]) -> Option<(Option<Key>, usize)> {
             let key = match (b[end], &numbers[..]) {
                 (b'u', [code, more @ ..]) => typed(*code, more.first().copied().unwrap_or(1)),
                 (b'~', [27, held, code, ..]) => typed(*code, *held),
-                // With Alt, they go back and forth.
                 (b'D', [_, held]) if alt(*held) => Some(Key::Ctrl('o')),
                 (b'C', [_, held]) if alt(*held) => Some(Key::Ctrl('i')),
                 (b'~', _) => match args.split(';').next().unwrap_or_default() {
@@ -488,25 +441,20 @@ fn escape(b: &[u8]) -> Option<(Option<Key>, usize)> {
             };
             Some((key, end + 1))
         }
-        // An answer to a question, which ends with a bell or a sequence of its own.
         b']' => {
             let end = b.iter().position(|c| *c == 7).map(|i| i + 1);
             let other = b[2..].windows(2).position(|w| w == b"\x1b\\").map(|i| i + 4);
             Some((None, end.into_iter().chain(other).min()?))
         }
-        // Two Esc presses, or one and then another key.
         0x1b => Some((Some(Key::Esc), 1)),
-        // Alt with a key does nothing here.
         _ => Some((None, 2)),
     }
 }
 
-/// Whether Alt is held, by the number that stands for keys like it, which starts at 1.
 fn alt(held: u32) -> bool {
     held.saturating_sub(1) & 2 != 0
 }
 
-/// A key that arrives as the number of its character and what is held.
 fn typed(code: u32, held: u32) -> Option<Key> {
     let (shift, ctrl) = (held.saturating_sub(1) & 1 != 0, held.saturating_sub(1) & 4 != 0);
     let c = char::from_u32(code)?;
@@ -522,7 +470,6 @@ fn typed(code: u32, held: u32) -> Option<Key> {
             '[' => Some(Key::Esc),
             c => c.is_ascii_lowercase().then_some(Key::Ctrl(c)),
         },
-        // Keys without a character have numbers in a range of their own.
         '\0'..=' ' | '\u{e000}'..='\u{f8ff}' if c != ' ' => None,
         _ if shift => Some(Key::Char(c.to_ascii_uppercase())),
         _ => Some(Key::Char(c)),
@@ -558,7 +505,6 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
-/// The closest of the 256 standard colors.
 fn nearest(c: u32) -> u32 {
     let rgb = [c >> 16, c >> 8 & 255, c & 255].map(|v| v as i32);
     let level = |i: i32| if i == 0 { 0 } else { 55 + 40 * i };
@@ -593,13 +539,11 @@ mod tests {
         for part in [&b"\x1b"[..], b"\x1b[", b"\x1b[1;", b"\xc3"] {
             assert_eq!(read(part), (vec![], part.to_vec()));
         }
-        // Terminals that tell all keys apart, in both ways of writing them.
         let (keys, _) = read(b"\x1b[105;5u\x1b[27;5;105~\t\x1b[9u\x1b[9;2u\x1b[27u\x1b[99;5u\x1b[27;2;71~\x1b[103;2u\x1b[109;5u\x1b[105;69u\x1b[1;3D\x1b[1;3C\x1b[1;5C\x1b[120;3u\x1b[57441u");
         assert_eq!(keys, [
             Key::Ctrl('i'), Key::Ctrl('i'), Key::Tab, Key::Tab, Key::BackTab, Key::Esc, Key::Ctrl('c'), Key::Char('G'),
             Key::Char('G'), Key::Enter, Key::Ctrl('i'), Key::Ctrl('o'), Key::Ctrl('i'), Key::Right,
         ]);
-        // Nonsense is skipped, and never gets stuck.
         assert_eq!(read(b"\xff\x00\x1b[99~\x1b[<9;9Mk").0, [Key::Char('k')]);
     }
 
@@ -609,12 +553,10 @@ mod tests {
         let mut found = [None; ASKED.len()];
         assert!(answers(&mut buf, &mut found));
         assert_eq!(found, [Some(0x282c34), Some(0xdcdfe4), Some(0x55bbcc), None, None, None, None, None]);
-        // Keys stay, and so does what isn't complete.
         assert_eq!(buf, b"j\x1b[Ak\x1b");
         for bad in ["", "rgb:", "rgb:1/2", "rgb:12345/0/0", "rgb:x/y/z", "#ffffff"] {
             assert_eq!(color_of(bad), None);
         }
-        // One that comes late is not taken for keys.
         let (mut buf, mut keys) = (b"\x1b]4;1;rgb:e0/6c/75\x1b\\q".to_vec(), Vec::new());
         parse(&mut buf, &mut keys);
         assert_eq!(keys, [Key::Char('q')]);

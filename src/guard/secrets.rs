@@ -1,5 +1,3 @@
-//! Which files hold keys and passwords, and which programs have a reason to read them.
-
 use super::identity::is_packaged;
 use super::managers;
 use std::path::Path;
@@ -13,8 +11,6 @@ pub enum Kind {
     Vault,
     Wallet,
     Hashes,
-    /// An `.env` file. Every project has one, and every tool reads it, so it only counts if an
-    /// odd program or an installer does.
     Env,
 }
 
@@ -33,13 +29,11 @@ impl Kind {
     }
 }
 
-/// Folders that browsers keep their profiles in.
 const BROWSERS: &[&str] = &[
     "google-chrome", "google-chrome-beta", "chromium", "Brave-Browser", "Brave-Browser-Beta", "microsoft-edge",
     "vivaldi", "opera", "thorium", "firefox", "librewolf", ".mozilla", ".zen", "zen",
 ];
 
-/// What a file holds, by its name and the names of the folders it is in, going up.
 pub fn classify(names: &[String; 4]) -> Option<Kind> {
     let [name, up, up2, up3] = names.each_ref().map(String::as_str);
     let above = [up, up2, up3];
@@ -64,12 +58,8 @@ pub fn classify(names: &[String; 4]) -> Option<Kind> {
     })
 }
 
-/// Programs that copy or search everything, and whose job that is.
 const ANY: &[&str] = &["syncthing", "restic", "borg", "baloo_file", "tracker-extract", "localsearch-ext", "clamscan", "clamd"];
-/// Tools that back up or search whole folders when somebody asks them to.
 const COPIERS: &[&str] = &["cp", "tar", "rsync", "rclone", "zip", "grep", "rg"];
-/// Tools that move text and files around. That one of them read a secret says nothing about the
-/// next time, so they are never learned as usual.
 pub const GENERIC: &[&str] = &[
     "cat", "cp", "mv", "dd", "tar", "zip", "gzip", "zstd", "xz", "base64", "xxd", "od", "head", "tail", "grep", "rg", "sed",
     "awk", "find", "curl", "wget", "nc", "ncat", "socat", "openssl", "sh", "bash", "dash", "zsh", "fish", "rsync", "rclone",
@@ -86,7 +76,6 @@ fn usual(kind: Kind) -> &'static [&'static str] {
             "sshd-auth", "git", "gpg-agent", "gcr-ssh-agent", "gnome-keyring-daemon", "ksshaskpass", "seahorse",
         ],
         Kind::Cloud => &["aws", "gcloud", "gcloud.py", "kubectl", "helm", "k9s", "terraform", "tofu", "az", "doctl", "eksctl", "docker"],
-        // Package managers as well, which `signs_in` knows.
         Kind::Token => &["git", "git-credential-store", "gh", "twine", "ftp"],
         Kind::Browser => BROWSER,
         Kind::Vault => &["gnome-keyring-daemon", "gpg", "gpg2", "gpg-agent", "keyboxd", "pass", "kwalletd5", "kwalletd6", "seahorse"],
@@ -105,31 +94,23 @@ pub fn file_name(path: &str) -> &str {
     path.trim_end_matches(" (deleted)").rsplit('/').next().unwrap_or(path)
 }
 
-/// Whether reading this is what the program at `path`, which calls itself `comm`, is for.
 pub fn is_usual(kind: Kind, path: &str, comm: &str) -> bool {
     let (name, of) = (file_name(path), usual(kind));
-    // A program can call itself what it likes, so that only counts for those that run in Node,
-    // and give themselves their name.
     let comm = comm.split(' ').next().unwrap_or_default();
     let in_node = (name == "node" || name.ends_with(".js") || name.ends_with(".cjs")) && ["npm", "pnpm", "yarn"].contains(&comm);
-    // Rust's tools lie in the home folder, where `rustup` puts them.
     let cargo = kind == Kind::Token && name == "cargo" && path.contains("/.rustup/toolchains/");
     let signs_in = |n: &str| kind == Kind::Token && managers::ALL.iter().any(|m| m.signs_in && m.names.iter().any(|one| one.split(' ').next() == Some(n)));
     cargo || is_packaged(path) && (ANY.contains(&name) || of.contains(&name) || signs_in(name) || in_node && signs_in(comm))
 }
 
-/// Whether this is a program that copies or searches everything.
 pub fn reads_all(path: &str) -> bool {
     is_packaged(path) && ANY.contains(&file_name(path))
 }
 
-/// Whether this is a tool that copies or searches what it is told to, a whole folder at a time.
 pub fn is_copier(path: &str) -> bool {
     is_packaged(path) && COPIERS.contains(&file_name(path))
 }
 
-/// Rasd reads them as well, to scan and to tell what is what. Only the programs that lie beside
-/// this one count, and copies of them.
 pub fn is_own(path: &str) -> bool {
     let (path, name) = (Path::new(path), file_name(path));
     let here = std::env::current_exe().ok();
@@ -186,7 +167,6 @@ mod tests {
         assert!(is_usual(Kind::Browser, "/opt/brave-bin/brave", "brave"));
         assert!(is_usual(Kind::Token, "/usr/lib/node_modules/npm/bin/npm-cli.js", "npm install x"));
         assert!(is_usual(Kind::Token, "/usr/bin/node", "npm install x"));
-        // A name that a program gave itself.
         assert!(!is_usual(Kind::Ssh, "/usr/bin/python3.13", "ssh"));
         assert!(!is_usual(Kind::Ssh, "/usr/bin/scp", "scp"));
         assert!(is_usual(Kind::Vault, "/usr/bin/gnome-keyring-daemon", "gnome-keyring-d"));

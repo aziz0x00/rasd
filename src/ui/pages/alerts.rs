@@ -1,5 +1,3 @@
-//! What the guard found.
-
 use super::*;
 use crate::verdict::Verdict;
 
@@ -7,7 +5,6 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
     let t = ui.theme;
     let alerts = &ui.alerts;
     let watching = ui.history.recording && !alerts.checks.is_empty();
-    // What is known about one stands next to the list, or below it.
     let side = a.w >= 100;
     let list = ui.alert_list();
     let rows = list.len();
@@ -18,7 +15,6 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
     }
     c.region(left.x - 1, left.y, left.w + 1, left.tall());
     c.region(right.x, right.y, right.w, right.tall());
-    // Column heads, as on the page of processes. A name of an alert is no title for a section.
     let names = ((left.w - 23) * 2 / 5).clamp(8, 26);
     if ui.sieve(0).is_some() || ui.mode == Mode::Filter {
         let n = list.iter().flatten().filter(|i| !alerts.all[**i].cleared).count();
@@ -26,7 +22,6 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
     }
     c.put(left.x + 2, left.y, "time", t.dim);
     c.put(left.x + 20, left.y, "name", t.dim);
-    // What an agent decided has a column of its own, once one looked.
     let decided = list.iter().flatten().any(|i| alerts.all[*i].looked.as_ref().is_some_and(|l| l.1.verdict.is_some()));
     let verdicts = if decided { 14 } else { 0 };
     if decided {
@@ -127,7 +122,6 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
         }
         right = right.down(1);
     }
-    // Silence must not be taken for a clean system, so what doesn't work is said, and only that.
     let off = ("Checks".to_string(), if ui.history.recording { "off" } else { "off: not recording" }.to_string());
     let stopped: Vec<_> = if watching { alerts.stopped().collect() } else { vec![&off] };
     let wanted = ui.history.recording || ui.config.setup == "done" || rows > 0;
@@ -141,8 +135,6 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
     }
 }
 
-/// A name, and next to it what belongs to it over as many lines as it takes. Returns what is
-/// left below.
 fn fact(c: &mut Canvas, mut a: Area, label: i32, name: &str, value: &str, color: Rgb) -> Area {
     let mut lines = over::wrap(value, a.w - label);
     lines.truncate(a.tall().max(0) as usize);
@@ -155,7 +147,6 @@ fn fact(c: &mut Canvas, mut a: Area, label: i32, name: &str, value: &str, color:
     a
 }
 
-/// Only a risk that is still there stands out.
 fn verdict_color(t: &crate::ui::Theme, v: Verdict, cleared: bool, on: bool) -> Rgb {
     match v {
         Verdict::Remains if !cleared => t.warn,

@@ -1,6 +1,3 @@
-//! The ways into this computer: open ports, tunnels, the network, Bluetooth and USB. They are
-//! looked at in the background, and only while their page is open.
-
 use crate::guard::plain;
 use crate::ways::bluetooth::{self, Adapter};
 use crate::ways::network::{self, Network};
@@ -13,10 +10,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How often to look at ports and tunnels, and after how many of those looks at the devices.
 const EVERY: Duration = Duration::from_secs(3);
 const DEVICES: u32 = 5;
-/// The first look is most often done within this time, which avoids an empty page.
 const FIRST: Duration = Duration::from_millis(80);
 
 #[derive(Clone, PartialEq, Eq)]
@@ -25,13 +20,11 @@ pub struct Port {
     pub port: u16,
     pub addr: String,
     pub reach: Reach,
-    /// Whether the firewall lets others in. Nothing for a port that only this computer gets to.
     pub access: Option<Access>,
     pub owner: Owner,
 }
 
 impl Port {
-    /// What is said of who can reach it.
     pub fn word(&self) -> &'static str {
         self.access.map_or(self.reach.name(), Access::name)
     }
@@ -40,15 +33,11 @@ impl Port {
 #[derive(Clone, Default)]
 pub struct Ways {
     pub ports: Vec<Port>,
-    /// Whether a firewall is on, if that is known.
     pub firewall: Option<bool>,
     pub tunnels: Vec<Tunnel>,
     pub network: Option<Network>,
-    /// The name of each adapter, and nothing about one that doesn't answer.
     pub adapters: Vec<(String, Option<Adapter>)>,
-    /// Its name, and whether it is connected right now.
     pub paired: Vec<(String, bool)>,
-    /// Its name, what it can do, and whether it is built in, if that is known.
     pub usb: Vec<(String, String, Option<bool>)>,
 }
 
@@ -60,7 +49,6 @@ struct Looker {
     ways: Ways,
 }
 
-/// What is known, and the look that is on its way.
 #[derive(Default)]
 pub struct Outside {
     pub ways: Option<Ways>,
@@ -98,7 +86,6 @@ impl Outside {
 
 impl Looker {
     fn quick(&mut self) {
-        // Without an answer, what was known before is better than nothing.
         if let Ok(open) = ports::open() {
             self.owners.refresh(&open);
             let (rules, links) = (Firewall::read(), firewall::links());
@@ -108,8 +95,6 @@ impl Looker {
                 let addr = if p.addr.is_unspecified() { "any".into() } else { p.addr.to_string() };
                 let access = (p.reach != Reach::Local).then(|| rules.as_ref().map_or(Access::Unknown, |r| r.of(p, &links)));
                 let port = Port { tcp: p.tcp, port: p.port, addr, reach: p.reach, access, owner: self.owners.of(p) };
-                // One that listens on both IPv4 and IPv6 is there twice, and is as open as the
-                // more open of the two.
                 let same = |a: &&mut Port| (a.tcp, a.port, &a.addr, a.reach, &a.owner) == (port.tcp, port.port, &port.addr, port.reach, &port.owner);
                 match all.iter_mut().find(same) {
                     Some(there) => there.access = there.access.max(access),
@@ -130,7 +115,6 @@ impl Looker {
             Some((plain(&d.name), d.powers().join(", "), built_in))
         };
         self.ways.usb = usb::places(sys).iter().filter_map(|p| device(&p.0)).collect();
-        // What someone plugged in goes first.
         self.ways.usb.sort_by_key(|d| d.2.map_or(1, |built_in| 2 * built_in as u8));
     }
 

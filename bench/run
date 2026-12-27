@@ -23,10 +23,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 WORK = HERE.parent / "target/bench"
-RELEASE = HERE.parent / "target/dist/rasd-x86_64-linux.tar.gz"
+RELEASE = HERE.parent / os.environ.get("CARGO_TARGET_DIR", "target") / "dist/rasd-x86_64-linux.tar.gz"
 USER = "sam"
 
-# Where each image comes from, and the list of checksums next to it. A * stands for the newest one.
 IMAGES = {
     "arch": ("https://geo.mirror.pkgbuild.com/images/latest/", r"Arch-Linux-x86_64-cloudimg-[\d.]+\.qcow2", "{}.SHA256"),
     "debian": ("https://cloud.debian.org/images/cloud/trixie/latest/", r"debian-13-generic-amd64\.qcow2", "SHA512SUMS"),
@@ -63,7 +62,8 @@ def image(system):
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
     base, pattern, sums = IMAGES[system]
-    name = sorted(set(re.findall(pattern, curl(base))))[-1]
+    fixed = "+" not in pattern
+    name = pattern.replace("\\", "") if fixed else sorted(set(re.findall(pattern, curl(base))))[-1]
     print(f"{system}: downloading {name}", flush=True)
     part = path.with_suffix(".part")
     curl(base + name, "-o", str(part))
@@ -116,7 +116,6 @@ class Machine:
         key = self.key.with_suffix(".pub").read_text().strip()
         config = CLOUD_CONFIG.format(user=USER, shell=shell, key=key)
         if self.system == "alpine":
-            # Its SSH server takes a locked account for one that nobody may use.
             config = config.replace("lock_passwd: true", "lock_passwd: false\n    passwd: \"*\"")
         (self.folder / "user-data").write_text(config)
         (self.folder / "meta-data").write_text(f"instance-id: bench\nlocal-hostname: {self.system}\n")
@@ -229,7 +228,6 @@ def network():
     try:
         m.put(program)
         print("network: 12 attacks and 11 ordinary events, about 4 min", flush=True)
-        # The test keeps its files in the folder that it was built in.
         run = f"sudo install -d -o {USER} {program.parents[2] / 'tmp'}; sudo modprobe -a veth bridge dummy; ./{program.name} --nocapture --test-threads=1"
         out = m.ssh(run, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.decode(errors="replace")
     finally:
@@ -294,6 +292,10 @@ def main():
     if a.techniques:
         return techniques(systems)
     if not a.report:
+        if missing := [tool for tool in ("qemu-system-x86_64", "qemu-img", "bsdtar", "ssh", "ssh-keygen", "curl") if not shutil.which(tool)]:
+            p.error(f"install these first: {', '.join(missing)}")
+        if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+            p.error("this needs KVM, and /dev/kvm can't be opened: turn on virtualization, or join the group kvm")
         if set(systems) & set(IMAGES) and not RELEASE.exists():
             p.error("build it first: sh contrib/release.sh")
         WORK.mkdir(parents=True, exist_ok=True)

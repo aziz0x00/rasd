@@ -1,9 +1,7 @@
-# What the scripts share. Results are lines of: attack or ordinary, name, result, seconds, text.
 system=$1
 guard=$HOME/.local/state/rasd/guard
 results=$HOME/results
 PATH=$HOME/.local/bin:$PATH:/usr/sbin:/sbin
-# Without a login, these are missing.
 export PATH XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
 result() { printf '%s\t%s\t%s\t%s\t%s\n' "${kind:-ordinary}" "$1" "$2" "$3" "$4" >>"$results"; }
@@ -20,7 +18,6 @@ wait_for() {
 
 has_systemd() { [ -d /run/systemd/system ]; }
 
-# Where setup made it hard to stop, the guard is a service of root's.
 steady() { has_systemd && systemctl -q is-enabled rasd-guard@sam 2>/dev/null; }
 
 stop_guard() {
@@ -40,7 +37,6 @@ start_guard() {
     sleep 3
 }
 
-# Everything told since the last call counts against ordinary use, under the name given.
 told=0
 false_alarms() {
     touch "$guard/findings"
@@ -51,8 +47,6 @@ false_alarms() {
     done <new
 }
 
-# old_files <folder>...: 150 small notes in each, made an hour ago as far as anybody can tell, as only
-# files that have lain there for a while count as lost.
 old_files() {
     sudo date -s "@$(($(date +%s) - 3600))" >/dev/null
     for top; do
@@ -63,3 +57,4 @@ old_files() {
     done
     sudo date -s "@$(($(date +%s) + 3600))" >/dev/null
 }
+ls ~/dummy.ko* >/dev/null 2>&1 || cp "$(modinfo -n dummy)" ~/

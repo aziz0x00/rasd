@@ -1,5 +1,3 @@
-//! The recorder and its files, driven with made-up time.
-
 use rasd::net::counters::{Peer, Talk};
 use rasd::row::*;
 use rasd::store::*;
@@ -25,10 +23,8 @@ impl Drop for Dir {
     }
 }
 
-/// 2025-11-14 21:00 UTC.
 const START: i64 = 1_763_154_000;
 
-/// Ten seconds in which `app` used one thread and wrote 10 bytes.
 fn row(ts: i64, app: &str) -> Row {
     let cols = [10_000, 10_000, 64, 64, 0, 10, 0, 0];
     let mut sys = [0; SYS_COLS];
@@ -53,11 +49,9 @@ fn builds_minutes_and_hours() {
     assert_eq!(hours.len(), 2);
     assert_eq!((hours[0].ts, hours[0].secs), (START, 3600));
     assert_eq!(&*hours[0].apps[0].0, "app");
-    // Rounded to within 1.6%.
     assert!(hours[0].apps[0].1[CPU].abs_diff(10_000) < 160);
     assert!(hours[0].apps[0].1[WRITE].abs_diff(3600) < 58);
     assert_eq!(store.range(&MINUTES, START, START + 3600).unwrap().len(), 60);
-    // The hour in progress is made from its minutes.
     assert_eq!(store.at(&HOURS, START + 7205).unwrap().unwrap().secs, 60);
     assert!(store.at(&HOURS, START - 1).unwrap().is_none());
     r.close().unwrap();
@@ -71,7 +65,6 @@ fn a_restart_loses_nothing() {
     record(&mut r, START, START + 1830);
     assert!(Recorder::open(dir.store(), START).is_err(), "two recorders at once");
     r.close().unwrap();
-    // Back within the same minute, then off until long after the hour ended.
     let mut r = Recorder::open(dir.store(), START + 1830).unwrap();
     record(&mut r, START + 1830, START + 2400);
     r.close().unwrap();
@@ -80,7 +73,6 @@ fn a_restart_loses_nothing() {
     assert_eq!(hours.len(), 1);
     assert_eq!(hours[0].secs, 2400);
     r.close().unwrap();
-    // Opening again must not write the same hour twice.
     Recorder::open(dir.store(), START + 50_010).unwrap().close().unwrap();
     assert_eq!(dir.store().range(&HOURS, START, START + 86400).unwrap(), hours);
 }
@@ -99,7 +91,6 @@ fn finished_files_shrink_and_old_ones_go() {
     let kept = store.files(&SECONDS).unwrap();
     assert!(fs::metadata(&kept[0]).unwrap().len() * 5 < before);
     assert_eq!(rows.len(), 300);
-    // A clock that jumps decades ahead must not wipe what is there.
     let future = START + 30 * 365 * 86400;
     record(&mut r, future, future + 120);
     assert_eq!(store.files(&MINUTES).unwrap().len(), 4);
@@ -140,7 +131,6 @@ fn waits_out_a_disk_that_refuses() {
     assert_eq!(store.range(&SECONDS, START, START + 360).unwrap().len(), 36);
 }
 
-/// Every hour that is stored, as (start, seconds recorded).
 fn hours(store: &Store) -> Vec<(i64, u32)> {
     let far = START + 50 * 365 * 86400;
     store.range(&HOURS, 0, far).unwrap().iter().map(|r| (r.ts, r.secs)).collect()
@@ -165,7 +155,6 @@ fn a_failure_between_two_files_adds_nothing_twice() {
     let dir = Dir::new("between");
     let store = dir.store();
     let mut r = Recorder::open(store.clone(), START).unwrap();
-    // A folder in the way of the next hour's file makes only that one fail.
     let next = dir.0.join("seconds/2025-11-14T22.rasd");
     fs::create_dir_all(&next).unwrap();
     for ts in (START + 3500..START + 3900).step_by(10) {
@@ -185,7 +174,6 @@ fn a_clock_that_was_ahead_costs_nothing_later() {
     let future = START + 20 * 365 * 86400;
     let mut r = Recorder::open(store.clone(), future).unwrap();
     record(&mut r, future, future + 26 * 3600);
-    // The clock is put right.
     record(&mut r, START, START + 1800);
     r.close().unwrap();
     let r = Recorder::open(store.clone(), START + 7200).unwrap();
@@ -219,14 +207,12 @@ fn talks_add_up_and_go_after_90_days() {
         }
     };
     check();
-    // The next day, the finished file is rewritten as one.
     let day = 86400;
     let file = store.files(&TALKS).unwrap().remove(0);
     let before = fs::metadata(&file).unwrap().len();
     r.push_talks(START + day, vec![talk("a", 1, 10)]).unwrap();
     assert!(fs::metadata(&file).unwrap().len() * 3 < before);
     check();
-    // Days without any talks count as well.
     r.push_talks(START + 90 * day, Vec::new()).unwrap();
     assert_eq!(store.files(&TALKS).unwrap().len(), 2);
     r.push_talks(START + 91 * day, Vec::new()).unwrap();
@@ -248,7 +234,6 @@ fn writes_the_waiting_seconds_when_asked() {
     store.ask_for_seconds();
     r.answer().unwrap();
     assert_eq!(written(), 3);
-    // Once is enough for one request.
     record(&mut r, START + 30, START + 40);
     r.answer().unwrap();
     assert_eq!(written(), 3);

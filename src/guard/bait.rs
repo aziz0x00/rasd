@@ -1,13 +1,9 @@
-//! Files that look like keys and open nothing. No program has a reason to read them, so one that
-//! does is looking for keys.
-
 use std::collections::HashSet;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-/// Where each lies in the home folder, and what is in it. The keys are made up.
 const BAITS: [(&str, &str); 2] = [
     (
         ".ssh/id_rsa.old",
@@ -27,28 +23,23 @@ fn all(home: &Path) -> impl Iterator<Item = (PathBuf, &'static str)> {
     BAITS.iter().map(|(at, text)| (home.join(at), *text))
 }
 
-/// Those that are in place, and still as they were made.
 pub fn placed(home: &Path) -> Vec<PathBuf> {
     let ours = |(at, text): &(PathBuf, &str)| super::log::read_file(at).is_ok_and(|t| t == text.as_bytes());
     all(home).filter(ours).map(|b| b.0).collect()
 }
 
-/// Whether any seems to be in place, going by their sizes: reading them is what gets told of.
 pub fn seem_placed(home: &Path) -> bool {
     all(home).any(|(at, text)| fs::metadata(at).is_ok_and(|m| m.len() == text.len() as u64))
 }
 
-/// Whether a file of this name in a folder of that name is a bait's place.
 pub fn is_place(folder: &str, name: &str) -> bool {
     BAITS.iter().any(|(at, _)| at.split_once('/') == Some((folder, name)))
 }
 
-/// The numbers of their files.
 pub fn inodes(home: &Path) -> HashSet<u64> {
     placed(home).iter().filter_map(|p| fs::metadata(p).ok()).map(|m| m.ino()).collect()
 }
 
-/// Puts them in place, where nothing else is. Returns those that are there now.
 pub fn place(home: &Path) -> io::Result<Vec<PathBuf>> {
     for (at, text) in all(home) {
         if let Some(folder) = at.parent() {
@@ -63,7 +54,6 @@ pub fn place(home: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(placed(home))
 }
 
-/// Takes away those that are still as they were made.
 pub fn remove(home: &Path) -> io::Result<()> {
     placed(home).iter().try_for_each(fs::remove_file)
 }

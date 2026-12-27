@@ -1,6 +1,3 @@
-//! What is plugged into USB, and what it can do. A stick can say that it is a keyboard, and then
-//! type commands.
-
 use super::text;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,7 +5,6 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     pub name: String,
-    /// The numbers of its maker and model.
     pub id: String,
     pub serial: String,
     pub keyboard: bool,
@@ -17,7 +13,6 @@ pub struct Device {
 }
 
 impl Device {
-    /// What it can do that matters here.
     pub fn powers(&self) -> Vec<&'static str> {
         [(self.keyboard, "keyboard"), (self.network, "network adapter"), (self.storage, "storage")]
             .into_iter()
@@ -27,17 +22,14 @@ impl Device {
     }
 }
 
-/// The places of what is plugged in, each with a number that is another after plugging it in again.
 pub fn places(sys: &Path) -> Vec<(PathBuf, String)> {
     let all = fs::read_dir(sys.join("bus/usb/devices")).into_iter().flatten().flatten();
-    // Those with a colon are parts of a device.
     let devices = all.filter(|e| !e.file_name().to_string_lossy().contains(':'));
     let mut all: Vec<_> = devices.map(|e| (e.path(), text(e.path().join("devnum")))).collect();
     all.sort();
     all
 }
 
-/// Reads one, unless it is already gone or a plain hub. One that calls itself a hub can still type.
 pub fn read(sys: &Path, place: &Path) -> Option<Device> {
     const HUB: &str = "09";
     let (vendor, model) = (text(place.join("idVendor")), text(place.join("idProduct")));
@@ -65,10 +57,8 @@ pub fn read(sys: &Path, place: &Path) -> Option<Device> {
     (!hub || !d.powers().is_empty()).then_some(d)
 }
 
-/// Whether it is a part of the computer, and not plugged in. Nothing if the firmware doesn't say.
 pub fn built_in(place: &Path) -> Option<bool> {
     let place = fs::canonicalize(place).ok()?;
-    // What hangs on something that can be unplugged can be unplugged as well.
     let mut on: Vec<String> = place.ancestors().map(|p| text(p.join("removable"))).take_while(|t| !t.is_empty()).collect();
     if on.iter().any(|t| t == "removable") {
         return Some(false);
@@ -76,7 +66,6 @@ pub fn built_in(place: &Path) -> Option<bool> {
     (!on.is_empty() && on.swap_remove(0) == "fixed").then_some(true)
 }
 
-/// Whether the kernel made a keyboard of it, whatever it calls itself.
 fn has_keyboard(sys: &Path, place: &Path) -> bool {
     let Ok(place) = fs::canonicalize(place) else { return false };
     let inputs = fs::read_dir(sys.join("class/input")).into_iter().flatten().flatten();
@@ -84,7 +73,6 @@ fn has_keyboard(sys: &Path, place: &Path) -> bool {
     own.any(|e| types(&text(e.path().join("capabilities/key"))))
 }
 
-/// Whether a list of keys has letters and enter. The last word holds the lowest 64 keys.
 fn types(keys: &str) -> bool {
     const Q: u64 = 1 << 16;
     const ENTER: u64 = 1 << 28;
@@ -133,7 +121,6 @@ mod tests {
         fs::remove_dir_all(real.join("1-2:1.1")).unwrap();
         assert_eq!(read(&sys, &places[0].0), None);
         fs::remove_dir_all(sys).unwrap();
-        // A mouse has buttons only, and the power button is a single key.
         assert!(!types("1f0000 0 0 0 0") && !types("10000000000000 0") && !types(""));
     }
 }

@@ -1,7 +1,3 @@
-//! Notes every program that starts, inside the kernel, so that none is too short to be seen and
-//! root's are seen as well.
-//!
-
 use crate::kernel::asm::*;
 use crate::kernel::bpf::{self, When};
 use crate::kernel::btf::Btf;
@@ -11,10 +7,8 @@ use super::identity::Id;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
-/// Places in the circle, about 1 MB. A power of two.
 const PLACES: u32 = 4096;
 
-// The layout of an entry. The number is written first and once more last.
 const NUMBER: i16 = 0;
 const PID: i16 = 8;
 const UID: i16 = 12;
@@ -29,22 +23,17 @@ const PARENT_LINKS: i16 = 64;
 const SPACE: i16 = 68;
 const PATH: i16 = 72;
 const PATH_LEN: i16 = 176;
-/// Which file it is, and the group of users that it belongs to.
 const FILE: i16 = PATH + PATH_LEN;
 const FILE_DEVICE: i16 = FILE + 8;
 const USERS: i16 = FILE + 12;
-/// Where its files start, which for a container is a place of its own.
 const ROOT: i16 = FILE + 16;
 const ROOT_DEVICE: i16 = ROOT + 8;
-/// Whether another program runs it, as is so for scripts.
 const INTERPRETED: i16 = ROOT + 12;
-/// The first words that it was started with, after its name.
 const ARGS: i16 = ROOT + 16;
 const ARG_LEN: i16 = 80;
 const NUMBER_AGAIN: i16 = ARGS + 2 * ARG_LEN;
 const SIZE: usize = NUMBER_AGAIN as usize + 8;
 
-/// The size is part of the name, so that a program built for another one doesn't open it.
 fn pin(dir: &Path) -> PathBuf {
     dir.join(format!("starts-{PLACES}-{SIZE}"))
 }
@@ -53,7 +42,6 @@ fn count_pin(dir: &Path) -> PathBuf {
     dir.join("starts-count")
 }
 
-/// Starts noting programs.
 pub(crate) fn load(btf: &Btf) -> Result<Part, Error> {
     let tracepoint = btf
         .tracepoint("sched_process_exec")
@@ -81,7 +69,6 @@ fn program(btf: &Btf, ring: &OwnedFd, count: &OwnedFd) -> Result<Vec<[u8; 8]>, E
         a.if_zero(R0, out);
     };
 
-    // The task, and what it is about to run.
     a.load(U64, R9, R1, 0);
     a.load(U64, R8, R1, 16);
     a.store_value(U32, FP, KEY, 0);
@@ -91,7 +78,6 @@ fn program(btf: &Btf, ring: &OwnedFd, count: &OwnedFd) -> Result<Vec<[u8; 8]>, E
     a.copy(R2, R1);
     a.mask(R2, PLACES as i32 - 1);
     a.store(U32, FP, KEY, R2);
-    // Numbers start at one, so that an unused place is none.
     a.add(R1, 1);
     a.store(U64, FP, MINE, R1);
     find(&mut a, ring);
@@ -105,12 +91,10 @@ fn program(btf: &Btf, ring: &OwnedFd, count: &OwnedFd) -> Result<Vec<[u8; 8]>, E
     a.store(U64, R7, START, R1);
     a.call(Helper::CurrentUidGid);
     a.store(U32, R7, UID, R0);
-    // Which processes it can see. Containers have a view of their own.
     a.load(U64, R1, R9, at("task_struct", "nsproxy")?);
     a.load(U64, R1, R1, at("nsproxy", "pid_ns_for_children")?);
     a.load(U32, R1, R1, at("pid_namespace", "ns.inum")?);
     a.store(U32, R7, SPACE, R1);
-    // The folder it works in, which a relative path starts from.
     a.load(U64, R1, R9, at("task_struct", "fs")?);
     a.load(U64, R1, R1, at("fs_struct", "pwd.dentry")?);
     a.load(U64, R1, R1, at("dentry", "d_sb")?);
@@ -118,7 +102,6 @@ fn program(btf: &Btf, ring: &OwnedFd, count: &OwnedFd) -> Result<Vec<[u8; 8]>, E
     a.store(U64, R7, FOLDER, R1);
     a.load(U64, R3, R9, at("task_struct", "real_parent")?);
     a.load(U64, R3, R3, at("task_struct", "group_leader")?);
-    // Reading through a missing pointer gives zero here, as for parents inside the kernel.
     a.load(U64, R1, R3, at("task_struct", "mm")?);
     a.load(U64, R1, R1, at("mm_struct", "exe_file")?);
     a.load(U64, R1, R1, at("file", "f_inode")?);
@@ -139,7 +122,6 @@ fn program(btf: &Btf, ring: &OwnedFd, count: &OwnedFd) -> Result<Vec<[u8; 8]>, E
     a.load(U64, R6, R9, at("task_struct", "fs")?);
     a.load(U64, R6, R6, at("fs_struct", "root.dentry")?);
     note_file(&mut a, btf, R6, R7, [ROOT, ROOT_DEVICE])?;
-    // Two names, unless the file itself is what runs.
     a.load(U64, R1, R8, at("linux_binprm", "filename")?);
     a.load(U64, R2, R8, at("linux_binprm", "interp")?);
     let itself = a.label();
@@ -172,7 +154,6 @@ fn program(btf: &Btf, ring: &OwnedFd, count: &OwnedFd) -> Result<Vec<[u8; 8]>, E
     }
     a.load(U64, R6, R9, at("task_struct", "mm")?);
     a.load(U64, R6, R6, at("mm_struct", "arg_start")?);
-    // Its name is only read to get past it.
     for (to, slot) in [(FP, MINE - ARG_LEN), (R7, first), (R7, second)] {
         a.copy(R1, to);
         a.add(R1, slot as i32);
@@ -181,7 +162,6 @@ fn program(btf: &Btf, ring: &OwnedFd, count: &OwnedFd) -> Result<Vec<[u8; 8]>, E
         a.call(Helper::ProbeReadUserStr);
         a.if_not_positive(R0, read);
         a.add_other(R6, R0);
-        // What was cut off leaves no telling where the next one starts.
         a.if_u32_is(R0, ARG_LEN as u32, read);
         a.load(U64, R1, R9, at("task_struct", "mm")?);
         a.load(U64, R1, R1, at("mm_struct", "arg_end")?);
@@ -197,36 +177,23 @@ fn program(btf: &Btf, ring: &OwnedFd, count: &OwnedFd) -> Result<Vec<[u8; 8]>, E
     Ok(a.finish())
 }
 
-/// A program that started.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Start {
     pub pid: i32,
     pub uid: u32,
-    /// Nanoseconds after boot at which its process was made.
     pub start: u64,
     pub parent: i32,
     pub parent_name: String,
-    /// As it was given to the kernel, so it can be relative. For a script, the script.
     pub path: String,
-    /// Whether the file had been deleted, or never had a name. For a script, this and the file
-    /// system are those of the program that runs it.
     pub deleted: bool,
-    /// The same for the parent's file.
     pub parent_deleted: bool,
-    /// The kernel's number for the kind of file system.
     pub file_system: u64,
-    /// The same for the folder that a relative path starts from.
     pub folder: u64,
-    /// The number of the group of processes that it can see.
     pub space: u64,
-    /// The file that runs. For a script, the program that runs it.
     pub file: Id,
-    /// The number of the group of users that it belongs to.
     pub users: u32,
     pub root: Id,
-    /// Whether it is a script.
     pub interpreted: bool,
-    /// The first words that it was started with, after its name. One that was too long is cut off.
     pub args: [String; 2],
 }
 
@@ -254,14 +221,10 @@ fn parse(b: &[u8; SIZE]) -> Start {
     }
 }
 
-/// Reads what the kernel noted.
 pub struct Starts(Ring);
 
 impl Start {
-    /// The script that it was told to run, as it was given, and whether that is certain: a word
-    /// after others can belong to one of those. `None` for code that was given as text.
     pub fn script(&self, shell: bool) -> Option<(&str, bool)> {
-        // For a shell, `-e` is a setting.
         let text = |a: &str| a.starts_with('-') && !a.starts_with("--") && a.contains(if shell { &['c'][..] } else { &['c', 'm', 'e', 'p'] });
         let at = self.args.iter().take_while(|a| !text(a)).position(|a| !a.is_empty() && !a.starts_with('-'))?;
         let whole = self.args[at].len() < ARG_LEN as usize - 1;
@@ -270,7 +233,6 @@ impl Start {
 }
 
 impl Starts {
-    /// Where it has read to, see `Ring`.
     pub fn ring(&mut self) -> &mut Ring {
         &mut self.0
     }
@@ -279,13 +241,10 @@ impl Starts {
         Starts(Ring::new(pin(dir), count_pin(dir), SIZE, PLACES))
     }
 
-    /// The programs that started since the last call, or `None` if the kernel doesn't note them.
-    /// The first call returns what is still there, back to the start of the system at best.
     pub fn read(&mut self) -> Option<Vec<Start>> {
         Some(self.0.read()?.iter().filter_map(|e| Some(parse(e.first_chunk()?))).collect())
     }
 
-    /// How many were overwritten before they could be read.
     pub fn missed(&self) -> u64 {
         self.0.missed
     }
@@ -307,7 +266,6 @@ mod tests {
         assert_eq!(script(false, "-u", "x.py"), Some(("x.py".into(), false)));
         assert_eq!(script(true, "-e", "x.sh"), Some(("x.sh".into(), false)));
         assert_eq!([script(false, "-c", "x.py"), script(true, "-lc", "x"), script(true, "", ""), script(false, &"a".repeat(79), "")], [None, None, None, None]);
-        // A name that fills its place has no end mark.
         b[PATH as usize..FILE as usize].fill(b'a');
         assert_eq!(parse(&b).path.len(), PATH_LEN as usize);
     }

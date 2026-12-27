@@ -1,5 +1,3 @@
-//! Every process, those of one app, and one of them.
-
 use super::*;
 use crate::net::counters::Peer;
 use crate::procfs;
@@ -10,10 +8,8 @@ use crate::ui::tasks::{self, Column};
 use crate::ui::{ALL, ENVIRONMENT, FILES, LINKS, Link, THREADS};
 use std::net::IpAddr;
 
-/// The section with what an app used.
 const USAGE: usize = 2;
 
-/// The processes, with a heading for each column. Returns the row after the last.
 fn table(ui: &Ui, c: &mut Canvas, a: Area) -> i32 {
     let t = ui.theme;
     let tree = ui.lines.iter().any(|l| l.kids);
@@ -33,7 +29,6 @@ fn table(ui: &Ui, c: &mut Canvas, a: Area) -> i32 {
     }
     for &(col, x, w) in &places {
         let on = (col == ui.task_sort && !tree).then_some(ui.task_reverse);
-        // Words start at the left, so their arrow goes behind them.
         let end = if col.is_text() { x + len(col.name()) } else { x + w };
         heading(c, end, a.y, col.name(), on, Act::SortTasks(col));
     }
@@ -44,7 +39,6 @@ fn table(ui: &Ui, c: &mut Canvas, a: Area) -> i32 {
     }
     let tall = (a.tall() - 1).max(0);
     let all = ui.lines.len();
-    // The last row says how many there are.
     let shown = if all as i32 > tall { tall - 1 } else { tall }.max(0);
     let from = scrolled(all, shown, ui.row);
     let mut y = a.y + 1;
@@ -68,8 +62,6 @@ fn table(ui: &Ui, c: &mut Canvas, a: Area) -> i32 {
                 let more = if line.hidden > 0 { format!(" +{}", line.hidden) } else { String::new() };
                 let room = x + w - end - len(&more);
                 let name = tasks::title(task);
-                // The name is what one looks for, so its arguments stay behind it. The kernel's own
-                // threads have no command.
                 let (name, rest) = name.split_once(' ').unwrap_or((&name, ""));
                 let room = room.max(0);
                 let mut end = match task.command.is_empty() {
@@ -79,8 +71,6 @@ fn table(ui: &Ui, c: &mut Canvas, a: Area) -> i32 {
                 };
                 let room = x + w - end - len(&more) - 1;
                 if !rest.is_empty() && room > 1 {
-                    // A shell runs what is in its arguments, which only its name tells.
-                    // Only what can be seen is worth the time.
                     let seen = if on { usize::MAX } else { room as usize };
                     let full: String = name.chars().chain([' ']).chain(rest.chars().take(seen)).collect();
                     let ink = command_ink(ui, &full, false, true, !on);
@@ -111,7 +101,6 @@ fn table(ui: &Ui, c: &mut Canvas, a: Area) -> i32 {
         y += 1;
     }
     for (_, x, w) in places.iter().filter(|p| match p.0 {
-        // Ports aren't among the columns, and would only be mistaken for these.
         Column::Pid => ui.sieve(0).is_some_and(|f| f.port().is_none()),
         Column::User | Column::Command => true,
         _ => false,
@@ -139,7 +128,6 @@ fn table(ui: &Ui, c: &mut Canvas, a: Area) -> i32 {
         c.right(a.x + a.w, y, &format!("{}/{all}", ui.row + 1), t.faint);
         y += 1;
     }
-    // What is below stays where it is while the list gets shorter.
     if sieved { a.end.max(y) } else { y }
 }
 
@@ -151,7 +139,6 @@ fn value(task: &Task, col: Column, hz: u64, total: f64) -> String {
     match col {
         Column::Pid => task.pid.to_string(),
         Column::User => task.user.to_string(),
-        // The kernel gives real-time processes the lowest numbers, down to -100.
         Column::Priority => if task.stat.priority <= -100 { "RT".into() } else { task.stat.priority.to_string() },
         Column::Nice => task.stat.nice.to_string(),
         Column::Virtual => if task.stat.size > 0 { bytes(task.stat.size) } else { String::new() },
@@ -167,7 +154,6 @@ fn value(task: &Task, col: Column, hz: u64, total: f64) -> String {
     }
 }
 
-/// Names and values on one line, as many as fit.
 fn facts(c: &mut Canvas, x: i32, y: i32, w: i32, title: &str, parts: &[(String, &str)]) {
     let t = c.t;
     c.bold(x, y, title, t.strong);
@@ -194,10 +180,8 @@ pub fn all(ui: &Ui, c: &mut Canvas, mut a: Area) {
     let t = ui.theme;
     let m = &ui.live.machine;
     if c.h >= LOW {
-        // Each processor thread, next to each other as far as they fit in a few rows.
         let n = m.cores.len() as i32;
         let across = (a.w / 18).max(1);
-        // The same number in each row looks calmer.
         let across = (2..=across).rev().find(|k| n % k == 0 && n / k <= 4).unwrap_or(across).min(n.max(1));
         let rows = (n + across - 1) / across;
         let most = if c.h >= 40 { 8 } else { (c.h / 8).min(4) };
@@ -272,7 +256,6 @@ pub fn app(ui: &Ui, c: &mut Canvas, mut a: Area, app: &App) {
         let secs = r.secs.max(1) as f64;
         Some([u[0], u[1], u[2] / secs, u[NET] / secs])
     });
-    // At a moment in the past, its hour takes the place of the present.
     let live = match ui.past {
         Some(ts) => ui.history.around.app(app, ts).map(|u| [u[0], u[1], u[2] / HOUR as f64, u[NET] / HOUR as f64]),
         None => live,
@@ -320,7 +303,6 @@ pub fn app(ui: &Ui, c: &mut Canvas, mut a: Area, app: &App) {
             let text = &values[i];
             if i == 0 { c.right_bold(x, y, text, t.strong) } else { c.right(x, y, text, t.text) }
         }
-        // In narrow windows the totals are enough.
         let room = a.x + left - total_x - 3;
         if len(note) <= room {
             c.put(total_x + 3, y, note, t.faint);
@@ -336,7 +318,6 @@ pub fn app(ui: &Ui, c: &mut Canvas, mut a: Area, app: &App) {
         c.lit = false;
     }
     a = a.down(usage_rows(a));
-    // The processes get what the connections leave, and at least half.
     let below = (ui.all_links.len() as i32).max(1) + 2;
     let need = ui.all_tasks as i32 + 2;
     let below = below.min((a.tall() / 2).max(a.tall() - need));
@@ -364,7 +345,6 @@ fn pair(a: f64, first: &str, b: f64, second: &str) -> String {
     }
 }
 
-/// How much an app used in each hour of the week, on average over the time that is shown.
 fn week(ui: &Ui, c: &mut Canvas, a: Area, u: &Use, k: usize) {
     let t = ui.theme;
     let usage = ui.usage();
@@ -375,7 +355,6 @@ fn week(ui: &Ui, c: &mut Canvas, a: Area, u: &Use, k: usize) {
     };
     let what = ["CPU", "memory", "disk", "network"][k];
     c.section(a.x, a.y, a.w, "Hours", format!("{what}   {period}").trim());
-    // Hours in which network use wasn't counted say nothing about an app.
     let which = (k == NET) as usize;
     let of = |i: usize| {
         let secs = usage.week_secs.get(i).map_or(0.0, |s| s[which]);
@@ -399,7 +378,6 @@ fn week(ui: &Ui, c: &mut Canvas, a: Area, u: &Use, k: usize) {
     }
 }
 
-/// Whether the connections fit on the page of an app.
 pub fn has_room(size: (i32, i32)) -> bool {
     let a = Area { x: 2, y: 3, w: size.0 - 4, end: size.1 - 3 }.down(2);
     a.down(usage_rows(a)).tall() >= 9
@@ -413,7 +391,6 @@ fn fact_rows(a: Area) -> i32 {
     if a.w >= 72 { 8 } else { 13 }
 }
 
-/// Who an app talked to in the stretch being shown, or a process since that is counted.
 fn connections(ui: &Ui, c: &mut Canvas, a: Area) {
     let t = ui.theme;
     if a.tall() < 1 {
@@ -434,7 +411,6 @@ fn connections(ui: &Ui, c: &mut Canvas, a: Area) {
         c.put(a.x, a.y, text, t.dim);
         return;
     }
-    // Next to each other if there is room, and otherwise the name instead of the address.
     let names = &ui.history.names;
     if a.w >= 104 && ui.links.iter().any(|l| names.of(l.peer.addr).is_some()) {
         let sent = a.x + a.w.min(124);
@@ -455,7 +431,6 @@ fn connections(ui: &Ui, c: &mut Canvas, a: Area) {
     links(ui, c, a, |c, l, y, on| {
         let (address, kind) = parts(&l.peer);
         let address = names.of(l.peer.addr).map_or(address, str::to_string);
-        // An address of the new kind can take 39 columns.
         let w = (received - a.x - 24).max(16);
         let end = if on { c.slide(a.x, y, w, &address, t.name) } else { c.put(a.x, y, &cut(&address, w), t.name) };
         let kind_x = (a.x + 18).max(end + 2);
@@ -464,7 +439,6 @@ fn connections(ui: &Ui, c: &mut Canvas, a: Area) {
     });
 }
 
-/// The rows of a list of connections, around the selected one.
 pub fn links(ui: &Ui, c: &mut Canvas, a: Area, row: impl Fn(&mut Canvas, &Link, i32, bool)) {
     let focus = if matches!(ui.open.last(), Some(Open::Address(_))) { 0 } else { LINKS };
     let from = scrolled(ui.links.len(), a.tall(), ui.link);
@@ -476,7 +450,6 @@ pub fn links(ui: &Ui, c: &mut Canvas, a: Area, row: impl Fn(&mut Canvas, &Link, 
         c.hit(a.x - 1, y, a.w + 1, 1, Act::Link(i));
         row(c, l, y, on);
     }
-    // Not the bytes, as nothing looks for those.
     mark(ui, c, Area { w: (a.w - 26).max(0), ..a }, focus);
     edges(c, a, ui.links.len(), from, if ui.focus == focus { ui.link } else { usize::MAX });
     c.scrollbar(a.x + a.w, a.y, a.tall(), ui.links.len() as i32, from as i32);
@@ -491,7 +464,6 @@ pub fn traffic(c: &mut Canvas, y: i32, places: [i32; 2], amounts: [u64; 2]) {
     }
 }
 
-/// Everything that is known about an address.
 pub fn address(ui: &Ui, c: &mut Canvas, mut a: Area, addr: IpAddr) {
     let t = ui.theme;
     let end = c.bold(a.x, a.y, &cut(&addr.to_string(), a.w), t.strong) + 2;
@@ -502,7 +474,6 @@ pub fn address(ui: &Ui, c: &mut Canvas, mut a: Area, addr: IpAddr) {
     let alerts = ui.alerts.all.iter().filter(|f| f.fact("Address").is_some_and(|text| mentions(text, addr))).count();
     let names: Vec<&str> = ui.history.names.all_of(addr).collect();
     let rows = sites::rows(&names, ui.named == Some(addr), a.w - 10);
-    // Room is kept for the other facts.
     let shown = rows.len().min((a.tall() - 6).max(1) as usize);
     c.put(a.x, a.y, if names.len() > 1 { "Names" } else { "Name" }, t.dim);
     if names.is_empty() {
@@ -561,14 +532,12 @@ pub fn address(ui: &Ui, c: &mut Canvas, mut a: Area, addr: IpAddr) {
     });
 }
 
-/// Whether a text has this address in it, and not only one that starts the same.
 fn mentions(text: &str, addr: IpAddr) -> bool {
     text.split([' ', ',', ']', '[']).any(|w| {
         w.parse() == Ok(addr) || w.parse().is_ok_and(|s: std::net::SocketAddr| s.ip() == addr)
     })
 }
 
-/// Where an address is, as far as it tells by itself.
 fn place(addr: IpAddr) -> &'static str {
     let local = match addr {
         IpAddr::V4(a) => a.is_private() || a.is_link_local(),
@@ -582,7 +551,6 @@ fn place(addr: IpAddr) -> &'static str {
     }
 }
 
-/// What a port is usually for.
 fn service(port: u16) -> &'static str {
     match port {
         22 => "ssh",
@@ -676,7 +644,6 @@ pub fn one(ui: &Ui, c: &mut Canvas, mut a: Area, pid: i32, start: u64, name: &st
         let trail = ui.live.trails.get(&pid).map(|t| &t.1);
         let values = trail.map_or(Vec::new(), |t| t.iter().map(|v| *v as f64).collect());
         let high = highest(values.iter().copied());
-        // Up to one busy thread, or more if it uses more.
         let top = high.max(100.0 / ui.cpus());
         c.section(x, a.y, graph_w, "CPU", &format!("peak {}   2 min", whole(high)));
         let each = tasks_per_column(graph_w);
@@ -688,8 +655,6 @@ pub fn one(ui: &Ui, c: &mut Canvas, mut a: Area, pid: i32, start: u64, name: &st
         };
         c.graph(x, a.y + 1, graph_w, 6, at, |p| t.rise(fill_color(ui, t.res[0]), p));
     }
-    // The full width, as the path can be long. Its end names the unit, and dragging over a cut one
-    // copies all of it.
     let y = a.y + fact_rows(a) - 1;
     if y < a.end && !task.cgroup.is_empty() {
         c.put(a.x, y, "cgroup", t.dim);
@@ -715,7 +680,6 @@ pub fn one(ui: &Ui, c: &mut Canvas, mut a: Area, pid: i32, start: u64, name: &st
     if a.tall() < 2 {
         return;
     }
-    // The family stands next to what belongs to the process, or is one of several to choose from.
     let side = a.w >= 96;
     let shown = if side || ui.focus > 0 { ui.tab() } else { 0 };
     let mut right = a;
@@ -779,11 +743,8 @@ pub fn one(ui: &Ui, c: &mut Canvas, mut a: Area, pid: i32, start: u64, name: &st
     }
 }
 
-/// What a process has in memory, as one bar split by who else has it, the parts named below it,
-/// and how that changed. Returns the rows it took, with a blank one after it.
 fn memory(ui: &Ui, c: &mut Canvas, a: Area, task: &Task) -> i32 {
     let t = ui.theme;
-    // Without the right to look closely, it is only known what is backed by files or shared.
     let (split, names, root) = match ui.inside.as_ref().and_then(|i| i.split) {
         Some(split) => (split.map(|v| v as f64), ["own", "shared", "swapped"], ""),
         None => (
@@ -796,10 +757,8 @@ fn memory(ui: &Ui, c: &mut Canvas, a: Area, task: &Task) -> i32 {
         return 0;
     }
     c.section(a.x, a.y, a.w, "Memory", &change(ui, task));
-    // The colors of the memory bar on Home.
     let colors = [t.res[1], t.res[2], t.res[0]];
     let mut y = a.y + 1;
-    // A short window must leave room for what is below.
     if a.tall() >= 14 {
         let mut x = a.x;
         for (w, color) in cells(split, a.w).into_iter().zip(colors) {
@@ -825,18 +784,14 @@ fn memory(ui: &Ui, c: &mut Canvas, a: Area, task: &Task) -> i32 {
     y - a.y + 2
 }
 
-/// How many of `w` columns each part gets. One that isn't empty gets at least one, or it could not
-/// be seen.
 fn cells(parts: [f64; 3], w: i32) -> [i32; 3] {
     let all: f64 = parts.iter().sum();
     let mut cells = parts.map(|v| if v >= 1.0 { ((v / all * w as f64).round() as i32).max(1) } else { 0 });
-    // The largest makes up for the rounding.
     let largest = (0..3).max_by(|a, b| parts[*a].total_cmp(&parts[*b])).unwrap_or(0);
     cells[largest] += w - cells.iter().sum::<i32>();
     cells
 }
 
-/// How what is in memory changed. History is kept by app, so an app with more processes is named.
 fn change(ui: &Ui, task: &Task) -> String {
     let before = ui.inside.as_ref().and_then(|i| i.before);
     let now = ui.live.now.as_ref().and_then(|r| r.apps.iter().find(|a| a.0 == task.app));
@@ -849,7 +804,6 @@ fn change(ui: &Ui, task: &Task) -> String {
     }
 }
 
-/// A change in KiB over some seconds, in words. Nothing if the time is too short to tell.
 fn changed(by: i64, secs: i64) -> String {
     let time = match secs / 60 {
         m if m < 2 => return String::new(),
@@ -862,7 +816,6 @@ fn changed(by: i64, secs: i64) -> String {
     }
 }
 
-/// Rows of a list with the selected one marked, each drawn by `row`.
 fn rows(ui: &Ui, c: &mut Canvas, a: Area, shown: &[usize], at: usize, section: usize, row: impl Fn(&mut Canvas, usize, i32, bool)) {
     if shown.is_empty() {
         if ui.sieve(section).is_some() {
@@ -890,7 +843,6 @@ fn family(ui: &Ui, c: &mut Canvas, a: Area, pid: i32) {
     let at = (0..ui.family.len()).position(|i| Some(of(i).pid) == ui.kin()).unwrap_or(0);
     rows(ui, c, a, &(0..ui.family.len()).collect::<Vec<_>>(), at, 0, |c, i, y, on| {
         let (line, task) = (&ui.family[i], of(i));
-        // A long line of parents must leave room for names.
         let deep = (len(&line.lead) - a.w / 2).max(0) as usize;
         let lead: String = line.lead.chars().skip(deep).collect();
         let x = c.put(a.x, y, &lead, t.faint);
@@ -898,7 +850,6 @@ fn family(ui: &Ui, c: &mut Canvas, a: Area, pid: i32) {
         let more = if line.hidden > 0 { format!(" +{}", line.hidden) } else { String::new() };
         let number = task.pid.to_string();
         let room = (a.x + a.w - x - len(&number) - len(&more) - 9).max(1);
-        // The open process itself.
         let own = task.pid == pid;
         let color = if own { t.strong } else { t.name };
         let end = match () {
@@ -942,7 +893,6 @@ fn files(ui: &Ui, c: &mut Canvas, a: Area) {
         if on {
             c.slide(x, y, w, &f.path, color);
         } else {
-            // The end of a path says more than its start.
             c.put_end(x, y, w, &f.path, color);
         }
         c.hit(a.x - 1, y, a.w + 2, 1, Act::Held(f.fd));
@@ -965,7 +915,6 @@ fn environment(ui: &Ui, c: &mut Canvas, a: Area) {
         let (x, w) = (a.x + names + 2, a.w - names - 2);
         let name = cut(&all[i], names);
         if on { c.bold(a.x, y, &name, t.res[0]) } else { c.put(a.x, y, &name, t.res[0]) };
-        // Values can be passwords, so only the one that was asked for is on the screen.
         match &inside.shown {
             Some((at, value)) if *at == i && value.is_empty() => c.put(x, y, "empty", t.dim),
             Some((at, value)) if *at == i => c.slide(x, y, w, value, t.strong),
@@ -975,7 +924,6 @@ fn environment(ui: &Ui, c: &mut Canvas, a: Area) {
     });
 }
 
-/// Seconds that each column of the graph of a process stands for.
 fn tasks_per_column(w: i32) -> f64 {
     crate::ui::data::TASK_TRAIL as f64 / w.max(1) as f64
 }

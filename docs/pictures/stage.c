@@ -1,6 +1,3 @@
-// Stands between rasd and the few parts of the system that can't be made up with plain files: the
-// clock, the size of a disk, the kernel's network counts and the Bluetooth adapter.
-// Only demo.py uses it, with LD_PRELOAD.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -19,10 +16,8 @@
 
 #define REAL(name) ((typeof(&name))dlsym(RTLD_NEXT, #name))
 
-// Inside its namespace, everything looks like root.
 uid_t geteuid(void) { return getenv("STAGE_UID") ? (uid_t)atoi(getenv("STAGE_UID")) : (uid_t)syscall(SYS_geteuid); }
 
-// Time passes STAGE_SLOW times slower from STAGE_FROM on, so a busy computer can't make a frame late.
 static int64_t slow(void) { return getenv("STAGE_SLOW") ? atol(getenv("STAGE_SLOW")) : 1; }
 static int64_t ns(const struct timespec *t) { return t->tv_sec * 1000000000ll + t->tv_nsec; }
 static struct timespec spec(int64_t n) { return (struct timespec){n / 1000000000, n % 1000000000}; }
@@ -43,7 +38,6 @@ int clock_gettime(clockid_t which, struct timespec *t) {
     return 0;
 }
 
-// When a time of the slowed clock comes on the real one.
 static struct timespec later(clockid_t which, const struct timespec *t) {
     struct timespec now;
     clock_gettime(which, &now);
@@ -61,7 +55,6 @@ int clock_nanosleep(clockid_t which, int flags, const struct timespec *t, struct
     return REAL(clock_nanosleep)(which, flags, &real, left);
 }
 
-// A disk of 930 GB with 312 GB free.
 int statvfs(const char *path, struct statvfs *s) {
     memset(s, 0, sizeof *s);
     s->f_frsize = s->f_bsize = 4096;
@@ -71,7 +64,6 @@ int statvfs(const char *path, struct statvfs *s) {
 }
 int statvfs64(const char *path, struct statvfs64 *s) { return statvfs(path, (struct statvfs *)s); }
 
-// A table is a file: the sizes of a key, a value and the table, then the keys and the values.
 static long table(int command, char *attr) {
     if (command == 7) return open(*(char **)attr, O_RDONLY | O_CLOEXEC);
     uint32_t size[3], *count = (uint32_t *)(attr + 32);
@@ -98,7 +90,6 @@ long syscall(long number, ...) {
     return REAL(syscall)(number, a[0], a[1], a[2], a[3], a[4], a[5]);
 }
 
-// An adapter that is on, and that not every device nearby can see.
 int socket(int family, int kind, int protocol) {
     if (family != AF_BLUETOOTH) return REAL(socket)(family, kind, protocol);
     int ends[2];

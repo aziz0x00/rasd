@@ -1,23 +1,11 @@
-//! Tells lines of a shell file that only set something up from those that may run something.
-//!
-//! Adding an alias, a prompt or a usual folder to `PATH` is ordinary. Everything that isn't
-//! surely of that kind counts as running something.
-
-/// Commands that an alias may give another name, with options.
 const PLAIN: &[&str] = &["ls", "eza", "lsd", "git", "grep", "vim", "nvim"];
-/// What `git` does that runs nothing of the caller's choice.
 const GIT: &[&str] = &["status", "log", "diff", "add", "commit", "push", "pull", "fetch", "checkout", "switch", "branch", "stash", "show"];
-/// Commands that passwords are typed into.
 const SENSITIVE: &[&str] = &["sudo", "su", "doas", "ssh", "scp", "sftp", "ssh-add", "passwd", "gpg", "git", "run0", "pkexec", "login"];
-/// Variables that only say how something looks or what is remembered.
 const LOOKS: &[&str] = &["HISTSIZE", "HISTFILESIZE", "HISTCONTROL", "HISTIGNORE", "SAVEHIST", "PS1", "LANG", "LC_ALL", "LC_CTYPE", "CLICOLOR"];
-/// Variables that name a program, which must be an ordinary one.
 const PROGRAMS: &[&str] = &["EDITOR", "VISUAL", "PAGER"];
 const ORDINARY: &[&str] = &["vi", "vim", "nvim", "nano", "emacs", "hx", "micro", "code", "less", "more", "most", "bat"];
-/// Folders of the home folder that programs are installed in.
 const BINS: &[&str] = &["bin", ".local/bin", ".cargo/bin", "go/bin", ".bun/bin", ".npm-global/bin"];
 
-/// The value of an assignment, without its quotes, if it is one word that runs nothing.
 fn value(text: &str) -> Option<&str> {
     let quote = text.chars().next().filter(|c| matches!(c, '"' | '\''));
     let inner = match quote {
@@ -44,23 +32,18 @@ fn alias(rest: &str) -> bool {
     let mut words = command.split_whitespace();
     let first = words.next().unwrap_or_default();
     let flag = |w: &str| w.starts_with('-') && !w.contains('=');
-    // Some options and arguments make a program run another, as `git -c` and `vim -S` do.
     let harmless = match first {
         "git" => words.next().is_none_or(|sub| GIT.contains(&sub) && words.all(|w| flag(w) && w != "--ext-diff")),
         "vim" | "nvim" => words.next().is_none(),
         _ => words.all(|w| w.starts_with('-')),
     };
-    // Under the name of a command that asks for a password, anything else is a trap.
     PLAIN.contains(&first) && harmless && (first == name || !SENSITIVE.contains(&name))
 }
 
-/// Whether a value that the shell shows or counts with could make it run something after all: a
-/// prompt turns `\044(` into `$(`, and newer shells run what is in `${ }`.
 fn expands_to_code(v: &str) -> bool {
     v.contains("${") || v.contains("$[") || v.split('\\').skip(1).any(|r| r.starts_with(|c: char| c.is_digit(8)))
 }
 
-/// Whether a line, without the spaces around it, surely runs nothing by itself.
 pub fn runs_nothing(line: &str) -> bool {
     if line.is_empty() || line.starts_with('#') {
         return true;

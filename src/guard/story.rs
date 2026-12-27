@@ -1,19 +1,11 @@
-//! Joins small signs from one program, and from those that it starts, over a few minutes: that it
-//! looked around, that it read keys, and that it talks to the internet. None of them says much,
-//! and together they are what an intruder or a thief of passwords does.
-
 use super::secrets::{Kind, file_name};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 
-/// Seconds after the last sign at which a program's story is forgotten.
 const FORGET: f64 = 600.0;
-/// Seconds within which looking around counts together.
 const AT_ONCE: f64 = 120.0;
-/// Different tools for looking around that are worth a word, and that no ordinary script uses.
 const MANY: usize = 8;
 
-/// Tools that tell about the computer, its users and what runs on it.
 const LOOKERS: &[&str] = &[
     "whoami", "id", "groups", "uname", "hostname", "hostnamectl", "ss", "netstat", "ip", "ifconfig", "arp", "route", "ps",
     "pgrep", "lsof", "getcap", "getfacl", "lsmod", "crontab", "last", "lastlog", "w", "who", "sudo", "findmnt", "lsblk",
@@ -24,45 +16,30 @@ pub fn is_looker(path: &str) -> bool {
     (path.starts_with("/usr/") || path.starts_with("/bin/")) && LOOKERS.contains(&file_name(path))
 }
 
-/// What is known about one program and those that it started.
 #[derive(Default)]
 struct Actor {
-    /// What it is called.
     name: String,
-    /// Whether it has no good reason to be here: it runs from an odd place, an installer started
-    /// it, or it came in over SSH.
     odd: bool,
-    /// What it read, and one of the files.
     read: BTreeMap<Kind, String>,
-    /// Whether one was read by something else than a tool that copies and searches files. A backup
-    /// reads keys too, and whoever runs one often fetches something soon after.
     used: bool,
-    /// When it last used each tool.
     looked: HashMap<String, f64>,
     talks: Option<SocketAddr>,
     last: f64,
 }
 
-/// A story that is worth telling.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Tale {
-    /// The same for the same program doing the same.
     pub key: String,
     pub text: String,
-    /// Whether it is told, or only noted.
     pub alert: bool,
-    /// Whether it is bad enough to pause the program: it used keys and talks to the internet.
     pub pause: bool,
 }
 
-/// A program, by the id of the process that the others come from.
 pub type Root = i32;
 
 #[derive(Default)]
 pub struct Stories {
     actors: HashMap<Root, Actor>,
-    /// When logs or the shell's history were last found emptied. Nobody can tell by whom, so it
-    /// weighs on whatever else is going on.
     pub wiped: Option<f64>,
 }
 
@@ -70,7 +47,6 @@ impl Stories {
     fn actor(&mut self, root: Root, name: &str, odd: bool, now: f64) -> &mut Actor {
         self.actors.retain(|_, a| now - a.last < FORGET);
         let actor = self.actors.entry(root).or_default();
-        // The id may have gone to another program.
         if actor.name != name && !actor.name.is_empty() {
             *actor = Actor::default();
         }
@@ -92,11 +68,9 @@ impl Stories {
         let actor = self.actor(root, name, odd, now);
         actor.looked.retain(|_, at| now - *at < AT_ONCE);
         actor.looked.insert(tool.to_string(), now);
-        // Only when the count gets there, or with what else is known.
         (actor.looked.len() >= MANY).then(|| self.tell(root, now)).flatten()
     }
 
-    /// Those that have a story and aren't known to talk to anyone.
     pub fn quiet_ones(&self) -> BTreeSet<Root> {
         self.actors.iter().filter(|(_, a)| a.talks.is_none() && (!a.read.is_empty() || a.looked.len() >= MANY)).map(|(r, _)| *r).collect()
     }
@@ -111,9 +85,7 @@ impl Stories {
         let mut tools: Vec<&str> = a.looked.iter().filter(|t| now - *t.1 < AT_ONCE).map(|t| t.0.as_str()).collect();
         tools.sort_unstable();
         let looked = tools.len() >= MANY;
-        // Looking around alone is what people and their tools do when something doesn't work.
         let alert = a.used && a.talks.is_some() || a.read.len() >= 2 || looked && (!a.read.is_empty() || a.odd);
-        // Weighs only where the rest isn't enough, and what comes after it is still news.
         let wiped = !alert && a.used && !a.read.is_empty() && self.wiped.is_some_and(|at| now - at < FORGET);
         let alert = alert || wiped;
         if !alert && !looked {
@@ -162,7 +134,6 @@ mod tests {
     #[test]
     fn joins_signs() {
         let mut s = Stories::default();
-        // One secret read, by itself.
         assert_eq!(s.read(5, "/home/a/x", false, Kind::Ssh, ".ssh/id_rsa", false, 0.0), None);
         assert_eq!(s.quiet_ones(), BTreeSet::from([5]));
         assert_eq!(s.talks(9, TO.parse().unwrap(), 1.0), None);
@@ -170,15 +141,11 @@ mod tests {
         assert!(tale.alert);
         assert_eq!(tale.text, "/home/a/x read SSH keys (.ssh/id_rsa) and talks to 9.9.9.9:443. If you didn't expect that, stop it and change what it read");
         assert!(s.quiet_ones().is_empty());
-        // Two kinds at once need no more.
         assert_eq!(s.read(6, "/usr/bin/cp", false, Kind::Ssh, "a", false, 3.0), None);
         assert!(s.read(6, "/usr/bin/cp", false, Kind::Browser, "b", false, 3.0).unwrap().alert);
-        // Another program with the same id starts anew.
         assert_eq!(s.read(6, "/usr/bin/tar", false, Kind::Cloud, "c", false, 4.0), None);
-        // What a backup copies, it may then send somewhere.
         assert_eq!(s.read(8, "/home/a/backup", false, Kind::Ssh, "a", true, 4.0), None);
         assert!(!s.talks(8, TO.parse().unwrap(), 4.0).is_some_and(|t| t.alert));
-        // Long ago is forgotten.
         assert_eq!(s.read(7, "x", false, Kind::Ssh, "a", false, 5.0), None);
         assert_eq!(s.read(7, "x", false, Kind::Cloud, "b", false, 5.0 + FORGET), None);
     }
@@ -191,12 +158,9 @@ mod tests {
             let tale = s.looked(5, "claude", false, tool, i as f64);
             assert!(tale.is_none_or(|t| !t.alert));
         }
-        // An installer's script that does the same is told of, at the eighth tool.
         let told: Vec<bool> = tools.iter().map(|t| s.looked(6, "x.sh", true, t, 20.0).is_some_and(|t| t.alert)).collect();
         assert_eq!(told, [false, false, false, false, false, false, false, true, true]);
-        // So is one that also read a key.
         assert!(s.read(5, "claude", false, Kind::Ssh, "a", false, 30.0).unwrap().alert);
-        // Spread over an hour it is nothing.
         let slow = tools.iter().enumerate().any(|(i, t)| s.looked(8, "y", true, t, 1000.0 + 60.0 * i as f64).is_some());
         assert!(!slow);
     }

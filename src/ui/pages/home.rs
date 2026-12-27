@@ -1,5 +1,3 @@
-//! The first page: how the computer is doing right now, and which apps are behind it.
-
 use super::*;
 use crate::disks::Space;
 use crate::sensors::State;
@@ -9,31 +7,18 @@ use crate::ui::data::{DAY, HOUR, TRAIL, Task, hour_of, midnight, share};
 use crate::ui::{Level, Meter};
 use crate::units::part;
 
-/// Lower windows only have the list of apps.
 pub const LOW: i32 = 20;
-/// From this height on, the parts of a bar are named below it.
 const SPLIT: i32 = 30;
-/// A graph of disk or network use always reaches at least this many bytes per second, so that next
-/// to nothing doesn't look like a lot.
 const LEAST: f64 = 1048576.0;
-/// The least width of the list of apps next to something else.
 const APPS: i32 = 57;
-/// Columns before the first hour of the week.
 const LABEL: i32 = 4;
-/// Columns on the left and right in the card of the selected app.
 const PAD: i32 = 2;
-/// Columns of the cores.
 const CORES: i32 = 24;
 
-/// Where things are on the page, which depends on the size of the window.
 struct Plan {
-    /// Rows of the graphs, if there are two, with their heading and the parts below.
     graphs: i32,
-    /// Whether the rest of the computer is next to the graphs, and not below them.
     beside: bool,
-    /// Rows above the apps, with the empty one between.
     top: i32,
-    /// Columns for each hour of the selected app's week, or none without room for it.
     week: i32,
 }
 
@@ -61,17 +46,13 @@ fn plan(ui: &Ui) -> Plan {
         let kinds = rows.iter().filter(|m| split && !kinds(ui, **m).is_empty()).count() as i32;
         (0, false, (rows.len() as i32 + kinds).max(6) + 2)
     };
-    // A heading, seven days and the hours.
     Plan { graphs, beside, top, week: if h - top >= 10 { week } else { 0 } }
 }
 
-/// The rows without a graph. Memory is one of them while another one has its place, so that it can
-/// always be seen.
 fn others(ui: &Ui) -> Vec<Meter> {
     ui.meters().split_off(if matches!(ui.meter, Meter::Cpu | Meter::Memory) { 2 } else { 1 })
 }
 
-/// Whether there is room for the week of the selected app.
 pub fn has_map(ui: &Ui) -> bool {
     plan(ui).week > 0
 }
@@ -81,7 +62,6 @@ pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
     let plan = plan(ui);
     if plan.graphs > 0 {
         let rows = others(ui);
-        // The first graph stays, and the second follows the choice.
         let second = if ui.meter == Meter::Cpu { Meter::Memory } else { ui.meter };
         let top = Area { end: a.y + plan.graphs, ..a };
         let others = if plan.beside { (a.w * 3 / 10).clamp(34, 56) } else { 0 };
@@ -135,7 +115,6 @@ pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
     apps(ui, c, left.down(1), 0);
 }
 
-/// One of the graphs, with what the total is made of below it, and the cores next to the first.
 fn panel(ui: &Ui, c: &mut Canvas, a: Area, m: Meter) {
     let t = ui.theme;
     if ui.focus == 1 && ui.meter == m {
@@ -157,8 +136,6 @@ fn panel(ui: &Ui, c: &mut Canvas, a: Area, m: Meter) {
     c.hit(a.x, a.y, a.w, a.tall(), Act::Meter(m));
 }
 
-/// What else the sensors tell: a name, a value, a share of what is possible, and
-/// the color of the value. What this computer doesn't tell is left out.
 fn facts(ui: &Ui) -> Vec<(&'static str, String, Option<f64>, Rgb)> {
     let (t, m) = (ui.theme, &ui.live.machine);
     let mut all = Vec::new();
@@ -210,7 +187,6 @@ fn color(ui: &Ui, level: Level) -> Option<Rgb> {
     }
 }
 
-/// `/`, or the last part of a longer place.
 fn short_place(s: &Space) -> &str {
     match s.place.rsplit('/').next() {
         Some("") | None => "/",
@@ -233,18 +209,15 @@ fn name(ui: &Ui, m: Meter) -> String {
     }
 }
 
-/// Both directions together, per second.
 fn both(secs: u32, sys: &[u64; SYS_COLS], m: Meter) -> f64 {
     let (a, b) = if m == Meter::Disk { (READ, WRITE) } else { (NET_RX, NET_TX) };
     (sys[a] + sys[b]) as f64 / secs.max(1) as f64
 }
 
-/// The most in one second of the last minutes.
 fn peak(ui: &Ui, m: Meter) -> f64 {
     highest(ui.live.trail.iter().map(|(_, secs, sys)| both(*secs, sys, m)))
 }
 
-/// Which of the numbers of an app a row is about.
 fn metric(m: Meter) -> usize {
     match m {
         Meter::Cpu => 0,
@@ -254,17 +227,14 @@ fn metric(m: Meter) -> usize {
     }
 }
 
-/// When a row is close to what there is of it.
 fn limit(m: Meter) -> (f64, f64) {
     match m {
         Meter::Memory | Meter::Swap => MEM_HIGH,
         Meter::Space(_) => DISK_HIGH,
-        // Being busy is what a processor is for, and nobody knows the most of the others.
         Meter::Cpu | Meter::Disk | Meter::Network => (f64::MAX, f64::INFINITY),
     }
 }
 
-/// How full a row is now, from 0 to 1.
 fn full(ui: &Ui, m: Meter) -> f64 {
     let machine = &ui.live.machine;
     let of = |v: u64, all: u64| v as f64 / all.max(1) as f64;
@@ -277,8 +247,6 @@ fn full(ui: &Ui, m: Meter) -> f64 {
     }
 }
 
-/// What a row is made of: names, shares of the whole, and colors. What can be given back at once is
-/// paler. Yellow and red are left out, as they mean trouble.
 fn kinds(ui: &Ui, m: Meter) -> Vec<(&'static str, f64, Rgb)> {
     let (t, machine) = (ui.theme, &ui.live.machine);
     let own = tint(ui, metric(m));
@@ -306,7 +274,6 @@ fn kinds(ui: &Ui, m: Meter) -> Vec<(&'static str, f64, Rgb)> {
     }
 }
 
-/// The parts of a bar with their percentages. Without room for all, the smallest are left out.
 fn legend(c: &mut Canvas, x: i32, y: i32, w: i32, kinds: &[(&str, f64, Rgb)]) {
     let mut all: Vec<(&str, String, f64, Rgb)> = kinds
         .iter()
@@ -324,7 +291,6 @@ fn legend(c: &mut Canvas, x: i32, y: i32, w: i32, kinds: &[(&str, f64, Rgb)]) {
     }
 }
 
-/// How many of the cores are in use, and the same in percent.
 fn in_use(ui: &Ui, v: f64) -> String {
     format!("{:.1}/{:.0}   {}", v / 100.0 * ui.cpus(), ui.cpus(), whole(v))
 }
@@ -399,7 +365,6 @@ fn meters(ui: &Ui, c: &mut Canvas, a: Area, rows: &[Meter], split: bool) {
     }
 }
 
-/// A row over the last five minutes, or a day for storage, with a heading `over` columns wide.
 fn graph(ui: &Ui, c: &mut Canvas, a: Area, over: i32, m: Meter, heat: Option<f64>) {
     let t = ui.theme;
     let machine = &ui.live.machine;
@@ -412,11 +377,9 @@ fn graph(ui: &Ui, c: &mut Canvas, a: Area, over: i32, m: Meter, heat: Option<f64
         _ => peak(ui, m).max(LEAST),
     };
     let mut sums = vec![(0.0, 0.0f64); a.w as usize];
-    // Each column stands for a fixed piece of time, so that the shape moves along without changing.
     let mut add = |ago: f64, secs: f64, v: f64| {
         let column = a.w as f64 - 1.0 - ago;
         if let Some(s) = sums.get_mut(column as usize).filter(|_| column >= 0.0) {
-            // An average would hide the peak that the graph is scaled to.
             *s = if moving { (f64::max(s.0, v), 1.0) } else { (s.0 + v * secs, s.1 + secs) };
         }
     };
@@ -427,7 +390,6 @@ fn graph(ui: &Ui, c: &mut Canvas, a: Area, over: i32, m: Meter, heat: Option<f64
         let mut shares: Vec<(i64, f64)> =
             ui.room.1.iter().filter(|r| r.1.place == place).map(|r| (r.0, r.1.share())).collect();
         shares.extend(ui.live.spaces.get(i).map(|s| (ui.clock, s.share())));
-        // It is noted every ten minutes, and stays the same in between as far as anyone knows.
         for pair in shares.windows(2).filter(|p| p[1].0 - p[0].0 <= HOUR) {
             for at in column(pair[0].0).floor() as i64..column(pair[1].0).floor() as i64 {
                 add(now - at as f64, 1.0, pair[0].1);
@@ -438,7 +400,6 @@ fn graph(ui: &Ui, c: &mut Canvas, a: Area, over: i32, m: Meter, heat: Option<f64
         let column = |ts: i64| (ts as f64 * a.w as f64 / TRAIL as f64).floor();
         let now = ui.live.trail.back().map_or(0, |r| r.0 + r.1 as i64 - 1);
         let mut second = |ts: i64, secs: u32, v: f64| {
-            // A look that came late covers all the seconds since the one before it.
             (0..(secs as i64).min(TRAIL as i64)).for_each(|s| add(column(now) - column(ts + s), 1.0, v));
         };
         if m == Meter::Swap {
@@ -493,15 +454,12 @@ fn graph(ui: &Ui, c: &mut Canvas, a: Area, over: i32, m: Meter, heat: Option<f64
     }, |p| t.rise(color, p));
 }
 
-/// How busy each processor thread is.
 fn cores(ui: &Ui, c: &mut Canvas, a: Area) {
     let t = ui.theme;
     let machine = &ui.live.machine;
     let n = machine.cores.len();
     let stuck = |core: u32| ui.live.stuck.iter().any(|s| s.0 == core);
-    // As tall as the graph, with the rest for the text.
     let tall = a.tall() - 2;
-    // Up to 12 with gaps, then in groups of four, and beyond 32 each bar is the busiest of a few.
     let per = n.div_ceil(32).max(1);
     let bars: Vec<(f64, bool)> = machine
         .cores
@@ -528,7 +486,6 @@ fn cores(ui: &Ui, c: &mut Canvas, a: Area) {
     }
 }
 
-/// What each app in the list used over the last day.
 fn day(ui: &Ui, c: &mut Canvas, a: Area, each: i32) {
     let t = ui.theme;
     let k = if ui.sort == BY_SWAP { 1 } else { ui.sort };
@@ -537,7 +494,6 @@ fn day(ui: &Ui, c: &mut Canvas, a: Area, each: i32) {
     let place = |i: usize| a.x + i as i32 * each;
     let mut free = a.x;
     for (i, ts) in hours.iter().enumerate() {
-        // A few time zones are off by half an hour.
         let hour = time::local(*ts + HOUR / 2).hour;
         if (hour % 6 == 0 || i == 0 && hour % 6 < 4) && place(i) >= free && place(i) + 5 < a.x + a.w - 4 {
             free = c.put(place(i), a.y + 1, &format!("{hour:02}:00"), t.dim) + 1;
@@ -567,7 +523,6 @@ fn day(ui: &Ui, c: &mut Canvas, a: Area, each: i32) {
     }
     c.section(a.x, a.y, a.w, &format!("{} by app", ["CPU", "Memory", "Disk", "Network"][k]), "24 h");
     edges(c, a.down(2), ui.list.len(), from, ui.cursor);
-    // Between two times that were recorded, the computer was asleep or off.
     let mut i = known.iter().position(|k| *k).unwrap_or(24);
     while let Some(start) = (i..24).find(|i| !known[*i]) {
         let Some(end) = (start..24).find(|i| known[*i]) else { break };
@@ -579,22 +534,17 @@ fn day(ui: &Ui, c: &mut Canvas, a: Area, each: i32) {
     }
 }
 
-/// The selected app: each hour of its last seven days, its processes, and who it talked to.
 fn card(ui: &Ui, c: &mut Canvas, mut a: Area, each: i32) {
     let t = ui.theme;
-    // One block, set apart by a shade of the terminal's own background.
     let back = t.band;
-    // A filter that leaves no app leaves nothing to show about one.
     let Some(app) = ui.selected.as_ref().filter(|_| !ui.list.is_empty()) else { return };
     c.wipe(a.x, a.y, a.w, a.tall(), back);
-    // Without much height, the hours need the empty rows.
     let gap = (a.tall() >= 13) as i32;
     a = Area { x: a.x + PAD, y: a.y + gap, w: a.w - 2 * PAD, end: a.end - gap };
     let k = if ui.sort == BY_SWAP { 1 } else { ui.sort };
     let what = ["CPU", "memory", "disk", "network"][k];
     let now = hour_of(ui.clock);
     let days: Vec<i64> = (-6..=0).map(|d| midnight(now, d)).collect();
-    // Days are not always 24 hours long, so each hour is asked where it belongs.
     let hours: Vec<(i64, i32, i32, Option<f64>)> = (0..)
         .map(|i| days[0] + i * HOUR)
         .take_while(|ts| *ts <= now)
@@ -640,12 +590,10 @@ fn card(ui: &Ui, c: &mut Canvas, mut a: Area, each: i32) {
     }
     a = a.down(9);
     let mut tasks: Vec<&Task> = ui.live.tasks.iter().filter(|t| t.app == *app).collect();
-    // As shown, so that next to nothing doesn't come before a lot of memory.
     let cpu = |t: &Task| if k == 1 { 0.0 } else { (t.cpu * 10.0).round() };
     tasks.sort_by(|a, b| cpu(b).total_cmp(&cpu(a)).then(b.mem.total_cmp(&a.mem)));
     let empty = Vec::new();
     let peers = ui.history.talks.by_app.get(app).unwrap_or(&empty);
-    // Both get their half, and what the other one doesn't need.
     let (rows, talks) = (tasks.len().max(1) as i32, peers.len() as i32);
     let room = a.tall() - 1 - 2 * (talks > 0) as i32;
     if room < 1 + (talks > 0) as i32 {

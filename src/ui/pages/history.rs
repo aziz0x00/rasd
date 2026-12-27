@@ -1,11 +1,8 @@
-//! The past: a chart of a day, a week or more, and which apps were behind it.
-
 use super::*;
 use crate::time;
 use crate::ui::data::{DAY, HOUR, Usage, Uses, hour_of, midnight};
 use crate::ui::{ALL, MONTH, WEEK, YEAR};
 
-/// The time being looked at, for the top of the screen.
 pub fn title(ui: &Ui) -> String {
     let in_app = ui.app().is_some();
     if ui.process().is_some() || ui.page() != Some(View::History) && !(in_app && ui.past.is_some()) {
@@ -76,25 +73,20 @@ pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
     }
 }
 
-/// Behind the squares of the whole computer. Without small apps next to large ones, an even scale
-/// tells busy days apart better.
 fn plain(ui: &Ui, k: usize, v: f64, high: f64) -> Rgb {
     warmth(ui, k, v * v / high.max(1e-9), high)
 }
 
-/// The value of one bar or square.
 fn value(u: Option<Uses>, k: usize) -> Option<f64> {
     u.map(|u| u[k]).filter(|v| !v.is_nan())
 }
 
-/// Bars for the hours of a day, the days of a month, or months. Returns the rows used.
 fn bars(ui: &Ui, c: &mut Canvas, a: Area, k: usize) -> i32 {
     let t = ui.theme;
     let s = ui.stretch();
     let ends = s.marks.iter().skip(1).copied().chain([s.to]);
     let mut all: Vec<(i64, i64)> = s.marks.iter().copied().zip(ends).collect();
     let label = 7;
-    // Many years of months are more than fit, and the last ones matter most.
     all.drain(..all.len().saturating_sub((a.w - label) as usize));
     let n = all.len().max(1) as i32;
     let each = ((a.w - label) / n).clamp(1, 8);
@@ -103,7 +95,6 @@ fn bars(ui: &Ui, c: &mut Canvas, a: Area, k: usize) -> i32 {
     let most = highest(values.iter().flatten().copied());
     let top = match k {
         0 if most > 50.0 => 100.0,
-        // Most days are quiet, and would look all the same next to 100%.
         0 => [5.0, 10.0, 20.0, 50.0].into_iter().find(|v| *v >= most).unwrap_or(100.0),
         1 => ui.live.machine.mem_total.max(1) as f64,
         _ => most.max(1.0),
@@ -135,14 +126,12 @@ fn bars(ui: &Ui, c: &mut Canvas, a: Area, k: usize) -> i32 {
             _ if date.month == 1 || i == 0 => (date.year.to_string(), true),
             _ => (when::month(date.month).into(), date.month % 3 == 1),
         };
-        // Without room for all names, those that divide the time evenly stay.
         let fits = each >= if ui.range == ALL { 5 } else { 3 };
         if on || (fits || whole) && x >= free {
             let color = if on { t.past } else { t.dim };
             free = 1 + if on { c.bold(x, a.y + tall, &text, color) } else { c.put(x, a.y + tall, &text, color) };
         }
         if *from <= ui.clock {
-            // In a long bar, the hour of the day stays the same.
             let ts = if ui.range == DAYS { *from } else { from + (time::local(ui.at()).hour * HOUR).min(to - from - HOUR) };
             c.hit(x, a.y, each, tall + 1, Act::At(if on { ui.at() } else { ts }));
         }
@@ -150,7 +139,6 @@ fn bars(ui: &Ui, c: &mut Canvas, a: Area, k: usize) -> i32 {
     tall + 1
 }
 
-/// Seven days down, and the hours across.
 fn week(ui: &Ui, c: &mut Canvas, a: Area, k: usize) -> i32 {
     let t = ui.theme;
     let s = ui.stretch();
@@ -183,7 +171,6 @@ fn week(ui: &Ui, c: &mut Canvas, a: Area, k: usize) -> i32 {
     7 * tall + 1
 }
 
-/// A calendar, with a week in each column.
 fn year(ui: &Ui, c: &mut Canvas, a: Area, k: usize) -> i32 {
     let t = ui.theme;
     let s = ui.stretch();
@@ -200,7 +187,6 @@ fn year(ui: &Ui, c: &mut Canvas, a: Area, k: usize) -> i32 {
     let end = |d: usize| days.get(d + 1).copied().unwrap_or(s.to);
     let values: Vec<Option<f64>> =
         days.iter().enumerate().map(|(d, ts)| value(ui.history.over(*ts, end(d)), k)).collect();
-    // One day that stands out must not make all others look the same.
     let mut sorted: Vec<f64> = values.iter().flatten().copied().collect();
     sorted.sort_by(f64::total_cmp);
     let high = sorted.get((sorted.len() as f64 * 0.97) as usize).copied().unwrap_or(0.0);
@@ -228,12 +214,10 @@ fn year(ui: &Ui, c: &mut Canvas, a: Area, k: usize) -> i32 {
     8
 }
 
-/// When each app in the list was used, over the time that is shown.
 fn parts(ui: &Ui, c: &mut Canvas, a: Area, k: usize) {
     let t = ui.theme;
     let usage = ui.usage();
     let n = usage.time.marks.len().max(1) as i32;
-    // Parts of the same width where they fit, and a week in days.
     let w = if ui.range == WEEK { a.w / 7 * 7 } else if n <= a.w { a.w / n * n } else { a.w };
     let place = |i: i32| a.x + i * w / n;
     let mut free = a.x;
@@ -265,7 +249,6 @@ fn parts(ui: &Ui, c: &mut Canvas, a: Area, k: usize) {
             c.hit(x, y, (end - x).max(1), 1, Act::Moment(app.clone(), *ts));
         }
         if ui.range == WEEK {
-            // A gap between the days.
             for day in 1..7 {
                 c.fill(place(day * 24) - 1, y, 1, 1, t.back);
             }
@@ -274,7 +257,6 @@ fn parts(ui: &Ui, c: &mut Canvas, a: Area, k: usize) {
     edges(c, a.down(1), ui.list.len(), from, ui.cursor);
 }
 
-/// What an app used in each part of the time. Memory counts only while it ran.
 fn over_time(usage: &Usage, app: &App, k: usize) -> Vec<Option<f64>> {
     let u = usage.apps.get(app);
     let secs = |s: &[f64; 2]| if k == NET { s[1] } else { s[0] };

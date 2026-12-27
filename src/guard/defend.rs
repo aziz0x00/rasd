@@ -1,10 +1,3 @@
-//! What an agent may do about an attack, which is to hold it, never to end or delete anything: it
-//! can freeze the process behind one of its alerts, and set aside a file that is new and starts by
-//! itself, or a program in an odd place. Both can be undone, and only by the person.
-//!
-//! The agent may be fooled, so what it names is checked here against what the alerts say. It is done
-//! only where the person said so in setup, and otherwise written down.
-
 use super::{Finding, ask, numbered, pause, plain, programs, startup};
 use crate::{agent, time};
 use std::ffi::CString;
@@ -13,28 +6,19 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
-/// The line in root's settings that lets the agent act, and not only say what it would do.
 pub const SWITCH: &str = "may-defend";
-/// Actions in one answer.
 const AT_ONCE: usize = 3;
-/// Where files are set aside, each with a note of where it was.
 const ASIDE: &str = "aside";
-/// Among what the guard keeps: the new startup files that it told of, and what they start.
 const NEW: &str = "new-files";
-/// And the files that were put back, which aren't moved again.
 const PUT_BACK: &str = "put-back";
 const LINES: usize = 300;
-/// Programs that a person works in, or that are in the middle of something. Frozen, they would take
-/// the work with them, also where they were only started by the process of an alert.
 const APPS: &[&str] = &[
     "tmux", "tmux: server", "screen", "zellij", "kitty", "alacritty", "foot", "ghostty", "wezterm-gui", "konsole",
     "gnome-terminal-server", "xterm", "st", "nvim", "vim", "vi", "emacs", "helix", "hx", "code", "codium", "cursor", "zed",
     "claude", "codex", "opencode", "pi", "crush", "ssh", "scp", "rsync", "firefox", "firefox-bin", "chromium", "chrome",
     "brave", "zen", "zen-bin", "idea", "pycharm", "clion",
 ];
-/// A shell is what somebody works in too, but attacks run shells, so only the alert's own process counts.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "fish", "dash", "nu", "ksh", "login", "su", "sudo", "doas"];
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -42,7 +26,6 @@ pub enum Action {
     Aside(PathBuf),
 }
 
-/// The actions in an answer, on the alerts in `numbers` only.
 pub fn actions(answer: &str, numbers: &[u64]) -> Vec<Action> {
     let mut all = Vec::new();
     for line in answer.lines() {
@@ -60,15 +43,12 @@ pub fn actions(answer: &str, numbers: &[u64]) -> Vec<Action> {
     all
 }
 
-/// Whether the person lets the agent act.
 pub fn may() -> bool {
     agent::read_settings().lines().any(|l| l.trim() == SWITCH)
 }
 
-/// Does one, if it is allowed, and says in a sentence what came of it.
 pub fn act(dir: &Path, numbers: &[u64], action: &Action, may: bool) -> String {
     let said = done(dir, numbers, action, may);
-    // Told at once, whatever becomes of the agent's run.
     if acted(&said) {
         let check = "Agent".to_string();
         let _ = super::log::add_pause(dir, &Finding { ts: time::now(), check, text: said.clone() });
@@ -77,25 +57,15 @@ pub fn act(dir: &Path, numbers: &[u64], action: &Action, may: bool) -> String {
     said
 }
 
-/// Whether a sentence of [`act`] says that something was done.
 pub fn acted(said: &str) -> bool {
     said.starts_with("Froze ") || said.starts_with("Set aside ")
 }
 
-/// Says on the desktop what was done, with how to undo it.
 fn tell(said: &str) {
     if cfg!(test) {
         return;
     }
-    let child = Command::new("notify-send")
-        .args(["-a", "Rasd", "-u", "critical", "--", "Rasd: your agent acted", said])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    if let Ok(mut child) = child {
-        let _ = std::thread::Builder::new().spawn(move || child.wait());
-    }
+    crate::tell::notify(&["-a", "Rasd", "-u", "critical", "--", "Rasd: your agent acted", said]);
 }
 
 fn done(dir: &Path, numbers: &[u64], action: &Action, may: bool) -> String {
@@ -116,9 +86,7 @@ fn freeze(dir: &Path, alerts: &[(u64, Finding)], n: u64, may: bool) -> Result<St
         return Err("it has ended".into());
     }
     let path = cause.path.clone().unwrap_or_default();
-    // An update takes the file of a running program away, which makes nothing odd of it.
     let usual = |path: &str| programs::oddity(path.strip_suffix(" (deleted)").unwrap_or(path)).is_none();
-    // A name alone isn't enough, as malware may borrow it.
     let worked_in = |names: &[&str], path: &str, among: &[&str]| usual(path) && names.iter().any(|name| among.contains(name));
     let file = |path: &str| path.strip_suffix(" (deleted)").unwrap_or(path).rsplit('/').next().unwrap_or_default().to_string();
     if worked_in(&[&cause.name, &file(&path)], &path, SHELLS) {
@@ -139,7 +107,6 @@ fn freeze(dir: &Path, alerts: &[(u64, Finding)], n: u64, may: bool) -> Result<St
     Ok(format!("Froze (rasd alerts continue {} lets it go on) {}", held.id, plain(&what)))
 }
 
-/// The lines of a list that the guard keeps, such as `ts\tpath`.
 fn lines(dir: &Path, name: &str) -> Vec<(String, String, String)> {
     let text = fs::read_to_string(dir.join(name)).unwrap_or_default();
     let split = |l: &str| l.split_once('\t').and_then(|(a, l)| l.split_once('\t').map(|(b, c)| (a.into(), b.into(), c.into())));
@@ -147,7 +114,6 @@ fn lines(dir: &Path, name: &str) -> Vec<(String, String, String)> {
 }
 
 fn add_line(dir: &Path, name: &str, kind: &str, path: &str) {
-    // Such a name can't be kept, and so it is never moved.
     if path.contains(['\n', '\t']) {
         return;
     }
@@ -158,7 +124,6 @@ fn add_line(dir: &Path, name: &str, kind: &str, path: &str) {
     let _ = super::write_private(&dir.join(name), &kept);
 }
 
-/// Notes a new startup file as it is told of. `guard` is the folder of the guard's records.
 pub(crate) fn note_new(guard: &Path, path: &Path, starts: Option<&str>) {
     if let Some(path) = path.to_str() {
         add_line(guard, NEW, "new", path);
@@ -168,8 +133,6 @@ pub(crate) fn note_new(guard: &Path, path: &Path, starts: Option<&str>) {
     }
 }
 
-/// Whether one of the alerts is about this file: that it is new, or that it is their program or what
-/// their new file starts.
 fn about(dir: &Path, alerts: &[(u64, Finding)], path: &str) -> (bool, bool) {
     let causes = super::causes(dir);
     let noted = lines(&dir.join("guard"), NEW);
@@ -185,11 +148,9 @@ fn about(dir: &Path, alerts: &[(u64, Finding)], path: &str) -> (bool, bool) {
 fn aside(dir: &Path, alerts: &[(u64, Finding)], path: &Path, may: bool) -> Result<String, String> {
     let text = path.to_str().ok_or("its name can't be read")?;
     let meta = fs::symlink_metadata(path).map_err(|_| "it isn't there")?;
-    // SAFETY: this can't fail.
     if meta.uid() != unsafe { libc::getuid() } || !(meta.is_file() || meta.is_symlink()) {
         return Err("it isn't a file of yours".into());
     }
-    // Or a link in a folder above could make it another file.
     let parent = path.parent().ok_or("it is no file")?;
     if fs::canonicalize(parent).ok().as_deref() != Some(parent) || path.starts_with(dir) || text.contains(['\n', '\t']) {
         return Err("Rasd can't move that".into());
@@ -198,7 +159,6 @@ fn aside(dir: &Path, alerts: &[(u64, Finding)], path: &Path, may: bool) -> Resul
         return Err("you put it back before".into());
     }
     let (new, program) = about(dir, alerts, text);
-    // A program in an odd place can be run, unlike settings and keys.
     let odd = program && meta.is_file() && meta.mode() & 0o111 != 0 && programs::oddity(text).is_some();
     if !(new || odd) {
         return Err("only a new file that starts by itself, or a program in an odd place, that an alert is about".into());
@@ -210,7 +170,6 @@ fn aside(dir: &Path, alerts: &[(u64, Finding)], path: &Path, may: bool) -> Resul
     let folder = dir.join("guard").join(ASIDE);
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let id = format!("a{}", (1..).find(|i| !folder.join(format!("a{i}.note")).exists()).unwrap_or(0));
-    // The note first, so that nothing is moved that nobody knows of.
     let note = folder.join(format!("{id}.note"));
     super::write_private(&note, &format!("{text}\n{}\n", time::now())).map_err(|e| e.to_string())?;
     if let Err(e) = moving(path, &folder.join(&id)) {
@@ -220,8 +179,6 @@ fn aside(dir: &Path, alerts: &[(u64, Finding)], path: &Path, may: bool) -> Resul
     Ok(format!("Set aside (rasd alerts restore {id} puts it back) {name}"))
 }
 
-/// Moves a file or a link, never onto another, and leaves it where it was if that fails. Renaming
-/// doesn't reach across file systems, as from /tmp, so there it is copied first.
 fn moving(from: &Path, to: &Path) -> io::Result<()> {
     match rename_new(from, to) {
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
@@ -244,20 +201,17 @@ fn moving(from: &Path, to: &Path) -> io::Result<()> {
 fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     let text = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(|_| io::Error::other("a name with a zero byte"));
     let (from, to) = (text(from)?, text(to)?);
-    // SAFETY: both are strings that end with a zero, and live through the call.
     match unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) } {
         0 => Ok(()),
         _ => Err(io::Error::last_os_error()),
     }
 }
 
-/// Puts a file back where it was. Only for the person.
 pub fn restore(dir: &Path, id: &str) -> Result<String, String> {
     let folder = dir.join("guard").join(ASIDE);
     let plain_id = id.strip_prefix('a').is_some_and(|n| n.parse::<u32>().is_ok());
     let note = plain_id.then(|| fs::read_to_string(folder.join(format!("{id}.note"))).ok()).flatten().ok_or("nothing was set aside under this name")?;
     let path = PathBuf::from(note.lines().next().unwrap_or_default());
-    // A temporary folder may be gone by now.
     path.parent().map_or(Ok(()), fs::create_dir_all).map_err(|e| e.to_string())?;
     moving(&folder.join(id), &path).map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => format!("something else is at {} now", path.display()),
@@ -278,11 +232,8 @@ mod tests {
         note(dir, &Finding { ts: time::now(), check: check.into(), text }).unwrap();
     }
 
-    /// Whatever a fooled agent names, only what the guard noted as new, or an odd program that such
-    /// a file starts, is moved, and it comes back as it was.
     #[test]
     fn a_fooled_agent_moves_only_what_the_alerts_are_about() {
-        // In a temporary folder whatever TMPDIR says, as that is what makes a program there odd.
         let dir = Path::new("/var/tmp").canonicalize().unwrap().join(format!("rasd-defend-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let (state, home) = (dir.join("state"), dir.join("home"));
@@ -297,7 +248,6 @@ mod tests {
         add(&state, startup::CHECK, format!("New service of yours: {}", unit.display()));
         note_new(&state.join("guard"), &unit, tool.to_str());
         note_new(&state.join("guard"), &link, None);
-        // Names that only stand in the text of an alert count for nothing.
         add(&state, startup::CHECK, format!("New service of yours: {}", spaced.display()));
         add(&state, "Devices", format!("New device as storage: {} (1234)", key.display()));
         note_new(&state.join("guard"), &spaced, None);
@@ -308,9 +258,7 @@ mod tests {
         assert!(act(&unit, false).starts_with("Would have") && unit.exists());
         assert!(act(&unit, true).contains("restore a1") && !unit.exists());
         assert!(act(&link, true).contains("restore a2") && fs::symlink_metadata(&link).is_err());
-        // In a temporary folder, which is odd, and started by the new unit.
         assert!(act(&tool, true).contains("restore a3") && !tool.exists());
-        // What is put back stays, and nothing is put over what is there now.
         fs::write(&unit, "another").unwrap();
         assert!(restore(&state, "a1").unwrap_err().contains("something else"));
         fs::remove_file(&unit).unwrap();
@@ -325,8 +273,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The process behind an alert is frozen with the switch and left without it, and a shell that
-    /// somebody works in is never frozen.
     #[test]
     fn freezes_the_process_of_an_alert_only() {
         let mut g = crate::guard::Guard::for_test("freeze");

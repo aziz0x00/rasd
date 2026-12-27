@@ -1,6 +1,3 @@
-//! What the graphics card, the power supply and the fans tell without being root. A computer that
-//! lacks one of them, or keeps it to root, says nothing about it.
-
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,22 +5,16 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
-/// Seconds after which to look again for programs that use the graphics card.
 const LOOK: f64 = 10.0;
 const POWER_EVERY: Duration = Duration::from_secs(5);
 
-/// The card and the number of a program that uses it, and the kind of engine.
 type Engine = (String, String);
 
-/// How busy the graphics card is.
 #[derive(Default)]
 pub struct Gpu {
-    /// Files in which the driver itself tells, in percent.
     told: Vec<PathBuf>,
-    /// Otherwise what the driver tells about each open card of each program.
     open: Vec<PathBuf>,
     looked: Option<f64>,
-    /// When that was read last, and for how many nanoseconds each engine had worked.
     before: Option<(f64, HashMap<Engine, u64>)>,
 }
 
@@ -34,7 +25,6 @@ impl Gpu {
         Gpu { told: told.collect(), ..Gpu::default() }
     }
 
-    /// From 0 to 1, for the busiest engine since the last look.
     pub fn look(&mut self, now: f64) -> Option<f64> {
         if !self.told.is_empty() {
             return self.told.iter().filter_map(|p| number(p)).max().map(|v| v as f64 / 100.0);
@@ -45,7 +35,6 @@ impl Gpu {
         let mut worked = HashMap::new();
         for path in &self.open {
             let Ok(text) = fs::read_to_string(path) else { continue };
-            // A card that is open several times tells the same each time.
             worked.extend(engines(&text));
         }
         if worked.is_empty() {
@@ -58,7 +47,6 @@ impl Gpu {
     }
 }
 
-/// The busiest kind of engine, over all programs. One that wasn't there before had no time yet.
 fn busiest(before: &HashMap<Engine, u64>, now: &HashMap<Engine, u64>, secs: f64) -> f64 {
     let mut kinds: HashMap<&str, u64> = HashMap::new();
     for (engine, ns) in now {
@@ -69,7 +57,6 @@ fn busiest(before: &HashMap<Engine, u64>, now: &HashMap<Engine, u64>, secs: f64)
     (most as f64 / 1e9 / secs.max(0.001)).min(1.0)
 }
 
-/// Where the kernel tells about each graphics card that a program has open.
 fn users() -> Vec<PathBuf> {
     let mut found = Vec::new();
     for process in fs::read_dir("/proc").into_iter().flatten().flatten() {
@@ -84,8 +71,6 @@ fn users() -> Vec<PathBuf> {
     found
 }
 
-/// For how long each engine worked for one program: its card and number, the kind of engine, and
-/// nanoseconds. With several engines of a kind, this is the share of all of them.
 fn engines(text: &str) -> Vec<(Engine, u64)> {
     let of = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':')).map(str::trim);
     let Some(id) = of("drm-client-id") else { return Vec::new() };
@@ -110,20 +95,14 @@ pub enum State {
     Plugged,
 }
 
-/// All batteries of the computer taken together.
 #[derive(Clone, Copy, Debug)]
 pub struct Battery {
-    /// From 0 to 1.
     pub level: f64,
     pub state: State,
-    /// What the computer draws from them, or what goes into them.
     pub watts: Option<f64>,
-    /// Until empty, or until charging stops.
     pub hours: Option<f64>,
 }
 
-/// Looks at the battery every few seconds, on a thread of its own: the firmware of some laptops
-/// takes a tenth of a second for each value.
 pub fn watch_battery() -> Receiver<Option<Battery>> {
     let (send, battery) = mpsc::channel();
     let _ = thread::Builder::new().name("battery".into()).spawn(move || {
@@ -138,7 +117,6 @@ pub fn watch_battery() -> Receiver<Option<Battery>> {
 struct Cell {
     state: State,
     level: f64,
-    /// Watt-hours in it, and when it is charged as far as it will be.
     stored: Option<(f64, f64)>,
     watts: f64,
 }
@@ -168,7 +146,6 @@ fn battery(supplies: &Path) -> Option<Battery> {
 fn cell(supply: &Path) -> Option<Cell> {
     let text = |file: &str| fs::read_to_string(supply.join(file)).map(|t| t.trim().to_string()).ok();
     let is = |file: &str, what: &str| text(file).is_some_and(|t| t == what);
-    // A mouse has a battery as well.
     if !is("type", "Battery") || is("scope", "Device") || is("present", "0") {
         return None;
     }
@@ -191,7 +168,6 @@ fn cell(supply: &Path) -> Option<Cell> {
     Some(Cell { state, level, stored, watts })
 }
 
-/// The files with the speed of each fan.
 pub fn fans() -> Vec<PathBuf> {
     let chips = fs::read_dir("/sys/class/hwmon").into_iter().flatten().flatten();
     let files = chips.flat_map(|c| fs::read_dir(c.path()).into_iter().flatten().flatten()).map(|f| f.path());
@@ -202,7 +178,6 @@ pub fn fans() -> Vec<PathBuf> {
     files.filter(is_fan).collect()
 }
 
-/// Turns per minute of the fastest one.
 pub fn fastest(fans: &[PathBuf]) -> Option<u64> {
     fans.iter().filter_map(|f| number(f)).max()
 }
@@ -220,7 +195,6 @@ mod tests {
         let read = |all: &[(u32, u64)]| -> HashMap<Engine, u64> { all.iter().flat_map(|a| engines(&info(a.0, a.1))).collect() };
         let before = read(&[(7, 1_000_000_000), (9, 0)]);
         assert_eq!(before[&("0000:00:02.0 7".to_string(), "video".to_string())], 40_000_000);
-        // The second time that a program has the same card open isn't counted again.
         let now = read(&[(7, 1_300_000_000), (7, 1_300_000_000), (9, 200_000_000), (11, 5_000_000_000)]);
         assert!((busiest(&before, &now, 1.0) - 0.5).abs() < 1e-9);
         assert_eq!(busiest(&before, &now, 0.1), 1.0);
@@ -257,7 +231,6 @@ mod tests {
         let b = battery(&dir).unwrap();
         assert_eq!((b.state, b.watts, b.hours), (State::Draining, Some(12.0), Some(28.0 / 12.0)));
 
-        // A second one that only tells its charge and current.
         set("BAT1", "type", "Battery\n");
         set("BAT1", "status", "Unknown\n");
         set("BAT1", "charge_now", "1000000\n");

@@ -1,9 +1,5 @@
-//! Reads single values out of JSON without keeping the rest. Comments and commas at the end, as
-//! editors allow in their settings, are fine. Broken text gives what could be read.
-
 const MAX_DEPTH: usize = 32;
 
-/// Calls `found` with the way to each value and the value. Steps into a list are its numbers.
 pub fn walk(text: &str, found: &mut dyn FnMut(&[String], &str)) {
     let mut r = Reader { s: text.as_bytes(), i: 0, way: Vec::new() };
     r.value(found);
@@ -35,7 +31,6 @@ impl Reader<'_> {
         self.i = (self.i + end.len()).min(self.s.len());
     }
 
-    /// Returns whether it makes sense to go on.
     fn value(&mut self, found: &mut dyn FnMut(&[String], &str)) -> bool {
         match self.peek() {
             open @ (b'{' | b'[') if self.way.len() < MAX_DEPTH => {

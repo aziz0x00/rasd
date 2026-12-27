@@ -20,10 +20,30 @@ Rust 1.88 or later and a C compiler. Build inside the clone, not in `/tmp`: a gu
 | `cargo test --lib --bins` | quick tests, no root |
 | `cargo clippy --all-targets` | one old warning in `src/audit/mod.rs` is known |
 | `sh tests/vm.sh` | what needs root, in a small virtual machine |
-| `sh contrib/release.sh && bench/run arch network` | all of the project's attack tests, in virtual machines: 30 minutes, 5 GB of free memory. Without names, on all six systems |
 
-**Act out attacks only in the virtual machines** of `bench/run` and `tests/vm.sh`. No real malware and no working exploits in this
-repository.
+## Test the guard
+
+**Act out attacks only in these virtual machines.** No real malware and no working exploits in this repository.
+
+```sh
+sh contrib/release.sh     # builds what the machines install
+bench/run arch            # attacks and ordinary use
+bench/run network         # attacks on a simulated network
+```
+
+- **Systems:** arch, debian, ubuntu, fedora, opensuse, alpine. `bench/run` alone takes all of them, and the network.
+- **Needs:** x86-64 Linux with KVM, QEMU, bsdtar, curl and OpenSSH, and the static C library to build (`glibc` on Arch, `libc6-dev` on
+  Debian, `glibc-static` on Fedora).
+- **Takes:** 5 GB of free memory, or 2.5 GB with `--one`. 5 GB of disk for Arch, 15 GB for all. About 20 minutes for Arch, 4 for the
+  network. The first run also downloads an image of about 550 MB and installs tools in it.
+- **Results:** in `target/bench`. `--report` shows them again, `--keep` leaves the machine on to look around.
+
+To add a case:
+
+1. **The attack,** in `bench/guest/attacks.sh`. It leaves only the trace, and the name ends with its
+   [ATT&CK](https://attack.mitre.org) technique: `try "<name> [T1053.003]" "<text the alert must match>" "<commands>"`
+2. **Ordinary use that looks like it,** in `bench/guest/ordinary.sh`: `use "<name>" "<commands>"`. It must raise no alert.
+3. Network attacks are tests in `tests/network.rs`.
 
 ## Where things are
 

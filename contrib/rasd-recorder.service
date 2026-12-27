@@ -1,4 +1,3 @@
-# Copy to ~/.config/systemd/user/, then: systemctl --user enable --now rasd-recorder
 [Unit]
 Description=Rasd history recorder
 

@@ -1,12 +1,7 @@
-//! The names of one address, in few lines: hosts with many sites behind an address have long lists.
-
 use crate::ui::canvas::{cut, len};
 
-/// Lines of names before the rest is only counted.
 const FEW: usize = 4;
 
-/// The domain that someone registered, as far as a name tells: its last two parts, or three under
-/// endings such as `co.uk`.
 fn site(name: &str) -> &str {
     let mut dots = name.rmatch_indices('.').map(|d| d.0);
     let (Some(end), Some(mut from)) = (dots.next(), dots.next()) else { return name };
@@ -18,12 +13,10 @@ fn site(name: &str) -> &str {
     &name[from + 1..]
 }
 
-/// Whether a part of a name was made up by a machine, as ids are.
 fn is_id(part: &str) -> bool {
     part.len() >= 16 && part.bytes().filter(u8::is_ascii_digit).count() >= 4
 }
 
-/// What stands before the site, with ids counted together instead of spelled out.
 fn parts(names: &[&str], site: &str) -> Vec<String> {
     let mut parts: Vec<(String, usize)> = Vec::new();
     for name in names {
@@ -43,7 +36,6 @@ fn parts(names: &[&str], site: &str) -> Vec<String> {
     parts.into_iter().map(|(p, n)| if n > 1 { format!("{n} {p}") } else { p }).collect()
 }
 
-/// As many as fit in `w` columns, and how many don't.
 fn joined(parts: &[String], w: i32) -> String {
     let all = parts.join(", ");
     if len(&all) <= w {
@@ -58,8 +50,6 @@ fn joined(parts: &[String], w: i32) -> String {
     cut(&all, w)
 }
 
-/// What to show of the names, latest first, in lines of a name and what belongs to it. With `all`,
-/// every name has a line of its own.
 pub fn rows(names: &[&str], all: bool, w: i32) -> Vec<(String, String)> {
     let mut sites: Vec<(&str, Vec<&str>)> = Vec::new();
     for name in names {

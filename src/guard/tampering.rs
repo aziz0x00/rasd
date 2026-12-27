@@ -1,6 +1,3 @@
-//! What an intruder does about the computer's own guard: empties the logs and the shell's history,
-//! and switches off protection.
-
 use super::{Guard, built};
 use crate::time;
 use crate::ways::firewall::{self, Access, Firewall};
@@ -11,12 +8,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 pub const CHECK: &str = "Tampering";
-/// A log or history that held less than this can be empty for no reason worth a word.
 const HELD: u64 = 200;
-/// Seconds within which a rotated copy next to an emptied log explains it.
 const ROTATED: i64 = 3600;
-/// Seconds that a firewall must let everything in before it counts as off, so that one that is
-/// being loaded anew doesn't.
 const OFF_FOR: f64 = 90.0;
 
 const LOGS: &[&str] = &[
@@ -24,7 +17,6 @@ const LOGS: &[&str] = &[
     "var/log/dpkg.log", "var/log/apt/history.log", "var/log/dnf.log",
 ];
 const HISTORIES: &[&str] = &[".bash_history", ".zsh_history", ".histfile", ".local/share/fish/fish_history"];
-/// Settings of the kernel that protect, where less is weaker.
 const PROTECTIONS: &[(&str, &str)] = &[
     ("kernel/randomize_va_space", "programs are no longer loaded at random addresses as before"),
     ("kernel/yama/ptrace_scope", "programs may look into each other's memory more freely"),
@@ -37,11 +29,8 @@ const PROTECTIONS: &[(&str, &str)] = &[
 pub struct Tampering {
     root: PathBuf,
     home: PathBuf,
-    /// Since when the firewall has let everything in.
     open_since: Option<f64>,
-    /// How long each log and history was at the last look. A new one can take its place at once.
     sizes: HashMap<PathBuf, u64>,
-    /// The numbers of the journal's files that were being written then.
     journals: HashSet<u64>,
 }
 
@@ -50,7 +39,6 @@ impl Tampering {
         Tampering { root: root.into(), home: home.into(), open_since: None, sizes: HashMap::new(), journals: HashSet::new() }
     }
 
-    /// Returns whether a log or a history was found emptied.
     pub fn look(&mut self, g: &mut Guard) -> bool {
         self.look_at_protections(g);
         let rules = Firewall::read();
@@ -91,7 +79,6 @@ impl Tampering {
         let mut traces: Vec<(PathBuf, &str, u64)> = logs
             .chain(histories)
             .map(|(path, what)| {
-                // One that leads nowhere keeps nothing.
                 let nowhere = fs::read_link(&path).is_ok_and(|to| to == Path::new("/dev/null"));
                 let size = if nowhere { 0 } else { fs::metadata(&path).map_or(0, |m| m.len()) };
                 (path, what, size)
@@ -104,7 +91,6 @@ impl Tampering {
         for (path, what, size) in traces {
             let key = format!("held {}", path.display());
             let held = g.log.memory.get("state", &key).is_some();
-            // An empty line is all that `echo >` leaves, and whoever writes it may have gone on.
             let before = self.sizes.insert(path.clone(), size).filter(|b| *b >= HELD);
             let gone = size <= 1 && held || before.is_some_and(|b| size < b / 4) || what == "journal" && journal_lost;
             if size >= HELD && !held {
@@ -121,8 +107,6 @@ impl Tampering {
         emptied
     }
 
-    /// Whether a file that the journal was writing is gone. When it begins another one, it keeps the
-    /// last under a new name, and only ever deletes those.
     fn lost_journal(&mut self, journal: &Path) -> bool {
         let files = || journal_files(journal).filter_map(|f| Some((f.metadata().ok()?.ino(), f.file_name())));
         let there: HashSet<u64> = files().map(|f| f.0).collect();
@@ -148,9 +132,7 @@ impl Tampering {
     }
 
     fn look_at_firewall(&mut self, g: &mut Guard, rules: Option<Firewall>, links: &[String], now: f64) {
-        // Without the rules or a network, nothing can be told.
         let Some(rules) = rules.filter(|_| !links.is_empty()) else { return };
-        // A port that nobody would open on purpose stands for all that isn't let in by name.
         let access = rules.access(true, 1, IpAddr::V4(Ipv4Addr::UNSPECIFIED), links);
         let was_on = g.log.memory.get("state", "firewall").is_some();
         match access {
@@ -171,15 +153,12 @@ impl Tampering {
     }
 }
 
-/// Network cards that are up. A tunnel is often let through as a whole, which says nothing about
-/// whether the firewall is on.
 fn wired_links() -> Vec<String> {
     let mut links = firewall::links();
     links.retain(|l| Path::new("/sys/class/net").join(l).join("device").exists());
     links
 }
 
-/// What the journal holds, in all its folders.
 fn journal_files(journal: &Path) -> impl Iterator<Item = fs::DirEntry> {
     let folders = fs::read_dir(journal).into_iter().flatten().flatten();
     folders.flat_map(|f| fs::read_dir(f.path()).into_iter().flatten().flatten())
@@ -190,12 +169,10 @@ fn journal_size(journal: &Path) -> u64 {
     journals.filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()
 }
 
-/// Whether a log was moved aside and begun anew, as logs are now and then.
 fn rotated(path: &Path) -> bool {
     let Some((folder, name)) = path.parent().zip(path.file_name().and_then(|n| n.to_str())) else { return false };
     let copy = |other: &str| other.strip_prefix(name).is_some_and(|rest| rest.starts_with(['.', '-']));
     let mut near = fs::read_dir(folder).into_iter().flatten().flatten();
-    // The time that the kernel gives for a change moves when a file is renamed.
     near.any(|e| {
         e.file_name().to_str().is_some_and(copy)
             && e.path().to_str().and_then(built::changed).is_some_and(|at| time::now() - at < ROTATED)
@@ -212,7 +189,6 @@ mod tests {
         let top = std::env::temp_dir().join(format!("rasd-tampering-files-{}", std::process::id()));
         let (root, home) = (top.join("root"), top.join("home"));
         let [log, other] = ["var/log/auth.log", "var/log/syslog"].map(|p| root.join(p));
-        // Not the one for random addresses: writing to a file of that name is noted wherever it lies.
         let scope = root.join("proc/sys/kernel/yama/ptrace_scope");
         let history = home.join(".bash_history");
         for f in [&log, &other, &scope, &history] {
@@ -227,7 +203,6 @@ mod tests {
         t.look_at_protections(&mut g);
 
         fs::write(&history, "\n").unwrap();
-        // Rotated, so no news.
         fs::rename(&other, root.join("var/log/syslog.1")).unwrap();
         fs::write(&other, "").unwrap();
         fs::remove_file(&log).unwrap();
@@ -241,13 +216,11 @@ mod tests {
         let found = g.found();
         assert!(found.len() == 1 && found[0].contains("ptrace_scope went from 2 to 0"), "{found:?}");
 
-        // Emptied, and written to again before the next look.
         fs::write(&history, "x".repeat(900)).unwrap();
         assert!(!t.look_at_traces(&mut g));
         fs::write(&history, "x".repeat(60)).unwrap();
         assert!(t.look_at_traces(&mut g) && !t.look_at_traces(&mut g));
 
-        // The journal keeps what it wrote under another name, unless somebody deletes it.
         let folder = root.join("var/log/journal/0");
         fs::create_dir_all(&folder).unwrap();
         let [active, kept] = ["system.journal", "system@1.journal"].map(|n| folder.join(n));

@@ -1,41 +1,27 @@
-//! The name in the corner comes alive for a second or two when Rasd opens, every few minutes after
-//! that, and when it is clicked, each time in another way. In between, nothing is drawn for it.
-
 use super::canvas::{Canvas, Cell};
 use super::theme::mix;
 use std::time::{Duration, Instant};
 
-/// Where the name is, and how many letters it has.
 const X: i32 = 2;
 const Y: i32 = 1;
 const LETTERS: i32 = 4;
 
-/// From one effect to the next.
 const PAUSE: Duration = Duration::from_secs(240);
 const FRAME: Duration = Duration::from_millis(33);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Effect {
-    /// A light passes from left to right.
     Sweep,
-    /// A small star crosses the name, growing a little. It comes half as often as the others.
     Stars,
-    /// Light opens from the middle.
     Ripple,
-    /// The letters hop one after another.
     Wave,
-    /// The whole name takes a color and gives it back.
     Breath,
-    /// One stroke runs under the first half of the name and over the second.
     Line,
-    /// The colors of the four resources drift through.
     Aurora,
 }
 
-/// The star as it grows.
 const STARS: [char; 5] = ['·', '·', '⋆', '⋆', '✦'];
 
-/// The order they play in. All but the star come twice.
 const EFFECTS: [Effect; 13] = {
     use Effect::*;
     [Sweep, Stars, Ripple, Wave, Breath, Line, Aurora, Sweep, Ripple, Wave, Breath, Line, Aurora]
@@ -54,7 +40,6 @@ impl Effect {
         }
     }
 
-    /// Draws the moment `p` of it, from 0 to 1. It starts and ends as the page has the name.
     fn draw(self, c: &mut Canvas, p: f64) {
         let t = c.t;
         let light = t.res[0];
@@ -72,7 +57,6 @@ impl Effect {
                 Effect::Ripple => mix(plain, light, bell(ease(p) * 4.5 - 1.5 - (i - 1.5).abs(), 1.3)),
                 Effect::Breath => mix(plain, light, ease(1.0 - (2.0 * p - 1.0).abs())),
                 Effect::Aurora => {
-                    // The four colors, one after another, pass along the name.
                     let along = (ease(p) * 8.0 - i).clamp(0.0, 7.0);
                     let stop = |n: usize| if n == 0 || n > t.res.len() { plain } else { t.res[n - 1] };
                     let n = along as usize;
@@ -85,8 +69,6 @@ impl Effect {
     }
 }
 
-/// One small star crosses from the first letter to the gap after the last one, and leaves a
-/// little light on the letters that fades at once.
 fn stars(c: &mut Canvas, p: f64) {
     let light = c.t.res[0];
     let head = p * 7.0 - 0.5;
@@ -101,7 +83,6 @@ fn stars(c: &mut Canvas, p: f64) {
     }
 }
 
-/// Each letter in turn lights up and hops into the empty row above.
 fn wave(c: &mut Canvas, p: f64) {
     let (light, w) = (c.t.res[0], c.w);
     for i in 0..LETTERS {
@@ -119,8 +100,6 @@ fn wave(c: &mut Canvas, p: f64) {
     }
 }
 
-/// One stroke runs from the left, under the first two letters and then over the other two, and
-/// fades. It is in the empty rows, against the letters, as few terminals can draw a line over one.
 fn line(c: &mut Canvas, p: f64) {
     let light = c.t.res[0];
     let head = ease(p / 0.7) * LETTERS as f64;
@@ -135,18 +114,15 @@ fn line(c: &mut Canvas, p: f64) {
     }
 }
 
-/// Slow at both ends.
 fn ease(p: f64) -> f64 {
     let p = p.clamp(0.0, 1.0);
     p * p * (3.0 - 2.0 * p)
 }
 
-/// 1 at 0, falling smoothly to nothing at `reach` on both sides.
 fn bell(x: f64, reach: f64) -> f64 {
     ease(1.0 - x.abs() / reach)
 }
 
-/// Which effect is next, and when.
 pub struct Brand {
     next: usize,
     due: Instant,
@@ -154,23 +130,18 @@ pub struct Brand {
 }
 
 impl Brand {
-    /// The first one, which `seed` picks, plays right away.
     pub fn new(now: Instant, seed: u64) -> Self {
         Brand { next: (seed % EFFECTS.len() as u64) as usize, due: now, from: None }
     }
 
-    /// Plays the next effect now, unless one is playing already.
     pub fn play(&mut self, now: Instant) {
         if self.from.is_none() {
             (self.from, self.due) = (Some(now), now + PAUSE);
         }
     }
 
-    /// Draws the effect over a page, if it is time for one and `on`. Returns how long until the
-    /// next frame while one plays.
     pub fn draw(&mut self, c: &mut Canvas, now: Instant, on: bool) -> Option<Duration> {
         if self.from.is_none() && now >= self.due {
-            // One that can't be seen now is skipped, not kept for later.
             self.due = now + PAUSE;
             self.from = on.then_some(now);
         }
@@ -198,7 +169,7 @@ mod tests {
 
     #[test]
     fn starts_and_ends_as_the_name_was() {
-        for name in ["rasd", "paper"] {
+        for name in ["terminal", "paper"] {
             let t = Theme::named(name, None).unwrap();
             let plain = page(t).cells;
             for effect in EFFECTS {
@@ -209,7 +180,6 @@ mod tests {
                 };
                 assert!(at(0.0) == plain && at(1.0) == plain, "{effect:?}");
                 assert!(at(0.5) != plain, "{effect:?}");
-                // Nothing changes left of the name, or past the gap after it.
                 for step in 0..=20 {
                     let cells = at(step as f64 / 20.0);
                     let outside = |(i, _): &(usize, _)| !(X..=X + LETTERS).contains(&(*i as i32 % 12));
@@ -221,7 +191,7 @@ mod tests {
 
     #[test]
     fn a_click_plays_the_next_and_never_cuts_one_off() {
-        let t = Theme::named("rasd", None).unwrap();
+        let t = Theme::named("terminal", None).unwrap();
         let start = Instant::now();
         let mut brand = Brand::new(start, 0);
         let secs = Duration::from_secs;
@@ -239,7 +209,7 @@ mod tests {
 
     #[test]
     fn the_line_runs_under_half_the_name_and_over_the_rest() {
-        let t = Theme::named("rasd", None).unwrap();
+        let t = Theme::named("terminal", None).unwrap();
         let at = |p| {
             let mut c = page(t);
             Effect::Line.draw(&mut c, p);
@@ -253,7 +223,7 @@ mod tests {
 
     #[test]
     fn plays_each_in_turn_and_then_rests() {
-        let t = Theme::named("rasd", None).unwrap();
+        let t = Theme::named("terminal", None).unwrap();
         let start = Instant::now();
         let mut brand = Brand::new(start, 3);
         let mut play = |after: Duration, on| brand.draw(&mut page(t), start + after, on).map(|_| brand.next);
@@ -262,9 +232,7 @@ mod tests {
         assert_eq!(play(secs(2), true), None);
         assert_eq!(play(PAUSE - secs(1), true), None);
         assert_eq!(play(PAUSE, true), Some(4));
-        // A box opens over it.
         assert_eq!(play(PAUSE, false), None);
-        // What is due while it is off is skipped.
         assert_eq!(play(PAUSE * 2, false), None);
         assert_eq!(play(PAUSE * 2 + secs(1), true), None);
         assert_eq!(play(PAUSE * 3, true), Some(5));

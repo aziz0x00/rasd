@@ -1,5 +1,3 @@
-//! Whether Bluetooth is on, who can see it, and which devices are paired.
-
 use crate::guard::json::walk;
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,7 +9,6 @@ use std::process::{Command, Stdio};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Adapter {
     pub on: bool,
-    /// Whether every device nearby can find it.
     pub visible: bool,
 }
 
@@ -19,14 +16,12 @@ pub struct Adapter {
 pub struct Device {
     pub name: String,
     pub address: String,
-    /// The address of the adapter that it is paired with.
     pub adapter: String,
     pub paired: bool,
     pub connected: bool,
     pub keyboard: bool,
 }
 
-/// The numbers of the adapters and of their connections: `hci0`, and `hci0:12` for one of those.
 pub fn links() -> Vec<String> {
     let all = fs::read_dir("/sys/class/bluetooth").into_iter().flatten().flatten();
     let mut all: Vec<String> = all.map(|e| e.file_name().to_string_lossy().into_owned()).collect();
@@ -41,7 +36,6 @@ struct Address {
     channel: u16,
 }
 
-/// Asks the kernel about an adapter. It lets everyone read this, and only root change it.
 pub fn adapter(number: u16) -> io::Result<Adapter> {
     const HCI: i32 = 1;
     const NO_DEVICE: u16 = 0xffff;
@@ -49,7 +43,6 @@ pub fn adapter(number: u16) -> io::Result<Adapter> {
     const READ_INFO: u16 = 4;
     const COMPLETE: u16 = 1;
     const STATUS: u16 = 2;
-    // SAFETY: a new descriptor that nothing else owns, once checked.
     let fd = unsafe {
         let fd = libc::socket(libc::AF_BLUETOOTH, libc::SOCK_RAW | libc::SOCK_CLOEXEC, HCI);
         if fd < 0 {
@@ -61,7 +54,6 @@ pub fn adapter(number: u16) -> io::Result<Adapter> {
     let mut ask = [0u8; 6];
     ask[..2].copy_from_slice(&READ_INFO.to_le_bytes());
     ask[2..4].copy_from_slice(&number.to_le_bytes());
-    // SAFETY: the address and the message are valid for the sizes given.
     let sent = unsafe {
         libc::bind(fd.as_raw_fd(), (&raw const address).cast(), size_of::<Address>() as u32) == 0
             && libc::send(fd.as_raw_fd(), ask.as_ptr().cast(), ask.len(), 0) == ask.len() as isize
@@ -69,11 +61,9 @@ pub fn adapter(number: u16) -> io::Result<Adapter> {
     if !sent {
         return Err(io::Error::last_os_error());
     }
-    // News for everyone can come before the answer.
     for _ in 0..20 {
         let mut ready = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         let mut buf = [0u8; 1024];
-        // SAFETY: one valid entry, and a buffer that is valid for its length.
         let n = unsafe {
             if libc::poll(&mut ready, 1, 500) <= 0 {
                 break;
@@ -95,7 +85,6 @@ pub fn adapter(number: u16) -> io::Result<Adapter> {
 }
 
 fn read(answer: &[u8]) -> Option<Adapter> {
-    // After the header, the command and its state: address, version, maker, what it could do.
     const SETTINGS: usize = 6 + 3 + 6 + 1 + 2 + 4;
     if answer[8] != 0 {
         return None;
@@ -104,16 +93,12 @@ fn read(answer: &[u8]) -> Option<Adapter> {
     Some(Adapter { on: now & 1 != 0, visible: now & 1 != 0 && now & 8 != 0 })
 }
 
-/// Whether the service runs that keeps the list of paired devices.
 pub fn has_service() -> bool {
     Path::new("/sys/fs/cgroup/system.slice/bluetooth.service").exists()
 }
 
-/// The addresses of the adapters that the Bluetooth service uses, and the devices it knows.
-/// Nothing if it doesn't answer.
 pub fn devices() -> Option<(Vec<String>, Vec<Device>)> {
     let out = Command::new("busctl")
-        // It must not be started by being asked.
         .args(["--system", "--json=short", "--auto-start=no", "--timeout=2", "call", "org.bluez", "/"])
         .args(["org.freedesktop.DBus.ObjectManager", "GetManagedObjects"])
         .stdin(Stdio::null())
@@ -137,7 +122,6 @@ fn read_devices(json: &str) -> (Vec<String>, Vec<Device>) {
         let d = all.entry(object.clone()).or_default();
         match field.as_str() {
             "Address" => d.address = value.into(),
-            // The adapter's name in the list, until all are known.
             "Adapter" => d.adapter = value.into(),
             "Alias" => d.name = value.into(),
             "Paired" => d.paired = value == "true",
@@ -146,7 +130,6 @@ fn read_devices(json: &str) -> (Vec<String>, Vec<Device>) {
             _ => {}
         }
     });
-    // Those only seen nearby are in the list, too.
     let mut all: Vec<Device> = all.into_values().filter(|d| d.paired || d.connected).collect();
     for d in &mut all {
         d.adapter = adapters.get(&d.adapter).cloned().unwrap_or_default();

@@ -1,5 +1,3 @@
-//! Watches the places from which programs get started again after a restart or a new login.
-
 use super::cause::Suspect;
 use super::{Guard, identity, nix, settings};
 use super::log::{plain, short};
@@ -16,28 +14,21 @@ use std::time::{Duration, Instant};
 
 pub const CHECK: &str = "Startup";
 const LOGIN_KEYS: &str = "list of keys that can log in";
-/// What `systemd-run` makes to run something later.
 const MADE_TIMER: &str = "timer made on the fly";
-/// Units that start others.
 const STARTERS: &[&str] = &[".timer", ".path", ".socket"];
 const SHELL_FILE: &str = "shell startup file";
 const MAX_FILE: u64 = 1 << 20;
 const MAX_DEPTH: usize = 3;
-/// How long after a new unit switching it on counts as a part of the same change.
 const SAME_CHANGE: Duration = Duration::from_secs(600);
-/// Time spent on one place before the other checks get their turn.
 const LONGEST: Duration = Duration::from_millis(500);
 
-/// What the files of the command are that alerts are passed to.
 pub const COMMAND: &str = "command that alerts are passed to";
 
 pub struct Place {
     pub path: PathBuf,
-    /// What a file here is, in a sentence.
     pub what: &'static str,
 }
 
-/// The places Rasd watches. Most don't exist on any one machine.
 pub fn places(root: &Path, home: &Path) -> Vec<Place> {
     let system = [
         ("etc/systemd/system", "system service"),
@@ -130,33 +121,26 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
         list.iter().map(|(p, what)| Place { path: base.join(p), what }).collect()
     };
     let mut all = at(root, &system);
-    // SAFETY: always succeeds.
     let uid = unsafe { libc::getuid() };
     for made in ["run/systemd/transient".to_string(), format!("run/user/{uid}/systemd/transient")] {
         all.push(Place { path: root.join(made), what: MADE_TIMER });
     }
     all.extend(at(home, &user));
-    // Where this is a link, what it leads to has a place of its own.
     all.retain(|p| !(p.path.ends_with("spool/cron/crontabs") && p.path.is_symlink()));
-    // And one folder under two names, such as `/usr/lib64` and `/usr/lib`, is one place.
     let mut there = HashSet::new();
     all.retain(|p| fs::canonicalize(&p.path).map_or(true, |real| there.insert((real, p.what))));
     all
 }
 
-/// What to watch for one place.
 #[derive(Default)]
 pub struct Reach {
     pub dirs: BTreeSet<PathBuf>,
-    /// Where links in the place lead. Dotfiles are often links to a folder of their own.
     targets: BTreeSet<PathBuf>,
 }
 
 impl Reach {
-    /// When the place doesn't exist, its nearest parent tells when it appears.
     pub fn of(place: &Path) -> Self {
         let mut r = Reach::default();
-        // The parent also tells when the place itself is replaced or removed.
         r.dirs.extend(place.ancestors().skip(1).find(|p| p.is_dir()).map(Path::to_path_buf));
         r.add(place, 0);
         r
@@ -165,7 +149,6 @@ impl Reach {
     fn add(&mut self, path: &Path, depth: usize) {
         let Ok(meta) = fs::symlink_metadata(path) else { return };
         if meta.is_symlink() {
-            // What lies in `/usr` is watched as a place of its own.
             if let Ok(target) = fs::canonicalize(path)
                 && !target.starts_with("/usr")
                 && !target.starts_with("/dev")
@@ -188,7 +171,6 @@ impl Reach {
         }
     }
 
-    /// Whether a change to `name` in `dir` can matter for a place.
     pub fn concerns(&self, place: &Path, dir: &Path, name: &str) -> bool {
         let changed = dir.join(name);
         changed.starts_with(place)
@@ -197,22 +179,21 @@ impl Reach {
     }
 }
 
-/// Files that nothing loads, such as an editor's or a package manager's leftovers.
 fn is_leftover(path: &Path) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
     let endings = ["~", ".swp", ".pacnew", ".pacsave", ".pacorig", ".dpkg-new", ".dpkg-tmp", ".dpkg-dist", ".dpkg-old"];
     let unit = path.components().any(|c| c.as_os_str() == "systemd")
         && !path.to_string_lossy().contains("-generators/");
     let units = ["service", "socket", "timer", "path", "mount", "automount", "target", "slice", "swap", "conf"];
-    // rpm writes a file under a name like `x;6b2e3449` and then renames it.
     let unfinished = name.rsplit_once(';').is_some_and(|(_, n)| n.len() == 8 && n.bytes().all(|b| b.is_ascii_hexdigit()));
+    let unread = path.parent().is_some_and(|d| d.ends_with("sudoers.d")) && name.contains('.');
     name.starts_with('.')
+        || unread
         || unfinished
         || endings.iter().any(|e| name.ends_with(e))
         || unit && !path.extension().is_some_and(|e| units.iter().any(|u| *u == e))
 }
 
-/// Every file in a place with a fingerprint of what it holds. `None` if it can't be looked into.
 pub fn scan(place: &Path) -> Option<BTreeMap<PathBuf, String>> {
     fn walk(path: &Path, depth: usize, out: &mut BTreeMap<PathBuf, String>) -> bool {
         let Ok(meta) = fs::symlink_metadata(path) else { return true };
@@ -230,12 +211,11 @@ pub fn scan(place: &Path) -> Option<BTreeMap<PathBuf, String>> {
         let print = if meta.is_symlink() {
             let target = fs::canonicalize(path).unwrap_or_default();
             let inside = if target.starts_with("/usr") { None } else { read(&target) };
-            format!("link {} {}", target.display(), inside.map(hash).unwrap_or_default())
+            format!("link {} {}", target.display(), inside.map(|d| hash(&d)).unwrap_or_default())
         } else if meta.is_file() {
-            // A file that can't be read still shows that it changed.
             read(path).map_or_else(
                 || format!("closed {} {} {}", meta.len(), meta.mtime(), meta.ino()),
-                hash,
+                |d| hash(&d),
             )
         } else {
             return true;
@@ -258,7 +238,7 @@ pub fn scan(place: &Path) -> Option<BTreeMap<PathBuf, String>> {
     Some(out)
 }
 
-pub fn hash(data: Vec<u8>) -> String {
+pub fn hash(data: &[u8]) -> String {
     Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -275,28 +255,20 @@ pub fn read(path: &Path) -> Option<Vec<u8>> {
 
 pub enum Outcome {
     Done,
-    /// Go on in a moment: a package manager is at work and may explain a change once it has
-    /// finished, or there is more to look at than fits in one go.
     Later,
-    /// The place can't be read without root.
     Closed,
 }
 
-/// Compares a place with what is remembered. With `wait`, changes that a running package manager
-/// may explain are left for later.
 pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
     let first = g.first_look(&place.path.to_string_lossy());
     let Some(now) = scan(&place.path) else { return check_closed(g, place, first, wait) };
     let mut later = false;
     let start = Instant::now();
-    // Links last, so that a new unit is known before the link that switches it on.
     let (files, links): (Vec<_>, Vec<_>) = now.iter().partition(|(_, print)| !print.starts_with("link "));
     for (path, print) in files.into_iter().chain(links) {
         let name = path.to_string_lossy();
         let old = g.log.memory.get("file", &name).map(String::from);
         let shell = place.what == SHELL_FILE;
-        // Units made on the fly come and go all day, but a timer is how something is made to run
-        // later or again and again.
         if place.what == MADE_TIMER && !STARTERS.iter().any(|e| name.ends_with(e)) {
             continue;
         }
@@ -305,21 +277,18 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
             false => fs::metadata(path).ok().and_then(|m| g.written.remove(&m.ino())),
         };
         if old.as_deref() == Some(print.as_str()) {
-            // A link's number is that of what it leads to, which is looked at itself.
             if let Some(changes) = touched
                 && !g.learning
                 && !print.starts_with("link ")
             {
                 tell_undone(g, place, path, changes);
             }
-            // Files that were known before their lines were remembered.
             if shell && g.log.memory.get("lines", &name).is_none() {
                 remember_lines(g, path, &name);
             }
             continue;
         }
         if !g.learning && !(first && old.is_none()) {
-            // Asking about packages is slow, and the other checks must go on.
             if start.elapsed() > LONGEST || g.stop.load(Ordering::Relaxed) {
                 later = true;
                 break;
@@ -337,7 +306,6 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
                 if let Some(program) = &program {
                     text += &format!(", which starts {program}");
                 }
-                // Podman makes a timer to look after each container that asks for it.
                 let health = place.what == MADE_TIMER
                     && program.as_deref() == Some("/usr/bin/podman")
                     && read(&unit).is_some_and(|t| String::from_utf8_lossy(&t).contains("healthcheck run"));
@@ -346,11 +314,9 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
                 }
                 let writer = g.writer(path);
                 text += &written(writer.as_ref().map(|w| (&w.0, w.1.as_str())));
-                // An alias or a setting added to a shell file runs nothing.
                 let settings_only = shell && only_settings(g, path, &name);
                 let told = match is_ours(path, g.log.dir().parent()) || settings_only || health {
                     true => g.note(CHECK, &format!("{name} {print}"), text),
-                    // Whoever wrote it is shown as the cause, and changes nothing else.
                     false => match writer {
                         Some(w) => g.blaming(w.0, |g| g.report_again(CHECK, text)),
                         None => g.report_again(CHECK, text),
@@ -359,7 +325,7 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
                 if !told {
                     continue;
                 }
-                // What an agent may set aside is noted apart, as the text of an alert can hold anything.
+                g.touched.remove(path);
                 if verb == "New" && !["guard setting", LOGIN_KEYS].contains(&place.what) {
                     super::defend::note_new(g.log.dir(), path, program.as_deref());
                 }
@@ -373,7 +339,6 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
             remember_lines(g, path, &name);
         }
     }
-    // Forget what is gone, so that it counts as new if it comes back.
     let names: BTreeSet<String> = now.keys().map(|p| plain(&p.to_string_lossy())).collect();
     for name in g.log.memory.names("file") {
         let own_folder = Path::new(&name) != place.path && g.log.memory.get("file", &name).is_some_and(|v| v.starts_with("closed folder "));
@@ -385,36 +350,27 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
     if later { Outcome::Later } else { Outcome::Done }
 }
 
-/// A unit made on the fly that starts something later, as the kernel saw it written.
 pub struct Fleeting {
-    /// Since when it is known, by `time::awake`.
     pub since: f64,
     pub name: String,
-    /// Whoever asked for it, or else what wrote it.
     pub by: Suspect,
 }
 
-/// Whether a file of these names, the closest first, is such a unit.
 pub fn is_made_timer(names: &[String]) -> bool {
     matches!(names, [unit, a, b, ..] if a == "transient" && b == "systemd" && STARTERS.iter().any(|e| unit.ends_with(e)))
 }
 
-/// Tells of units that had come and gone before their folder was looked at. `folders` are those
-/// that they lie in.
 pub fn tell_fleeting(g: &mut Guard, all: &mut Vec<Fleeting>, folders: &[PathBuf]) {
-    // Longer than it takes until a change in a folder is looked at.
     const SETTLED: f64 = 3.0;
     let now = crate::time::awake();
     all.retain(|f| {
         if now - f.since < SETTLED {
             return true;
         }
-        // One that is still there is told of like any other new file.
         if folders.iter().any(|d| d.join(&f.name).exists()) || g.timers.contains(&f.name) {
             return false;
         }
         let text = format!("A {MADE_TIMER} came and went within a moment: {}", f.name);
-        // Podman's look after a container, and have its number for a name.
         let podman = f.by.parent.as_ref().is_some_and(|p| p.1 == "podman");
         let health = podman && f.name.len() > 64 && f.name.bytes().take(64).all(|b| b.is_ascii_hexdigit());
         match health || g.learning {
@@ -428,22 +384,17 @@ pub fn tell_fleeting(g: &mut Guard, all: &mut Vec<Fleeting>, folders: &[PathBuf]
     }
 }
 
-/// Where units made on the fly lie.
 pub fn made_folders<'a>(places: impl Iterator<Item = &'a Place>) -> Vec<PathBuf> {
     places.filter(|p| p.what == MADE_TIMER).map(|p| p.path.clone()).collect()
 }
 
-/// The lines of a shell file that may run something, in their order, each by a few letters.
 fn active_lines(path: &Path) -> Option<String> {
-    // A file of one's own is often a link into a folder of them.
     let bytes = read(&fs::canonicalize(path).ok()?)?;
-    // Nothing can be said about one that is too long to read to its end.
     if bytes.len() as u64 >= MAX_FILE {
         return None;
     }
     let text = String::from_utf8(bytes).ok()?;
     let mark = |l: &str| Sha256::digest(l.as_bytes())[..12].iter().map(|b| format!("{b:02x}")).collect::<String>();
-    // Only what the shell takes for space, so that nothing hides behind another kind of it.
     let lines = text.lines().map(|l| l.trim_matches([' ', '\t'])).filter(|l| !settings::runs_nothing(l));
     Some(lines.map(mark).collect::<Vec<_>>().join(" "))
 }
@@ -454,31 +405,24 @@ fn remember_lines(g: &mut Guard, path: &Path, name: &str) {
     }
 }
 
-/// Whether what could run something in a shell file is the same, in the same order, as when it was
-/// last seen. A file that is new has nothing of the kind.
 fn only_settings(g: &Guard, path: &Path, name: &str) -> bool {
     let before = g.log.memory.get("lines", name).unwrap_or_default();
     active_lines(path).is_some_and(|now| now == before)
 }
 
-/// A file that was written in a folder that only root can look into, as the kernel saw it. What it
-/// holds isn't known. `path` is where it is.
 pub fn tell_closed(g: &mut Guard, place: &Place, path: &Path, surely: bool, by: &str) {
-    // `visudo` writes to the last kind before it puts it in place.
-    if is_leftover(path) || path.extension().is_some_and(|e| e == "tmp") {
+    if is_leftover(path) {
         return;
     }
     let (what, file, key) = (place.what, path.display(), format!("{} {}", path.display(), crate::time::now()));
     match (surely, packages_busy()) {
         (true, false) => g.report_again(CHECK, format!("Changed {what}: {file}{by}")),
         (true, true) => g.note(CHECK, &key, format!("Changed {what}: {file}{by}, while packages changed")),
-        // An editor can open it like that and change nothing.
         (false, _) => {
             g.note(CHECK, &key, format!("Opened to be changed, {what}: {file}{by}"));
             return;
         }
     };
-    // So that the folder isn't told of for the same.
     if let Ok(m) = fs::metadata(&place.path) {
         g.log.memory.set("file", &place.path.to_string_lossy(), &closed_print(&m));
     }
@@ -488,7 +432,6 @@ fn closed_print(m: &fs::Metadata) -> String {
     format!("closed folder {} {}", m.mtime(), m.ino())
 }
 
-/// A folder that only root can look into still tells when a file in it was added, renamed or removed.
 fn check_closed(g: &mut Guard, place: &Place, first: bool, wait: bool) -> Outcome {
     let Ok(m) = fs::metadata(&place.path) else { return Outcome::Closed };
     let (name, print) = (place.path.to_string_lossy(), closed_print(&m));
@@ -501,7 +444,6 @@ fn check_closed(g: &mut Guard, place: &Place, first: bool, wait: bool) -> Outcom
             return Outcome::Later;
         }
         let text = format!("Changed {}: {name}", place.what);
-        // An update of the folder's package puts files here anew, and which one changed can't be seen.
         let told = match package_updated(&name, m.ctime()) {
             true => g.note(CHECK, &format!("{name} {print}"), format!("{text}, while packages changed")),
             false => g.report_again(CHECK, text),
@@ -514,16 +456,12 @@ fn check_closed(g: &mut Guard, place: &Place, first: bool, wait: bool) -> Outcom
     Outcome::Closed
 }
 
-/// Seconds that may pass from a change until the package manager writes down what it did.
 const PACKAGE_RUN: i64 = 900;
 
-/// Whether the package that owns a folder was installed or updated at about this time. Other
-/// packages don't count, so that any update at all doesn't hide what turns up here.
 fn package_updated(folder: &str, at: i64) -> bool {
     let Owned::By(package) = owner(folder) else { return false };
     let near = |m: fs::Metadata| (-5..PACKAGE_RUN).contains(&(m.mtime() - at));
     let in_folder = |dir: &str| fs::read_dir(dir).into_iter().flatten().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e));
-    // pacman keeps `name-version-release` folders, dpkg `name.list` or `name:arch.list` files.
     let pacman = in_folder("/var/lib/pacman/local").filter(|(n, _)| n.rsplitn(3, '-').last() == Some(&package));
     let dpkg = in_folder("/var/lib/dpkg/info").filter(|(n, _)| n.strip_suffix(".list").is_some_and(|n| n.split(':').next() == Some(&package)));
     let rpm = || run("rpm", &["-q", "--qf", "%{INSTALLTIME}\n", &package]).filter(|r| r.0);
@@ -531,8 +469,6 @@ fn package_updated(folder: &str, at: i64) -> bool {
     pacman.chain(dpkg).any(|(_, e)| e.metadata().is_ok_and(near)) || rpm().is_some_and(rpm_near)
 }
 
-/// Whether a package manager is at work, as far as it shows. Until it is done, what it installs
-/// may not be in its lists yet.
 pub fn packages_busy() -> bool {
     Path::new("/var/lib/pacman/db.lck").exists()
         || ["/usr/lib/sysimage/rpm/.rpm.lock", "/var/lib/rpm/.rpm.lock"].iter().any(|f| locked(f))
@@ -540,31 +476,24 @@ pub fn packages_busy() -> bool {
         || Path::new("/lib/apk").exists() && runs_as_root(&["apk"])
 }
 
-/// Whether root runs a program of one of these names. Their locks can't be seen by others, and a
-/// name alone could be taken by anyone.
 fn runs_as_root(names: &[&str]) -> bool {
     let all = fs::read_dir("/proc").into_iter().flatten().flatten();
     all.filter(|e| e.metadata().is_ok_and(|m| m.uid() == 0))
         .any(|e| fs::read_to_string(e.path().join("comm")).is_ok_and(|c| names.contains(&c.trim_end())))
 }
 
-/// Whether someone holds a lock on a file, which rpm does while it changes things.
 fn locked(path: &str) -> bool {
     let Ok(file) = File::open(path) else { return false };
-    // SAFETY: all zeros is a valid `flock`, and it asks about the whole file.
     let mut lock: libc::flock = unsafe { std::mem::zeroed() };
     lock.l_type = libc::F_WRLCK as libc::c_short;
-    // SAFETY: an open file and a `flock` that lives through the call.
     let asked = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) };
     asked == 0 && lock.l_type != libc::F_UNLCK as libc::c_short
 }
 
-/// Places where packages don't put anything, so there is no reason to wait for one to finish.
 fn is_urgent(path: &Path) -> bool {
     path.starts_with("/etc/systemd") || path.starts_with("/etc/ld.so.preload") || path.starts_with("/etc/rasd")
 }
 
-/// Whether this is a link that switches a unit on which was itself reported just now.
 fn switches_on_reported(g: &mut Guard, path: &Path) -> bool {
     g.reported_units.retain(|_, at| at.elapsed() < SAME_CHANGE);
     let folder = path.parent().and_then(Path::extension);
@@ -573,9 +502,6 @@ fn switches_on_reported(g: &mut Guard, path: &Path) -> bool {
         && fs::canonicalize(path).is_ok_and(|unit| g.reported_units.contains_key(&unit))
 }
 
-/// Whether this is one of Rasd's own services, to the letter, or a link to one, or the guard's
-/// settings as setup last wrote them. A name alone would be easy to borrow. `kept` is where Rasd
-/// keeps what it wrote.
 fn is_ours(path: &Path, kept: Option<&Path>) -> bool {
     if path.ends_with(crate::agent::SETTINGS.trim_start_matches('/')) {
         let wrote = kept.and_then(|d| read(&d.join(crate::agent::WRITTEN)));
@@ -594,11 +520,8 @@ fn is_ours(path: &Path, kept: Option<&Path>) -> bool {
     text.is_some_and(|t| units.iter().any(|u| u.as_bytes() == t))
 }
 
-/// Whether an installed package put this file here, with exactly this content.
 fn from_package(g: &mut Guard, path: &Path) -> bool {
     if let Ok(target) = fs::read_link(path) {
-        // `systemctl enable` makes links to units that came with a package, and `mask` links to
-        // nothing.
         let target = path.parent().unwrap_or(path).join(target);
         let target = fs::canonicalize(&target).unwrap_or(target);
         return target == Path::new("/dev/null")
@@ -607,15 +530,11 @@ fn from_package(g: &mut Guard, path: &Path) -> bool {
     verified(g, path)
 }
 
-/// Differences between packages and their files, by package, as reported a moment ago. Many
-/// files of one package often change at once.
 pub type Verified = HashMap<String, (Instant, String)>;
 
-/// Runs a program that shouldn't take long. Returns whether it succeeded, and what it printed.
 pub(super) fn run(program: &str, args: &[&str]) -> Option<(bool, String)> {
     let mut p = Command::new("timeout");
     let out = p.args(["10", program]).args(args).env("LC_ALL", "C").stdin(Stdio::null()).output().ok()?;
-    // How `timeout` says that it ran out of time or found no such program.
     let done = !matches!(out.status.code(), None | Some(124..=127));
     let ok = out.status.success();
     done.then(|| (ok, String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()))
@@ -624,21 +543,20 @@ pub(super) fn run(program: &str, args: &[&str]) -> Option<(bool, String)> {
 pub enum Owned {
     By(String),
     No,
-    /// The file is gone, or the package manager didn't answer.
     Unclear,
-    /// There is no package manager to ask.
     Nobody,
 }
 
-/// Which package a file belongs to.
 pub fn owner(path: &str) -> Owned {
-    // Packages list `/usr/bin/x`, and not `/bin/x`, which leads to the same file.
-    if identity::is_elsewhere(path) {
-        return Owned::No;
+    match fs::canonicalize(path) {
+        _ if identity::is_elsewhere(path) => Owned::No,
+        Ok(real) => owner_of(&real),
+        Err(_) => Owned::Unclear,
     }
-    let Ok(real) = fs::canonicalize(path) else { return Owned::Unclear };
+}
+
+pub fn owner_of(real: &Path) -> Owned {
     let Some(real) = real.to_str() else { return Owned::Unclear };
-    // Anybody can add to Nix's store. Guix has one like it, of which nobody has asked yet.
     if real.starts_with(nix::STORE) {
         return match nix::is_signed(real) {
             Some(true) => Owned::By("nix".into()),
@@ -657,7 +575,6 @@ pub fn owner(path: &str) -> Owned {
         };
     }
     let mut answer = Owned::Nobody;
-    // Debian lists some files under their old place.
     for path in [Some(real), real.strip_prefix("/usr")].into_iter().flatten() {
         match run("dpkg", &["-S", path]) {
             Some((true, text)) => {
@@ -669,7 +586,6 @@ pub fn owner(path: &str) -> Owned {
             None => {}
         }
     }
-    // Alpine.
     if matches!(answer, Owned::Nobody)
         && let Some((ok, text)) = run("apk", &["info", "-W", real])
     {
@@ -680,7 +596,6 @@ pub fn owner(path: &str) -> Owned {
             _ => Owned::Unclear,
         };
     }
-    // Fedora, openSUSE and their relatives. `rpm` alone can be there on others, as a tool.
     if matches!(answer, Owned::Nobody) {
         return match run("rpm", &["-qf", "--qf", "%{NAME}\n", real]) {
             Some((true, text)) => Owned::By(text.lines().next().unwrap_or("").trim().to_string()),
@@ -693,53 +608,77 @@ pub fn owner(path: &str) -> Owned {
 }
 
 fn verified(g: &mut Guard, path: &Path) -> bool {
+    match path.to_str().map(owner) {
+        Some(Owned::By(owner)) => is_whole(g, path, &owner),
+        _ => false,
+    }
+}
+
+pub(super) fn is_whole(g: &mut Guard, path: &Path, owner: &str) -> bool {
     let Some(name) = path.to_str() else { return false };
-    let Owned::By(owner) = owner(name) else { return false };
-    // apk compares folders, not packages.
     let folder = path.parent().filter(|_| Path::new("/lib/apk").exists() || Path::new("/usr/lib/apk").exists());
-    let key = folder.map_or_else(|| owner.clone(), |f| f.to_string_lossy().into_owned());
+    let key = folder.map_or_else(|| owner.to_string(), |f| f.to_string_lossy().into_owned());
     g.verified.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(5));
     if !g.verified.contains_key(&key) {
         let compare = match folder {
             Some(folder) => apk_changes(folder),
-            None => run("pacman", &["-Qkk", &owner]).or_else(|| run("dpkg", &["-V", &owner])).or_else(|| run("rpm", &["-V", &owner])),
+            None => run("pacman", &["-Qkk", owner]).or_else(|| run("dpkg", &["-V", owner])).or_else(|| run("rpm", &["-V", owner])),
         };
         let Some((_, differences)) = compare else { return false };
         g.verified.insert(key.clone(), (Instant::now(), differences));
     }
-    g.verified.get(&key).is_some_and(|(_, d)| !d.contains(name))
+    g.verified.get(&key).is_some_and(|(_, d)| !names(d, name))
 }
 
-/// The files in a folder that apk finds changed, with their full paths. All of the system would
-/// take far too long.
+fn names(differences: &str, path: &str) -> bool {
+    let short = path.strip_prefix("/usr").filter(|p| p.starts_with("/bin/") || p.starts_with("/sbin/") || p.starts_with("/lib"));
+    [Some(path), short].into_iter().flatten().any(|p| {
+        let ends = |rest: &str| rest.chars().next().is_none_or(|c| c.is_whitespace() || c == ':');
+        let starts = |before: &str| before.chars().next_back().is_none_or(|c| c.is_whitespace());
+        differences.match_indices(p).any(|(i, _)| starts(&differences[..i]) && ends(&differences[i + p.len()..]))
+    })
+}
+
 fn apk_changes(folder: &Path) -> Option<(bool, String)> {
     let folder = folder.to_str()?.trim_start_matches('/');
-    // The first leaves out settings, and the second is mostly about them.
     let lists = [run("apk", &["audit", "--system", folder])?, run("apk", &["audit", folder])?];
     let paths = lists.iter().flat_map(|(_, text)| text.lines().filter_map(|l| l.split_once(' ')));
     Some((true, paths.map(|(_, path)| format!("/{path}\n")).collect()))
 }
 
-/// A file that was written to and holds what it held: a change may have been made and undone.
-/// For the keys that let somebody in that is worth an alert, and for the rest a note.
+const STRONG: &[&str] = &[
+    "system service", "service for every user", "system service until the next restart", "systemd generator", "scheduled job",
+    "library loaded into every program", "sudo rule", "rule for rights (polkit)", "login rule (PAM)", "login module (PAM)",
+];
+
+pub fn tell_gone(g: &mut Guard, place: &Place, path: &Path, by: &str) {
+    let plain = path.file_name().is_some_and(|n| n.as_encoded_bytes().iter().all(u8::is_ascii_digit));
+    if is_leftover(path) || is_ours(path, g.log.dir().parent()) {
+        return;
+    }
+    let text = format!("A {} came and went within a moment: {}{by}", place.what, path.display());
+    match STRONG.contains(&place.what) && !plain {
+        true => g.report_again(CHECK, text),
+        false => g.note(CHECK, &format!("gone {}", path.display()), text),
+    };
+}
+
 fn tell_undone(g: &mut Guard, place: &Place, path: &Path, changes: bool) {
-    // Package managers write their files anew with what they held.
-    if packages_busy() || from_package(g, path) || is_ours(path, g.log.dir().parent()) {
+    let twice = g.touched.get(path).is_some_and(|n| *n > 1);
+    if packages_busy() || !twice && from_package(g, path) || is_ours(path, g.log.dir().parent()) {
         return;
     }
     let writer = g.writer(path);
     let by = written(writer.as_ref().map(|w| (&w.0, w.1.as_str())));
     let text = format!("The {} {} was written to and holds what it held before{by}", place.what, path.display());
     let key = format!("undone {} {}", path.display(), writer.as_ref().and_then(|w| w.0.start).unwrap_or_default());
-    // `touch` opens for writing too, and leaves what is there alone.
-    let keys = changes && place.what == LOGIN_KEYS;
+    let keys = changes && (place.what == LOGIN_KEYS || twice && STRONG.contains(&place.what));
     match writer {
         Some(w) if keys => g.blaming(w.0, |g| g.report(CHECK, &key, text)),
         _ => g.note(CHECK, &key, text),
     };
 }
 
-/// Who wrote a file and what they were run by, to end a finding with.
 pub fn written(writer: Option<(&Suspect, &str)>) -> String {
     match writer.map(|(who, above)| (who.path.as_deref(), above)) {
         Some((Some(by), above)) => format!(", written by {by}{above}"),
@@ -748,8 +687,6 @@ pub fn written(writer: Option<(&Suspect, &str)>) -> String {
     }
 }
 
-/// The program that a unit, scheduled job or desktop entry starts. Only the program is named,
-/// because arguments can hold passwords.
 pub fn started_by(path: &Path) -> Option<String> {
     let extension = path.extension()?.to_str()?;
     if !matches!(extension, "service" | "desktop" | "conf") {
@@ -766,6 +703,14 @@ pub fn started_by(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finds_whole_paths_in_differences() {
+        let pacman = "warning: coreutils: /usr/bin/tac (Size mismatch)\n";
+        let dpkg = "??5??????   /bin/ls\n";
+        assert!(names(pacman, "/usr/bin/tac") && !names(pacman, "/usr/bin/ta") && !names(pacman, "/usr/bin/tac2"));
+        assert!(names(dpkg, "/usr/bin/ls") && !names(dpkg, "/usr/bin/l") && !names(dpkg, "/usr/sbin/ls"));
+    }
+
     #[test]
     fn knows_what_setup_wrote() {
         let top = std::env::temp_dir().join(format!("rasd-setup-wrote-{}", std::process::id()));
@@ -786,7 +731,6 @@ mod tests {
 
     use super::*;
 
-    /// The command that alerts are passed to is known as it is found, and each change is an alert.
     #[test]
     fn tells_of_a_changed_command() {
         let mut g = Guard::for_test("command");
@@ -840,7 +784,6 @@ mod tests {
             g.found().len()
         };
         assert_eq!(set("[[ $- != *i* ]] && return\neval \"$(x)\"\nalias ll='ls -l'\n"), 0);
-        // What was there, in another order, is something else.
         assert_eq!(set("eval \"$(x)\"\n[[ $- != *i* ]] && return\nalias ll='ls -l'\n"), 1);
         assert_eq!(set("eval \"$(x)\"\n[[ $- != *i* ]] && return\ntrue\n"), 2);
     }
@@ -867,19 +810,17 @@ mod tests {
         for p in [&old, &new] {
             fs::write(&p.path, "a").unwrap();
         }
-        // An older version knew this one, and it changed while Rasd was off.
         g.log.memory.set("file", &old.path.to_string_lossy(), "other");
         for p in [&old, &new, &empty] {
             check(&mut g, p, false);
         }
-        assert_eq!(g.found(), [format!("Changed list: {}", old.path.display())]);
-        // From then on, all of them count.
+        let found = |g: &Guard| -> Vec<String> { g.found().iter().map(|f| f.split(" (").next().unwrap_or_default().into()).collect() };
+        assert_eq!(found(&g), [format!("Changed list: {}", old.path.display())]);
         fs::write(&new.path, "b").unwrap();
         fs::write(&empty.path, "b").unwrap();
         check(&mut g, &new, false);
         check(&mut g, &empty, false);
-        let found = g.found();
-        assert_eq!(found[1..], [format!("Changed list: {}", new.path.display()), format!("New list: {}", empty.path.display())]);
+        assert_eq!(found(&g)[1..], [format!("Changed list: {}", new.path.display()), format!("New list: {}", empty.path.display())]);
         let _ = fs::remove_dir_all(dir);
     }
 

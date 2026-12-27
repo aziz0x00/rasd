@@ -1,5 +1,3 @@
-//! What was saved about a process that ended, for the alert that it caused.
-
 use super::*;
 
 pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
@@ -33,10 +31,8 @@ pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
     if a.tall() < 2 {
         return;
     }
-    // Both lists are one for the keys, with a title over each.
     let kin = ui.leads.iter().filter(|l| l.kin).count();
     let height = ui.leads.len() + 3;
-    // The title of the second one takes up two lines more.
     let at = ui.line + if ui.line >= kin { 3 } else { 1 };
     let from = scrolled(height, a.tall(), at);
     let line = |i: usize| i + if i >= kin { 3 } else { 1 };

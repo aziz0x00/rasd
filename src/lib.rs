@@ -1,5 +1,3 @@
-//! Rasd's foundation: reading usage, grouping it by app, and keeping its history.
-
 pub mod agent;
 pub mod app;
 pub mod audit;
@@ -27,8 +25,6 @@ pub mod verdict;
 pub mod vet;
 pub mod ways;
 
-/// Writes a line to standard error. Unlike `eprintln!`, it doesn't panic when nobody can take
-/// it, such as when the disk behind it is full.
 pub fn say(text: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "{text}");

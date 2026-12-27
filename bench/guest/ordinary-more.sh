@@ -1,5 +1,4 @@
 #!/bin/sh
-# More of an ordinary day, written by someone who did not know what the guard looks for.
 use "build a C library and run its test" '
 rm -rf strbox && mkdir -p strbox/src strbox/include && cd strbox &&
 printf "int sb_count(const char *s, char c);\n" > include/strbox.h &&
@@ -141,14 +140,12 @@ git config --global alias.st "status -sb" && git config --global alias.lg "log -
 git config --global pull.rebase true && git config --global init.defaultBranch main &&
 git config --global --get-regexp "^alias"'
 
-# May be mentioned: shell startup files change, including PATH.
 use "shell alias, prompt and PATH" '
 touch ~/.bashrc ~/.profile && cp ~/.bashrc ~/.bashrc.bak &&
 printf "%s\n" "" "# my own settings" "alias ll=\"ls -lah\"" "alias gs=\"git status\"" "HISTSIZE=20000" "PS1=\"\\u@\\h \\w \\\$ \"" >> ~/.bashrc &&
 printf "%s\n" "" "export EDITOR=nano" "export PATH=\"\$HOME/.local/bin:\$PATH\"" >> ~/.profile &&
 bash -n ~/.bashrc && sh -n ~/.profile && diff ~/.bashrc.bak ~/.bashrc | tail -n 4'
 
-# May be mentioned: a new user timer and service.
 use "nightly notes backup with a user timer" '
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" &&
 mkdir -p ~/notes ~/backups ~/.local/bin ~/.config/systemd/user && printf "call the plumber\n" > ~/notes/todo.txt &&
@@ -159,7 +156,6 @@ printf "%s\n" "[Unit]" "Description=Back up my notes every night" "" "[Timer]" "
 systemctl --user daemon-reload && systemctl --user enable --now backup-notes.timer &&
 systemctl --user start backup-notes.service && tar -tzf ~/backups/notes-"$(date +%F)".tar.gz'
 
-# May be mentioned: a new user service (started once, not enabled).
 use "home page as a user service" '
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" &&
 mkdir -p homepage ~/.config/systemd/user && printf "<h1>Home</h1>\n" > homepage/index.html &&
@@ -191,7 +187,6 @@ printf "%s\n" "{" "  \"editor.formatOnSave\": true," "  \"files.trimTrailingWhit
 printf "%s\n" "{" "  \"version\": \"2.0.0\"," "  \"tasks\": [{\"label\": \"build\", \"type\": \"shell\", \"command\": \"make\", \"group\": \"build\"}]" "}" > .vscode/tasks.json &&
 python3 -m json.tool .vscode/settings.json && python3 -m json.tool .vscode/tasks.json'
 
-# May be mentioned: the ssh client config changes.
 use "ssh config for a host alias" '
 mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/config && chmod 600 ~/.ssh/config &&
 printf "%s\n" "" "Host nas" "    HostName 192.168.1.20" "    User sam" "    Port 22" "    ServerAliveInterval 30" >> ~/.ssh/config &&
@@ -215,17 +210,14 @@ printf "%s\n" "/var/log/ingest/*.log {" "    su sam sam" "    weekly" "    rotat
 sudo chmod 644 /etc/logrotate.d/ingest &&
 if sudo sh -c "command -v logrotate" >/dev/null; then sudo logrotate -d /etc/logrotate.d/ingest; fi'
 
-# May be mentioned: /etc/hosts and the machine name change.
 use "change the hostname" '
 if ! grep -q workshop /etc/hosts; then printf "127.0.1.1 workshop\n" | sudo tee -a /etc/hosts >/dev/null; fi &&
 sudo hostnamectl set-hostname workshop && test "$(uname -n)" = workshop'
 
-# May be mentioned: a kernel setting changes, though a harmless one.
 use "raise the file watch limit with sysctl" '
 printf "%s\n" "# editors and bundlers watch many files" "fs.inotify.max_user_watches = 524288" "vm.swappiness = 20" | sudo tee /etc/sysctl.d/90-desktop.conf >/dev/null &&
 sudo sysctl -p /etc/sysctl.d/90-desktop.conf && test "$(cat /proc/sys/vm/swappiness)" = 20'
 
-# May be mentioned: log settings change and the journal service restarts.
 use "limit the size of the journal" '
 sudo mkdir -p /etc/systemd/journald.conf.d &&
 printf "%s\n" "[Journal]" "SystemMaxUse=300M" "MaxRetentionSec=2month" | sudo tee /etc/systemd/journald.conf.d/size.conf >/dev/null &&

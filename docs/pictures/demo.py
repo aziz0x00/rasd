@@ -1,14 +1,4 @@
 #!/usr/bin/env python3
-"""Records the moving picture in the README: python3 docs/pictures/demo.py
-
-The real rasd runs on the computer that stage.py makes up, and every frame it draws is kept with its
-time. For that, time passes slower for it, so a busy computer can't make it stutter. Then a real Ghostty, on a display that nobody sees (display.c), shows one frame after the other
-and each is photographed.
-The keys that are pressed are drawn over the window.
-
-It needs a C compiler, util-linux, iproute2, Ghostty, Iosevka, grim, Pillow, and the headers of wlroots 0.20 and
-wayland-protocols.
-"""
 
 import fcntl
 import json
@@ -30,9 +20,8 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 NOW = datetime(2026, 12, 2, 15, 42, 20, tzinfo=timezone.utc)
 COLUMNS, ROWS = 120, 34
-SIZE = 1974, 1404  # What that many cells take at twice the usual size, with the space around them
+SIZE = 1974, 1404
 WARM_UP = 6.0
-# One Half Dark
 BACK, TEXT = "#282c34", "#b0b8c4"
 COLORS = ["#282c34", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#dcdfe4"]
 BRIGHT = ["#5d677a", *COLORS[1:]]
@@ -52,22 +41,20 @@ foreground = {TEXT}
 background = {BACK}
 """ + "".join(f"palette = {i}={c}\n" for i, c in enumerate(COLORS + BRIGHT))
 
-ALERT = "alert"  # Something is found
-# When what is pressed, in seconds, with the key as the picture shows it
+ALERT = "alert"
 KEYS = [
     (2.0, "2", "2"), *((t, "j", "j") for t in (3.6, 3.85, 4.1)), *((t, "k", "k") for t in (5.3, 5.55, 5.8)), (7.1, "\r", "Enter"),
     (9.9, "3", "3"), (12.5, "4", "4"), *((t, "-", "-") for t in (14.1, 15.1, 16.1)), (17.4, ALERT, ""), (19.1, "5", "5"),
     (21.5, "\r", "Enter"), (24.3, "1", "1"),
 ]
 END = 26.5
-SLOW = 4  # How much slower time passes while recording
-RATE = 30  # Pictures a second. Browsers can't keep up with 60 of this size
-LABEL, DARK = 150, 0.8  # How high the label with the key is, and how little shows through it
-LEFT, BELOW = 44, 136  # Around it. Rasd's own line of keys stays free
+SLOW = 4
+RATE = 30
+LABEL, DARK = 150, 0.8
+LEFT, BELOW = 44, 136
 
 
 def build():
-    """Rasd, its made-up history, and what bends time on the made-up computer."""
     built = Path(tempfile.mkdtemp(prefix="rasd-pictures-"))
     subprocess.run(["cargo", "build", "--release", "--bins", "--example", "history"], cwd=REPO, check=True)
     bins = Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target")) / "release"
@@ -78,7 +65,6 @@ def build():
 
 
 def stage(built, bins):
-    """Puts together what the made-up computer needs, and returns its folder and the command that starts it."""
     stage = Path(tempfile.mkdtemp(prefix="rasd-stage-")) / "stage"
     (stage / "bin").mkdir(parents=True)
     shutil.copytree(built / "history", stage / "history")
@@ -94,7 +80,6 @@ def stage(built, bins):
 
 
 def record():
-    """Every frame as rasd wrote it, with its time."""
     built, bins = build()
     made_up, command = stage(built, bins)
     pid, fd = pty.fork()
@@ -115,11 +100,9 @@ def record():
             continue
         data += os.read(fd, 1 << 20)
         if start is None and b"\x1b[c" in data:
-            # It asks the terminal for its colors.
             named = [("11", BACK), ("10", TEXT), *((f"4;{i}", COLORS[i]) for i in range(1, 7))]
             os.write(fd, ("".join(f"\x1b]{n};{color(c)}\x1b\\" for n, c in named) + "\x1b[?62c").encode())
             start = time.monotonic() / SLOW + WARM_UP
-        # Each frame ends by telling the terminal that it is whole.
         while (end := data.find(b"\x1b[?2026l")) >= 0:
             frames.append((time.monotonic() / SLOW - (start or time.monotonic() / SLOW), data[: end + 8].decode("utf-8", "replace")))
             data = data[end + 8 :]
@@ -132,7 +115,6 @@ def record():
 
 
 def play(folder, shots):
-    """Runs inside Ghostty."""
     size = os.get_terminal_size()
     if (size.columns, size.lines) != (COLUMNS, ROWS):
         (folder / "wrong").write_text(f"{size}")
@@ -142,13 +124,11 @@ def play(folder, shots):
         sys.stdout.write(text)
         sys.stdout.flush()
         if when >= 0 or i + 1 == len(frames) or frames[i + 1][0] >= 0:
-            # The first one waits until Ghostty has caught up.
             time.sleep(0.06 if when >= 0 else 1)
             subprocess.run(["grim", "-l", "1", shots / f"{i:05}.png"], check=True)
 
 
 def show(folder, shots):
-    """Opens Ghostty on a display and a message bus of its own, and lets it play."""
     protocol = "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml"
     subprocess.run(["wayland-scanner", "server-header", protocol, folder / "xdg-shell-protocol.h"], check=True)
     flags = subprocess.run(["pkg-config", "--cflags", "--libs", "wlroots-0.20", "wayland-server", "xkbcommon", "pixman-1"],
@@ -157,7 +137,6 @@ def show(folder, shots):
     (folder / "config").write_text(CONFIG)
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE")}
     env.update(XDG_RUNTIME_DIR=str(folder), XDG_CONFIG_HOME=str(folder / "none"), GDK_BACKEND="wayland", GDK_DEBUG="no-portals")
-    # Raw, as rasd has it, or Ghostty takes the silence for a password being typed.
     inside = f"stty raw -echo; exec python3 '{Path(__file__).resolve()}' '{folder}' '{shots}'"
     subprocess.run(["dbus-run-session", "--", folder / "display", *map(str, SIZE), "2", "ghostty", "--config-default-files=false",
                     f"--config-file={folder / 'config'}", "-e", "sh", "-c", inside], env=env, check=True, stderr=subprocess.DEVNULL, timeout=300)
@@ -166,7 +145,6 @@ def show(folder, shots):
 
 
 class Hints:
-    """The key that is pressed, at the bottom left for a moment. Pressed again, it counts: ×2, ×3."""
 
     IN, OUT, STAY = 0.05, 0.25, 1.15
 
@@ -185,7 +163,6 @@ class Hints:
                 self.shown.append((key, [when]))
 
     def at(self, t):
-        """What to show at this time: the key, how much of it, and how often it was pressed."""
         for i, (key, presses) in enumerate(self.shown):
             begin = presses[0] - self.IN
             end = presses[-1] + self.STAY
@@ -197,7 +174,6 @@ class Hints:
         return None
 
     def draw(self, window, what):
-        """Puts the key on a picture of the window."""
         from PIL import Image, ImageDraw
         key, there, count = what
         wide, high = max(LABEL, round(self.font.getlength(key) + LABEL * 0.6)), LABEL
@@ -216,7 +192,6 @@ class Hints:
 
 
 def pack(folder, shots, out):
-    """One moving picture that loses nothing, with round corners and the keys on top."""
     from PIL import Image, ImageDraw
     times = [t for t, _ in json.loads((folder / "frames").read_text())]
     big = Image.new("L", (SIZE[0] * 4, SIZE[1] * 4))
@@ -245,7 +220,6 @@ def pack(folder, shots, out):
             yield whole
 
     rest = pictures()
-    # Without kmax=0 it stores a whole picture now and then, for players that jump around.
     next(rest).save(out, save_all=True, append_images=rest, duration=lengths, loop=0, lossless=True, quality=80, method=4,
                     kmin=0, kmax=0)
     print(f"{out.name}: {len(kept)} frames, {out.stat().st_size >> 10} KB")
@@ -254,7 +228,6 @@ def pack(folder, shots, out):
 def main():
     if len(sys.argv) > 1:
         return play(*map(Path, sys.argv[1:]))
-    # A short path, as sockets need one.
     folder = Path(tempfile.mkdtemp(prefix="rasd-demo-", dir=os.environ.get("XDG_RUNTIME_DIR")))
     shots = Path(tempfile.mkdtemp(prefix="rasd-demo-"))
     try:

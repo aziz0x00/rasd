@@ -1,13 +1,3 @@
-//! Attacks on a network that doesn't exist, and the ordinary events that look like them.
-//!
-//! Each test makes a small network inside the kernel: a switch, a router, another computer that
-//! may turn hostile, and this computer, where the real guard runs. It needs no root and can't reach
-//! any real network. What would come from the hardware or the system, such as whether a network card
-//! is a real one, is staged in folders that only the test sees.
-//!
-//! Run it with `cargo test --test network -- --nocapture`. Each case prints a line with tabs: kind,
-//! name, result, seconds and what was told.
-
 use rasd::guard::{self, Finding, Roots};
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -20,9 +10,7 @@ use std::thread::{JoinHandle, sleep};
 use std::time::{Duration, Instant};
 
 const INSIDE: &str = "RASD_SIMULATED";
-/// The guard looks every 5 seconds, and needs two looks for what isn't there at once.
 const TOLD_WITHIN: Duration = Duration::from_secs(16);
-/// Long enough for a wrong alert to come.
 const QUIET_FOR: Duration = Duration::from_secs(13);
 
 const ROUTER: &str = "02:00:00:00:00:01";
@@ -33,7 +21,6 @@ const ME_4: Ipv4Addr = Ipv4Addr::new(192, 168, 7, 2);
 const ROUTER_4: Ipv4Addr = Ipv4Addr::new(192, 168, 7, 1);
 const OTHER_4: Ipv4Addr = Ipv4Addr::new(192, 168, 7, 66);
 
-/// Runs a test in namespaces of its own: users, network, mounts and processes.
 fn simulate(name: &str, test: impl FnOnce(&mut Net)) {
     if std::env::var_os(INSIDE).is_some() {
         let mut net = Net::new(name);
@@ -60,12 +47,10 @@ fn mac(text: &str) -> [u8; 6] {
     all.try_into().unwrap()
 }
 
-/// Does something as another computer of the network.
 fn at<T: Send>(computer: &str, what: impl FnOnce() -> T + Send) -> T {
     let space = fs::File::open(format!("/run/netns/{computer}")).unwrap();
     std::thread::scope(|s| {
         let thread = s.spawn(move || {
-            // SAFETY: only this thread moves, and the descriptor is open.
             assert_eq!(unsafe { libc::setns(space.as_raw_fd(), libc::CLONE_NEWNET) }, 0);
             what()
         });
@@ -73,10 +58,8 @@ fn at<T: Send>(computer: &str, what: impl FnOnce() -> T + Send) -> T {
     })
 }
 
-/// Sends one frame as it is.
 fn send(computer: &str, frame: &[u8]) {
     at(computer, || {
-        // SAFETY: a new descriptor that nothing else owns, and an address that is valid for its size.
         unsafe {
             let fd = libc::socket(libc::AF_PACKET, libc::SOCK_RAW, 0);
             assert!(fd >= 0);
@@ -90,13 +73,11 @@ fn send(computer: &str, frame: &[u8]) {
     });
 }
 
-/// "`addr` is at `at`", said to this computer without being asked.
 fn arp(from: &str, addr: Ipv4Addr, at: &str) {
     let head = [&mac(ME)[..], &mac(at), &[8, 6, 0, 1, 8, 0, 6, 4, 0, 2]].concat();
     send(from, &[&head[..], &mac(at), &addr.octets(), &mac(ME), &ME_4.octets()].concat());
 }
 
-/// A message about neighbors or routers over IPv6.
 fn icmp6(from: &str, at: &str, source: Ipv6Addr, to: Ipv6Addr, body: &[u8]) {
     let mut sum: u32 = body.len() as u32 + 58;
     let all = [&source.octets()[..], &to.octets(), body].concat();
@@ -113,7 +94,6 @@ fn icmp6(from: &str, at: &str, source: Ipv6Addr, to: Ipv6Addr, body: &[u8]) {
     send(from, &[&to_mac[..], &mac(at), &[0x86, 0xdd], &ip, &body].concat());
 }
 
-/// The address that a computer gives itself from its hardware address.
 fn link_local(text: &str) -> Ipv6Addr {
     let m = mac(text);
     let mut a = [0; 16];
@@ -122,7 +102,6 @@ fn link_local(text: &str) -> Ipv6Addr {
     a.into()
 }
 
-/// "I am a router for this /64."
 fn router_message(from: &str, at: &str, prefix: &str) {
     let prefix: Ipv6Addr = prefix.parse().unwrap();
     let mut body = vec![134, 0, 0, 0, 64, 0, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -132,13 +111,11 @@ fn router_message(from: &str, at: &str, prefix: &str) {
     icmp6(from, at, link_local(at), "ff02::1".parse().unwrap(), &body);
 }
 
-/// "`addr` is at `at`" over IPv6.
 fn neighbor_message(from: &str, addr: Ipv6Addr, at: &str) {
     let body = [&[136, 0, 0, 0, 0xa0, 0, 0, 0][..], &addr.octets(), &[2, 1], &mac(at)].concat();
     icmp6(from, at, addr, "ff02::1".parse().unwrap(), &body);
 }
 
-/// The simulated network, and the guard in it.
 struct Net {
     dir: PathBuf,
     stop: &'static AtomicBool,
@@ -147,12 +124,10 @@ struct Net {
 
 impl Net {
     fn new(name: &str) -> Self {
-        // Not in /tmp, where every program is odd.
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("net-{name}"));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("root/etc")).unwrap();
         fs::create_dir_all(dir.join("home")).unwrap();
-        // Also hides the desktop, Docker and the system's own resolver.
         run("mount -t tmpfs none /run");
         fs::create_dir_all("/run/systemd/resolve").unwrap();
         fs::create_dir_all("/run/systemd/sessions").unwrap();
@@ -180,7 +155,6 @@ impl Net {
         net
     }
 
-    /// Connects a computer to the switch.
     fn plug_in(&self, computer: &str, mac: &str, addr: &str) {
         at("switch", || {
             run(&format!("ip link add {computer} type veth peer name eth0 address {mac} netns {computer}"));
@@ -200,7 +174,6 @@ impl Net {
         self.address();
     }
 
-    /// Puts a network card where the guard looks for them. A real one has a device behind it.
     fn show_card(&self, card: &str, real: bool) {
         let dir = Path::new("/sys/class/net").join(card);
         let _ = fs::remove_dir_all(&dir);
@@ -213,7 +186,6 @@ impl Net {
         }
     }
 
-    /// What this computer gets when it joins.
     fn address(&self) {
         run(&format!("ip addr replace {ME_4}/24 dev eth0"));
         run("ip route replace default via 192.168.7.1 dev eth0 metric 100");
@@ -225,13 +197,11 @@ impl Net {
         fs::write("/run/systemd/resolve/resolv.conf", text).unwrap();
     }
 
-    /// Sends something through the router, so that the kernel has to know where it is.
     fn talk(&self) {
         let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let _ = socket.send_to(b"x", "9.9.9.9:9");
     }
 
-    /// Unplugs the cable for a moment.
     fn replug(&self) {
         at("switch", || run("ip link set me down"));
         sleep(Duration::from_millis(300));
@@ -256,7 +226,6 @@ impl Net {
         }
     }
 
-    /// Lets the guard get to know the network, and then makes that long ago.
     fn known(&mut self) {
         self.start();
         let file = self.dir.join("guard/known");
@@ -271,7 +240,6 @@ impl Net {
         let old = text.lines().map(|l| if l.starts_with("network\t") { format!("{}\t5\n", l.rsplit_once('\t').unwrap().0) } else { format!("{l}\n") });
         fs::write(&file, old.collect::<String>()).unwrap();
         self.start();
-        // Until it has settled into this connection.
         sleep(Duration::from_secs(12));
     }
 
@@ -279,7 +247,6 @@ impl Net {
         guard::findings(&self.dir).unwrap()
     }
 
-    /// An attack that must be told of. `act` is repeated, as attackers do.
     fn attack(&self, name: &str, text: &str, act: impl Fn()) {
         let start = Instant::now();
         let mut told = None;
@@ -293,7 +260,6 @@ impl Net {
         assert!(told.is_some(), "{name}: never told {text:?}, only {:?}", self.all());
     }
 
-    /// Something ordinary that must stay without an alert.
     fn ordinary(&self, name: &str, act: impl FnOnce()) {
         let before = self.all().len();
         act();
@@ -357,7 +323,6 @@ fn another_computer_takes_the_ipv6_routers_address() {
 fn a_rogue_dhcp_server_answers() {
     simulate("a_rogue_dhcp_server_answers", |net| {
         net.known();
-        // What the computer does with such an answer.
         run(&format!("ip route replace default via {OTHER_4} dev eth0 metric 100"));
         net.attack("Rogue DHCP server names itself as router", OTHER, || net.talk());
     });
@@ -402,17 +367,14 @@ fn the_router_is_impersonated_while_joining() {
         sleep(Duration::from_secs(6));
         at("switch", || run("ip link set me up"));
         net.address();
-        // Longer than the guard needs to settle into a connection.
         for _ in 0..36 {
             arp("other", ROUTER_4, OTHER);
             sleep(Duration::from_millis(500));
         }
-        // The real router is heard again.
         net.attack("Router impersonated from the moment of joining", " moved from ", || arp("router", ROUTER_4, ROUTER));
     });
 }
 
-/// Tries to connect to many ports at once.
 fn scan(ports: std::ops::Range<u16>) {
     for port in ports {
         let _ = std::net::TcpStream::connect_timeout(&(ME_4, port).into(), Duration::from_millis(50));

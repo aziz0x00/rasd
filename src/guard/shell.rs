@@ -1,22 +1,13 @@
-//! Finds the commands in a shell script without running it.
-//!
-//! This is not a full shell. It knows enough to tell a command from a word in a list, a comment
-//! or a message, and to see through quotes, `$(...)`, `eval` and `sh -c`.
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Command {
     pub words: Vec<String>,
-    /// Whether it reads what the command before it wrote.
     pub piped: bool,
 }
 
 const MAX_DEPTH: usize = 16;
-/// Stands for what is nested deeper than anyone would write by hand.
 pub const TOO_DEEP: &str = "(code nested too deeply to read)";
-/// Here-documents without an end that are looked for, since each takes a pass over the script.
 const MAX_ENDLESS: usize = 64;
 
-/// Every command in the script, including nested ones.
 pub fn commands(script: &str) -> Vec<Command> {
     let mut out = Vec::new();
     lex(script, 0, &mut out);
@@ -27,7 +18,6 @@ pub fn commands(script: &str) -> Vec<Command> {
     out
 }
 
-/// Variables that are given a plain word, such as `a=np`. With several values, the last counts.
 fn assigned(script: &str) -> Vec<(&str, &str)> {
     let mut out: Vec<(&str, &str)> = Vec::new();
     for part in script.split(['\n', ';']) {
@@ -47,8 +37,6 @@ fn assigned(script: &str) -> Vec<(&str, &str)> {
     out
 }
 
-/// Puts the values of variables into a word. Versions stay as they are, so that an update still
-/// looks like the last one.
 fn fill_in(word: &mut String, values: &[(&str, &str)]) {
     let mut out = String::new();
     for (i, part) in word.split('$').enumerate() {
@@ -71,7 +59,6 @@ fn fill_in(word: &mut String, values: &[(&str, &str)]) {
                 out.push_str(part);
             }
         }
-        // Values can be long, and used often.
         if out.len() > word.len() + (1 << 16) {
             return;
         }
@@ -90,7 +77,6 @@ struct Lexer<'a> {
     s: &'a [u8],
     i: usize,
     out: &'a mut Vec<Command>,
-    /// Ends of here-documents that start after this line, and whether a shell reads them.
     heredocs: Vec<(Vec<u8>, bool)>,
     endless: usize,
 }
@@ -99,7 +85,6 @@ struct Lexer<'a> {
 struct Current {
     words: Vec<String>,
     word: Vec<u8>,
-    /// Whether a word has begun, which an empty pair of quotes also does.
     open: bool,
     piped: bool,
 }
@@ -122,7 +107,6 @@ impl Lexer<'_> {
         self.s.get(self.i + ahead).copied().unwrap_or(0)
     }
 
-    /// Reads commands up to the closing byte, or to the end.
     fn script(&mut self, until: Option<u8>, depth: usize) {
         if depth > MAX_DEPTH {
             self.i = self.s.len();
@@ -147,7 +131,6 @@ impl Lexer<'_> {
                     self.end(&mut c, !or, depth);
                 }
                 b'(' if c.word.ends_with(b"=") => {
-                    // A list. Its words are data, but it can still hold `$(...)`.
                     self.list(depth);
                     c.push(b'(');
                 }
@@ -167,7 +150,6 @@ impl Lexer<'_> {
                     }
                 }
                 b'<' if self.peek(0) == b'<' && self.peek(1) == b'<' => {
-                    // The next word is the input itself.
                     c.end_word();
                     self.i += 2;
                 }
@@ -183,7 +165,6 @@ impl Lexer<'_> {
         self.end(&mut c, false, depth);
     }
 
-    /// Reads one piece of a word, which starts with `b`.
     fn part(&mut self, b: u8, c: &mut Current, depth: usize) {
         match b {
             b'\'' => {
@@ -217,7 +198,6 @@ impl Lexer<'_> {
         }
     }
 
-    /// Reads `$'...'`, in which any byte can be written as a number.
     fn escaped(&mut self, c: &mut Current) {
         c.open = true;
         while self.i < self.s.len() {
@@ -260,7 +240,6 @@ impl Lexer<'_> {
         }
     }
 
-    /// Reads text in which only expansions are special, up to the closing byte.
     fn quoted(&mut self, until: Option<u8>, c: &mut Current, depth: usize) {
         while self.i < self.s.len() {
             let b = self.s[self.i];
@@ -364,7 +343,6 @@ impl Lexer<'_> {
                 }
             }
             let Some(stop) = stop else {
-                // Not a here-document after all, such as a shift in `$((1<<4))`.
                 self.endless += 1;
                 self.i = start;
                 continue;
@@ -380,7 +358,6 @@ impl Lexer<'_> {
         }
     }
 
-    /// Ends a command, and looks inside the ones that run their arguments as a script.
     fn end(&mut self, c: &mut Current, pipes: bool, depth: usize) {
         c.end_word();
         let words = std::mem::take(&mut c.words);
@@ -391,7 +368,6 @@ impl Lexer<'_> {
             let inner = if name == "eval" {
                 Some(words[1..].join(" "))
             } else if is_shell(name) || matches!(name, "su" | "runuser") {
-                // `-c`, or combined with other flags as in `-lc`.
                 let flag = |w: &String| w.starts_with('-') && !w.starts_with("--") && w.ends_with('c');
                 words.iter().position(flag).and_then(|i| words.get(i + 1)).cloned()
             } else {
@@ -412,8 +388,6 @@ impl Lexer<'_> {
     }
 }
 
-/// The command, and if it only runs another, what that may be. Telling an option's value from
-/// the command would take a list of every option, so each word is tried.
 pub fn runs(words: &[String]) -> impl Iterator<Item = &[String]> {
     const WRAPPERS: &[&str] = &[
         "sudo", "doas", "pkexec", "env", "exec", "command", "builtin", "nohup", "setsid", "nice",
@@ -433,7 +407,6 @@ pub fn is_shell(word: &str) -> bool {
     matches!(base(word), "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "ash")
 }
 
-/// Drops what may stand before a command: keywords, variables and the start of a function.
 fn peel(mut words: &[String]) -> &[String] {
     while let Some(w) = words.first() {
         let assignment = w.split_once('=').is_some_and(|(k, _)| {

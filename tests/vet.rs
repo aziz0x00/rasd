@@ -1,6 +1,3 @@
-//! Real downloads into real shells, held by the kernel. Needs root, so it only runs when asked:
-//! RASD_TEST_VET=1 cargo test --test vet
-
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Child, Command};
@@ -32,7 +29,6 @@ fn reads_scripts_before_they_run() {
                 let n = s.read(&mut request).unwrap();
                 let bad = String::from_utf8_lossy(&request[..n]).starts_with("GET /bad");
                 let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\necho ran \"$@\"\n");
-                // What is wrong comes late, when a shell would long have run the start.
                 sleep(Duration::from_millis(150));
                 let _ = s.write_all(if bad { b"echo aGk= | base64 -d | sh\n" } else { b"echo end\n" });
             });
@@ -47,7 +43,6 @@ fn reads_scripts_before_they_run() {
     assert_eq!(run("curl -s URL/good | bash -s a b"), "ran a b\nend\n");
     assert_eq!(run("bash -c \"$(curl -s URL/good)\"; true"), "ran\nend\n");
     assert_eq!(run("echo 'echo own' | bash; (sleep 0.3; echo 'echo late') | sh"), "own\nlate\n");
-    // A script gets data and not a program, and a later command isn't blamed for a download.
     let script = std::env::temp_dir().join(format!("rasd-vet-{}.sh", std::process::id()));
     std::fs::write(&script, "#!/bin/bash\nwc -l\n").unwrap();
     std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();

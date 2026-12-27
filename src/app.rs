@@ -1,20 +1,9 @@
-//! Decides which app a process belongs to.
-//!
-//! No single signal is enough. systemd units are exact when the desktop makes one per app, but
-//! compositors often start everything inside their own unit, and a terminal's unit holds every
-//! command typed in it. So the rules below run from the most to the least specific, and each
-//! answer records which rule produced it.
-
-/// What the rules need to know about one process.
 #[derive(Clone, Debug, Default)]
 pub struct Info {
     pub ppid: i32,
     pub tty: i32,
-    /// From [`program_name`].
     pub name: String,
-    /// Whether a shell runs it, so it is a script or the shell itself.
     pub shell: bool,
-    /// The process's cgroup v2 path.
     pub cgroup: String,
 }
 
@@ -22,19 +11,14 @@ pub struct Info {
 pub enum Via {
     Kernel,
     Container,
-    /// The command typed in a terminal, with everything it started.
     Terminal,
-    /// A systemd unit made for one desktop app.
     AppUnit,
     Service,
-    /// No unit helps, so the topmost ancestor below the session names the app.
     Ancestry,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
-    /// `firefox`, `service:sshd`, `container:1f2e3d4c5b6a` or `kernel`. Containers get their name
-    /// later, from [`crate::container`].
     pub key: String,
     pub via: Via,
 }
@@ -43,13 +27,11 @@ const SHELLS: &[&str] = &[
     "sh", "bash", "zsh", "fish", "dash", "ksh", "ash", "nu", "xonsh", "elvish",
 ];
 
-/// Commands that only run another command.
 pub(crate) const WRAPPERS: &[&str] = &[
     "sudo", "doas", "su", "env", "nohup", "time", "timeout", "nice", "ionice", "setsid", "stdbuf",
     "systemd-run", "uwsm", "uwsm-app", "login",
 ];
 
-/// Programs whose children in a terminal are separate commands.
 const TERMINALS: &[&str] = &[
     "kitty", "foot", "footclient", "alacritty", "ghostty", "konsole", "wezterm", "wezterm-gui",
     "gnome-terminal", "gnome-terminal-server", "kgx", "ptyxis", "ptyxis-agent", "xterm", "st",
@@ -57,10 +39,8 @@ const TERMINALS: &[&str] = &[
     "sshd-session",
 ];
 
-/// Commands that hand something over to another app and take no part in it.
 const OPENERS: &[&str] = &["xdg-open", "gio", "gio-launch-desktop", "gtk-launch", "kde-open", "dex"];
 
-/// Programs that start other apps, so their children are apps of their own.
 const LAUNCHERS: &[&str] = &[
     "systemd", "init", "hyprland", "start-hyprland", "sway", "niri", "river", "labwc", "wayfire",
     "weston", "cosmic-comp", "cosmic-session", "gnome-shell", "gnome-session-binary",
@@ -83,8 +63,6 @@ pub fn is_shell(exe: Option<&str>, comm: &str) -> bool {
     listed(SHELLS, file_name(exe, comm))
 }
 
-/// The program's file name, or the command name if the file is unknown or is one program that
-/// plays many, such as busybox.
 fn file_name<'a>(exe: Option<&'a str>, comm: &'a str) -> &'a str {
     let Some(exe) = exe else { return comm };
     let exe = exe.strip_suffix(" (deleted)").unwrap_or(exe);
@@ -94,23 +72,18 @@ fn file_name<'a>(exe: Option<&'a str>, comm: &'a str) -> &'a str {
     }
 }
 
-/// Names the program a process runs. `first_arg` is only called for interpreters, whose first
-/// argument is the script they run. No other argument is ever read, because arguments can hold
-/// passwords.
 pub fn program_name(
     exe: Option<&str>,
     comm: &str,
     first_arg: impl FnOnce() -> Option<String>,
 ) -> String {
     let mut name = file_name(exe, comm).to_string();
-    // NixOS wraps programs as `.firefox-wrapped`.
     if let Some(inner) = name.strip_prefix('.').and_then(|n| n.strip_suffix("-wrapped")) {
         name = inner.to_string();
     }
     if is_version(&name)
         && let Some(exe) = exe
     {
-        // Self-updating programs live in paths like `claude/versions/2.1.3`.
         let folder = exe.rsplit('/').skip(1);
         name = folder
             .filter(|p| !p.is_empty())
@@ -132,7 +105,6 @@ pub fn program_name(
         let mut script = parts.next().unwrap_or("");
         if matches!(script, "app.asar" | "app" | "main.js" | "index.js" | "cli.js" | "__main__.py")
         {
-            // A generic entry point is named by the folder it sits in.
             script = parts
                 .find(|p| !matches!(*p, "" | "." | "resources" | "dist" | "bin" | "lib" | "src"))
                 .unwrap_or(script);
@@ -150,8 +122,6 @@ fn is_version(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '_'))
 }
 
-/// Lowercases a name and removes anything that could act on the terminal that shows it. Any
-/// process can choose its own name.
 fn clean(name: &str) -> String {
     let name: String = name
         .chars()
@@ -166,7 +136,6 @@ fn is_invisible(c: char) -> bool {
     matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
-/// Applies the rules to one process. `info` looks up any process by id.
 pub fn resolve<'a>(pid: i32, info: impl Fn(i32) -> Option<&'a Info>) -> Option<Group> {
     let me = info(pid)?;
     if pid == 2 || me.ppid == 2 {
@@ -176,7 +145,6 @@ pub fn resolve<'a>(pid: i32, info: impl Fn(i32) -> Option<&'a Info>) -> Option<G
     if let Unit::Container(id) = unit {
         return Some(Group { key: format!("container:{}", clean(&id)), via: Via::Container });
     }
-    // Before services, because a terminal can run as one.
     if on_terminal(me) {
         return Some(Group { key: terminal_job(me, &info), via: Via::Terminal });
     }
@@ -184,26 +152,20 @@ pub fn resolve<'a>(pid: i32, info: impl Fn(i32) -> Option<&'a Info>) -> Option<G
         return Some(Group { key: format!("service:{}", clean(&name)), via: Via::Service });
     }
     let root = session_root(me, &info);
-    // Browsers move only their main process into a unit, so children look at their root's too.
     let app = match (unit, self::unit(&root.cgroup)) {
         (Unit::App(app), _) | (_, Unit::App(app)) => clean(&app),
         _ => return Some(Group { key: root.name.clone(), via: Via::Ancestry }),
     };
-    // A terminal's unit also holds background programs that its commands left behind. And every
-    // browser built on Chromium calls its unit Chromium.
     if listed(TERMINALS, &app) || app == "chromium" {
         return Some(Group { key: root.name.clone(), via: Via::Ancestry });
     }
     Some(Group { key: app, via: Via::AppUnit })
 }
 
-/// Whether the process is attached to a pseudo-terminal, as opposed to a console or nothing.
 fn on_terminal(info: &Info) -> bool {
     (136..=143).contains(&((info.tty >> 8) & 0xfff))
 }
 
-/// The outermost command that is neither a shell nor a wrapper: `cargo` for a compiler that
-/// `cargo` started from a shell.
 fn terminal_job<'a>(me: &'a Info, info: &impl Fn(i32) -> Option<&'a Info>) -> String {
     let mut job = None;
     for p in chain(me, info) {
@@ -218,8 +180,6 @@ fn terminal_job<'a>(me: &'a Info, info: &impl Fn(i32) -> Option<&'a Info>) -> St
     job.unwrap_or(&me.name).clone()
 }
 
-/// The topmost ancestor that was started by the session itself: by a launcher, a script, a
-/// service or a terminal.
 fn session_root<'a>(me: &'a Info, info: &impl Fn(i32) -> Option<&'a Info>) -> &'a Info {
     let mut root = me;
     for p in chain(me, info).skip(1) {
@@ -238,7 +198,6 @@ fn session_root<'a>(me: &'a Info, info: &impl Fn(i32) -> Option<&'a Info>) -> &'
     root
 }
 
-/// A process and its ancestors, excluding init. Bounded, because ids can be reused mid-scan.
 fn chain<'a>(
     me: &'a Info,
     info: &impl Fn(i32) -> Option<&'a Info>,
@@ -251,12 +210,9 @@ enum Unit {
     Container(String),
     App(String),
     Service(String),
-    /// A login session, or a unit that holds many apps.
     Shared,
 }
 
-/// Reads a cgroup path. The deepest unit wins, except that anything in a container is that
-/// container.
 fn unit(cgroup: &str) -> Unit {
     if let Some(id) = cgroup.split('/').find_map(container) {
         return Unit::Container(id);
@@ -289,12 +245,9 @@ fn container(part: &str) -> Option<String> {
 
 fn scope(name: &str) -> Unit {
     if name.starts_with("app-ghostty-surface-transient-") {
-        // Ghostty makes one of these per tab, and doesn't follow the naming rule below.
         return Unit::App("ghostty".into());
     }
     if let Some(app) = name.strip_prefix("app-") {
-        // app[-<launcher>]-<id>-<random>. Dashes inside an id are escaped, and were turned into
-        // DASH above, so splitting is safe.
         let mut parts: Vec<&str> = app.split('-').collect();
         if parts.len() > 1 {
             parts.pop();
@@ -313,7 +266,6 @@ fn service(name: &str) -> Unit {
         return Unit::App(app_id(app.rsplit('-').next().unwrap_or(app)));
     }
     if name.starts_with("dbus-:") {
-        // Named after a bus address, which says less than the program does.
         return Unit::Shared;
     }
     let name = name.replace(DASH, "-");
@@ -326,10 +278,8 @@ fn service(name: &str) -> Unit {
     if holds_apps { Unit::Shared } else { Unit::Service(name) }
 }
 
-/// Stands for a dash that was escaped, until the unescaped ones have been used to split.
 const DASH: char = '\u{1}';
 
-/// Undoes systemd's `\x2d` escaping.
 fn unescape(s: &str) -> String {
     let mut out = Vec::with_capacity(s.len());
     let mut rest = s.as_bytes();
@@ -352,7 +302,6 @@ fn unescape(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Shortens `org.mozilla.firefox` to `firefox`, so the app has one history however it started.
 fn app_id(id: &str) -> String {
     let id = id.replace(DASH, "-");
     let id = id.strip_suffix(".desktop").unwrap_or(&id);
@@ -418,7 +367,6 @@ mod tests {
         }
     }
 
-    /// (pid, parent, on a terminal, program, cgroup)
     fn keys(procs: &[(i32, i32, bool, &str, &str)]) -> HashMap<i32, String> {
         let map: HashMap<i32, Info> = procs
             .iter()
@@ -442,10 +390,8 @@ mod tests {
             (14, 11, true, "sudo", &kitty),
             (15, 14, true, "pacman", &kitty),
             (16, 10, false, "kitten", &kitty),
-            // Left running after its command ended.
             (17, 1, false, "java", &kitty),
             (18, 11, true, "zsh", &kitty),
-            // A second terminal started from the first.
             (20, 11, true, "foot", &kitty),
             (21, 20, true, "bash", &kitty),
             (22, 21, true, "make", &kitty),
@@ -478,7 +424,6 @@ mod tests {
         }
     }
 
-    /// The layout found on a real Hyprland laptop that doesn't use uwsm.
     #[test]
     fn follows_apps_that_move_themselves() {
         let session = "/user.slice/user-1000.slice/session-2.scope";
@@ -487,7 +432,6 @@ mod tests {
         let tab = format!("{APPS}app-ghostty-surface-transient-51.scope");
         let k = keys(&[
             (10, 1, false, "hyprland", session),
-            // Only the main process is in the unit, and the unit has the wrong name.
             (20, 1, false, "brave", &chromium),
             (21, 20, false, "brave", session),
             (22, 21, false, "brave", session),
@@ -534,7 +478,6 @@ mod tests {
         assert_eq!(name(Some("/usr/bin/bash (deleted)"), "bash", Some("./x.sh")), "x.sh");
         assert!(is_shell(Some("/usr/bin/bash (deleted)"), "x.sh"));
         assert!(is_shell(Some("/bin/busybox"), "ash") && !is_shell(Some("/bin/busybox"), "vi"));
-        // Arguments are never looked at for ordinary programs.
         program_name(Some("/usr/bin/mysql"), "mysql", || panic!("read arguments"));
     }
 }

@@ -1,5 +1,3 @@
-//! What packages say about their files: who owns one, and how it should look.
-
 use crate::guard::startup::{Owned, hash, owner};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -11,50 +9,38 @@ use std::process::{Command, Stdio};
 
 const PACMAN: &str = "/var/lib/pacman/local";
 const DPKG: &str = "/var/lib/dpkg/info";
-/// Seconds that installing may take. What happens to a file after that wasn't the package.
 const INSTALLING: i64 = 3600;
 
-/// How a package wants one of its files to be.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Wanted {
     package: usize,
-    /// The rest is missing with dpkg, which doesn't keep it.
     pub mode: Option<u32>,
     pub uid: u32,
     size: u64,
     sum: String,
 }
 
-/// Where a file comes from.
 #[derive(Clone, Copy)]
 pub enum Origin<'a> {
     Package(&'a str, &'a Wanted),
-    /// No package installed it.
     Nobody,
-    /// There is no package manager that Rasd can ask, or it gave no answer.
     Unknown,
 }
 
 #[derive(Default)]
 pub struct Packages {
-    /// Each with the folder or files where the package manager keeps what it knows.
     names: Vec<(String, PathBuf)>,
     files: HashMap<String, Wanted>,
     known: bool,
-    /// Whether nothing was left out, as it is when only one package was read.
     all: bool,
-    /// Files that dpkg says were changed, and whether each holds settings.
     changed: HashMap<String, bool>,
 }
 
-/// Folders whose files matter here. The rest would only fill the memory.
 fn matters(path: &str) -> bool {
     ["/usr/", "/etc/", "/opt/", "/boot/"].iter().any(|d| path.starts_with(d))
         && !["/usr/share/", "/usr/include/", "/usr/src/"].iter().any(|d| path.starts_with(d))
 }
 
-/// What `dpkg -V` says, in lines such as `??5??????   /usr/bin/x`, or with a `c` before the path of
-/// a settings file.
 fn dpkg_changes(text: &str) -> HashMap<String, bool> {
     let read = |line: &str| {
         let (marks, rest) = line.split_once(' ')?;
@@ -70,13 +56,11 @@ fn dpkg_verify(package: Option<&str>) -> HashMap<String, bool> {
     dpkg_changes(&out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default())
 }
 
-/// Debian lists some files under their old place.
 fn now_at(path: &str) -> String {
     let old = ["/bin/", "/sbin/", "/lib"].iter().any(|d| path.starts_with(d));
     if old { format!("/usr{path}") } else { path.to_string() }
 }
 
-/// Undoes how unusual letters are written in a list, as in `a\040b`.
 fn unescape(text: &str) -> String {
     let (b, mut out, mut i) = (text.as_bytes(), Vec::new(), 0);
     while i < b.len() {
@@ -88,16 +72,13 @@ fn unescape(text: &str) -> String {
 }
 
 impl Packages {
-    /// Reads all lists, which takes about a second.
     pub fn load() -> Self {
         Self::pacman(None).or_else(Self::dpkg).or_else(|| Self::rpm(None)).unwrap_or_default()
     }
 
-    /// Reads only what is needed to judge one file.
     pub fn of_file(path: &Path) -> Self {
         match owner(&path.to_string_lossy()) {
             Owned::By(name) => Self::pacman(Some(&name)).or_else(|| Self::rpm(Some(&name)).filter(|_| !Path::new(DPKG).exists())).or_else(|| {
-                // With neither list, as on Alpine, nothing is known about the file.
                 if !Path::new(DPKG).exists() {
                     return None;
                 }
@@ -126,7 +107,6 @@ impl Packages {
             return None;
         }
         let mut p = Packages { known: true, all: only.is_some(), ..Default::default() };
-        // Few enough that their names fit into one command.
         for some in dirs.chunks(1000) {
             let mut gzip = Command::new("gzip");
             gzip.arg("-dc").args(some.iter().map(|d| d.1.join("mtree")));
@@ -141,7 +121,6 @@ impl Packages {
         Some(p)
     }
 
-    /// Reads the lists of several packages, one after another.
     fn read(&mut self, mut lists: impl BufRead, first: usize) {
         let mut package = first;
         let mut started = false;
@@ -199,7 +178,6 @@ impl Packages {
         (!p.files.is_empty()).then_some(p)
     }
 
-    /// What rpm knows, which is as much as pacman does.
     fn rpm(only: Option<&str>) -> Option<Self> {
         let format = "[%{=NAME}\t%{FILEMODES:octal}\t%{FILEUSERNAME}\t%{LONGFILESIZES}\t%{FILEDIGESTS}\t%{FILENAMES}\n]";
         let mut rpm = Command::new("rpm");
@@ -223,7 +201,6 @@ impl Packages {
                 continue;
             };
             let Ok(mode) = u32::from_str_radix(mode, 8) else { continue };
-            // Folders and links are left out, as with the others.
             if mode & libc::S_IFMT != libc::S_IFREG || !all && !matters(path) {
                 continue;
             }
@@ -238,12 +215,10 @@ impl Packages {
         p
     }
 
-    /// Whether these lists can tell where a file is from.
     pub fn cover(&self, path: &Path) -> bool {
         self.all || !self.known || matters(&self.listed(path))
     }
 
-    /// Programs and libraries that dpkg says were changed. `None` without dpkg.
     pub fn changed_by_dpkg(&self) -> Option<Vec<&str>> {
         let some = self.changed.iter().filter(|(p, settings)| !**settings && matters(p) && File::open(p).is_ok());
         let mut some: Vec<&str> = some.map(|(p, _)| &**p).collect();
@@ -251,14 +226,10 @@ impl Packages {
         self.files.values().any(|w| w.mode.is_none()).then_some(some)
     }
 
-    /// Whether there is a package manager that Rasd knows.
     pub fn known(&self) -> bool {
         self.known
     }
 
-    /// The name a path goes by in the lists. A folder on the way can be a link, as `/lib`, `/sbin`
-    /// or `/usr/lib64` often are, while packages list what it leads to. The file itself isn't
-    /// followed: a link to a packaged file is not that file.
     fn listed<'a>(&self, path: &'a Path) -> Cow<'a, str> {
         let as_given = path.to_string_lossy();
         if self.files.contains_key(&*as_given) {
@@ -276,7 +247,6 @@ impl Packages {
         }
     }
 
-    /// Whether the package's own install script gives rights to this file.
     pub fn script_grants(&self, w: &Wanted, path: &Path) -> bool {
         let at = &self.names[w.package].1;
         let scripts = [at.join("install"), PathBuf::from(format!("{}.postinst", at.display()))];
@@ -286,8 +256,6 @@ impl Packages {
         })
     }
 
-    /// Whether a file was touched long after its package was installed. The time of that can't be
-    /// set by hand. `None` if it isn't known, as when the whole disk was copied since.
     pub fn touched_later(&self, w: &Wanted, now: &fs::Metadata) -> Option<bool> {
         let desc = self.names[w.package].1.join("desc");
         let text = fs::read_to_string(&desc).ok()?;
@@ -296,7 +264,6 @@ impl Packages {
         (!copied).then(|| now.ctime() > at + INSTALLING)
     }
 
-    /// Whether a file still holds what its package put into it. `None` if that can't be told.
     pub fn same(&self, w: &Wanted, path: &Path) -> Option<bool> {
         let mut file = File::open(path).ok()?;
         if w.mode.is_none() {
@@ -308,11 +275,10 @@ impl Packages {
         if file.metadata().ok()?.len() != w.size {
             return Some(false);
         }
-        // Most are small, and the largest are read in parts.
         let mut data = Vec::new();
         if w.size < 1 << 20 {
             file.read_to_end(&mut data).ok()?;
-            return Some(hash(data) == w.sum);
+            return Some(hash(&data) == w.sum);
         }
         use sha2::{Digest, Sha256};
         let mut sum = Sha256::new();
@@ -326,7 +292,6 @@ impl Packages {
         Some(sum.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>() == w.sum)
     }
 
-    /// Every file that a program of the system runs or loads early, with how it should be.
     pub fn core(&self) -> Vec<(PathBuf, &str, &Wanted)> {
         let core = |path: &str| {
             let Some(rest) = path.strip_prefix("/usr/") else { return false };
@@ -340,7 +305,6 @@ impl Packages {
 
 #[cfg(test)]
 impl Packages {
-    /// Packages from a list in pacman's form.
     pub fn for_test(names: &[&str], lists: &str) -> Self {
         let names = names.iter().map(|n| (n.to_string(), PathBuf::from("/nonexistent"))).collect();
         let mut p = Packages { names, known: true, all: true, ..Default::default() };
@@ -378,7 +342,6 @@ mod tests {
         let dir = fs::canonicalize(dir).unwrap();
         let p = Packages::for_test(&["pam"], &format!("#mtree\n.{}/lib/pam_a.so size=1 sha256digest=a\n", dir.display()));
         assert!(matches!(p.origin(&dir.join("lib64/pam_a.so")), Origin::Package("pam", _)));
-        // A link to a packaged file, or a file of one's own, still comes from nobody.
         assert!(matches!(p.origin(&dir.join("lib/pam_b.so")), Origin::Nobody));
         assert!(matches!(p.origin(&dir.join("lib64/pam_c.so")), Origin::Nobody));
         let _ = fs::remove_dir_all(dir);

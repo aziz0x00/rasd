@@ -1,9 +1,3 @@
-"""A made-up computer for the demo: its processes, sensors, disks, ports and devices.
-
-demo.py starts this inside namespaces of its own, so nothing here touches the real system. It puts
-made-up files over /proc, /sys, /etc, /run and /home, keeps them moving, and starts the real rasd.
-"""
-
 import fcntl
 import json
 import math
@@ -18,15 +12,14 @@ import time
 from pathlib import Path
 
 HZ, CORES, UID, HOME = 100, 12, 1000, "/home/aziz"
-MEM = 32 << 20  # KiB
-UP = 6 * 86400 + 5 * 3600  # Seconds since the start
+MEM = 32 << 20
+UP = 6 * 86400 + 5 * 3600
 DOCKER = "4f1c9a7be2d05c83" * 4
 USER = f"/user.slice/user-{UID}.slice/user@{UID}.service"
 APP = USER + "/app.slice/app-Hyprland-{}-5d1c.scope"
 SERVICE = "/system.slice/{}.service"
 NVIM = "nvim src/index/merge.rs"
 SLOW = int(os.environ.get("STAGE_SLOW", 1))
-# By program: GiB of address space, and MiB of its memory that other processes share.
 SPACE = {
     "systemd": (0.02, 6), "systemd-journald": (0.05, 9), "systemd-udevd": (0.03, 4), "systemd-resolved": (0.02, 5), "NetworkManager": (0.4, 9), "sshd": (0.01, 2),
     "dockerd": (2.2, 38), "docker-proxy": (1.7, 3), "pipewire": (0.2, 7), "syncthing": (1.4, 20), "Hyprland": (1.2, 45), "waybar": (1.2, 26),
@@ -36,13 +29,10 @@ SPACE = {
 
 
 def now(clock=time.CLOCK_MONOTONIC):
-    """Slowed down like in stage.c."""
     since = time.clock_gettime(time.CLOCK_MONOTONIC) - int(os.environ.get("STAGE_FROM", 0)) / 1e9
     return time.clock_gettime(clock) - since * (SLOW - 1) / SLOW
 
 
-# id, parent, program, arguments, user, unit, terminal, percent of a thread, MiB, threads, started
-# seconds ago, KB/s read and written, KB/s received and sent
 ALL = [
     (1, 0, "/usr/lib/systemd/systemd", "/sbin/init", 0, "/init.scope", 0, 0.1, 9, 1, UP),
     (2, 0, "", "kthreadd", 0, "/", 0, 0, 0, 1, UP),
@@ -87,14 +77,12 @@ ALL = [
     (2934, 2905, "/usr/bin/postgres", "walwriter", 70, f"/system.slice/docker-{DOCKER}.scope", 0, 1.4, 22, 1, UP - 57, 0, 800),
     (7702, 2905, "/usr/bin/postgres", "app orders 172.18.0.4(51288) SELECT", 70, f"/system.slice/docker-{DOCKER}.scope", 0, 24, 174, 1, 1900, 2400, 0),
 ]
-# A package that is being installed while the demo runs, and what the guard says of it.
 INSTALL = [
     (9396, 4180, "/usr/bin/npm", "install", UID, APP.format("ghostty"), 34818, 4, 72, 11, 9, 300, 900, 80, 4),
     (9402, 9396, "/usr/bin/bash", "scripts/postinstall.sh", UID, APP.format("ghostty"), 34818, 6, 9, 1, 3, 40, 0, 2, 31),
 ]
 FAR = (bytes([203, 0, 113, 9]), 4444)
 CALL = "/usr/bin/bash, which has no business on the internet, connected to the internet for the first time, to 203.0.113.9:4444"
-# Open ports: protocol, address, port, process
 PORTS = [
     ("tcp", "0.0.0.0", 22, 610), ("tcp", "0.0.0.0", 22000, 1344), ("udp", "0.0.0.0", 21027, 1344),
     ("tcp", "127.0.0.1", 5432, 671), ("tcp", "127.0.0.1", 5173, 8044), ("tcp", "127.0.0.1", 8384, 1344),
@@ -107,7 +95,6 @@ FILES = [
 
 
 def wave(seed, t, slow=9.0):
-    """Between about 0.5 and 1.5, and never jumping."""
     r = random.Random(seed)
     parts = [(slow * r.uniform(0.6, 1.6) * k, r.uniform(0, 7)) for k in (1, 2.3, 0.45)]
     return 1 + sum(math.sin(t * 6.28 / p + o) * a for (p, o), a in zip(parts, (0.26, 0.18, 0.1)))
@@ -117,14 +104,13 @@ class Stage:
     def __init__(self, root):
         self.root = root
         self.start = now()
-        self.ticks = {}  # Work done so far, by process
+        self.ticks = {}
         self.io = {}
         self.net = {}
         self.open = {}
         self.swap = 0
 
     def put(self, path, text, size=0):
-        """Writes in place, because rasd keeps some files open."""
         data = text if isinstance(text, bytes) else text.encode()
         path = self.root / path
         file = self.open.get(path)
@@ -143,7 +129,6 @@ class Stage:
         path.symlink_to(to)
 
     def still(self):
-        """Everything that stays as it is."""
         for p in ALL:
             pid, _, exe, args, user, unit, *_ = p
             d = f"proc/{pid}"
@@ -223,7 +208,6 @@ class Stage:
         self.put(f"{d}/fdinfo/{fd}", f"pos:\t0\nflags:\t010000{how}\n")
 
     def listen(self):
-        """Real sockets, which the kernel tells rasd about."""
         self.sockets = []
         for i, (kind, addr, port, pid) in enumerate(PORTS):
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM if kind == "tcp" else socket.SOCK_DGRAM)
@@ -250,7 +234,6 @@ class Stage:
             s.sendall(b'HTTP/1.0 200 OK\r\n\r\n{"Name":"/postgres"}')
 
     def move(self, step):
-        """Lets `step` seconds pass."""
         t = now() - self.start
         clock = now(time.CLOCK_BOOTTIME) + float(os.environ["STAGE_BOOT"])
         busy = [0.0] * CORES
@@ -266,7 +249,7 @@ class Stage:
             name = (Path(exe).name if exe else args)[:15]
             begun = self.begun.setdefault(pid, int((self.clock0 - ago) * HZ))
             space, common = SPACE.get("renderer" if "=renderer" in args else name, (0, 0))
-            whole = int(mem * 256 * (0.985 + 0.015 * wave(pid + 1, t, 30)))  # In pages of 4 KiB
+            whole = int(mem * 256 * (0.985 + 0.015 * wave(pid + 1, t, 30)))
             common, space = int(min(common, mem * 0.8) * 256), int(space * (1 << 18))
             pages = whole - common
             state = "R" if cpu > 60 else "S"
@@ -300,7 +283,7 @@ class Stage:
             had[i] += rate * 1024 * step * max(0, wave(pid + 3, t, 7) * 1.7 - 0.7)
         key = struct.pack("=iIQ", pid, 0, begun * (10**9 // HZ))
         app = {"syncthing": "service:syncthing"}
-        seat = sum(app.get(Path(exe).name, Path(exe).name).encode()) % 40 * 6  # As in history.rs
+        seat = sum(app.get(Path(exe).name, Path(exe).name).encode()) % 40 * 6
         apps.append((key, struct.pack("=QQ4i16s", int(had[0]), int(had[1]), 1, 0, 0, 0, Path(exe).name[:15].encode())))
         for i in range(5):
             if pid == 9402:
@@ -351,7 +334,6 @@ class Stage:
 
 
 def alert(guard, stage):
-    """Writes down a finding the way the recorder does, while Rasd is open."""
     ts = int(now(time.CLOCK_REALTIME) + float(os.environ["STAGE_CLOCK"]))
     line = f"{ts}\tConnections\t{CALL}"
     parts = ["", 9402, stage.begun[9402], ts - 3, "", UID, "bash", "npm", "/usr/bin/bash",
@@ -363,7 +345,6 @@ def alert(guard, stage):
 
 
 def causes(guard, stage):
-    """The processes behind two of the findings: one that still runs, and one that has ended."""
     parents = {p[0]: (p[1], Path(p[2]).name if p[2] else p[3]) for p in ALL}
     out = ""
     for line in (guard / "findings").read_text().splitlines():
@@ -406,7 +387,6 @@ exec "$@"
 
 
 def fresh(root):
-    """A computer on which Rasd was only just unpacked."""
     (root / "home/aziz/rasd").mkdir()
     for name in ("rasd", "rasd-recorder", "rasd-setup", "rasd-vet"):
         os.rename(root / "bin" / name, root / "home/aziz/rasd" / name)
@@ -446,7 +426,6 @@ def main():
         lock = open(home / ".local/state/rasd/lock", "w")
         fcntl.flock(lock, fcntl.LOCK_EX)
     if os.fork() == 0:
-        # The commands have to be found before the files of the real system are covered.
         os.environ.update(LD_PRELOAD="/mnt/stage/stage.so", HOME=HOME, USER="aziz", PATH="/mnt/stage/bin:/usr/bin" + ":/home/aziz/.local/bin" * new, STAGE_UID="1000", SHELL="/usr/bin/bash",
                           RASD_DIR=HOME + "/.local/state/rasd", TERM="xterm-256color", COLORTERM="truecolor", LANG="C.UTF-8")
         covers = " && ".join(f"mount --bind /mnt/stage/{d} /{d}" for d in ("etc", "home", "run", "sys", "proc"))

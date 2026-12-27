@@ -1,5 +1,3 @@
-//! What a file or a folder holds, for an alert that is about one.
-
 use super::*;
 
 pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {

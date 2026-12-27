@@ -1,5 +1,3 @@
-//! Just enough of an assembler to write small kernel programs without a compiler for them.
-
 /// Registers. The kernel passes the context in `R1`, results come back in `R0`, calls keep only
 /// `R6` to `R9`, and `FP` is the end of a 512-byte stack.
 #[derive(Clone, Copy)]
@@ -19,7 +17,6 @@ pub enum Size {
 }
 pub use Size::*;
 
-/// Kernel functions that programs may call.
 #[derive(Clone, Copy)]
 pub enum Helper {
     MapLookup = 1,
@@ -57,7 +54,6 @@ impl Asm {
         Label(self.labels.len() - 1)
     }
 
-    /// Makes a label stand for the next instruction.
     pub fn place(&mut self, l: Label) {
         self.labels[l.0] = Some(self.code.len());
     }
@@ -71,15 +67,12 @@ impl Asm {
     pub fn store_value(&mut self, size: Size, dst: Reg, off: i16, value: i32) {
         self.put(0x62 | size as u8, dst, 0, off, value);
     }
-    /// Adds to memory in one step that other processors can't interrupt.
     pub fn atomic_add(&mut self, dst: Reg, off: i16, src: Reg) {
         self.put(0xdb, dst, src as u8, off, 0);
     }
-    /// The same, and `src` becomes what was there before.
     pub fn atomic_fetch_add(&mut self, dst: Reg, off: i16, src: Reg) {
         self.put(0xdb, dst, src as u8, off, 1);
     }
-    /// Keeps only the given bits.
     pub fn mask(&mut self, dst: Reg, bits: i32) {
         self.put(0x57, dst, 0, 0, bits);
     }
@@ -104,12 +97,10 @@ impl Asm {
     pub fn shift_right(&mut self, dst: Reg, bits: i32) {
         self.put(0x77, dst, 0, 0, bits);
     }
-    /// Widens a signed 32-bit number to 64 bits.
     pub fn sign_extend(&mut self, dst: Reg) {
         self.put(0x67, dst, 0, 0, 32);
         self.put(0xc7, dst, 0, 0, 32);
     }
-    /// Turns a 16-bit number from network order into the processor's.
     pub fn swap_network_u16(&mut self, dst: Reg) {
         self.put(0xdc, dst, 0, 0, 16);
     }
@@ -133,7 +124,6 @@ impl Asm {
     pub fn if_any_bit(&mut self, a: Reg, bits: i32, to: Label) {
         self.jump_if(0x45, a, 0, bits, to);
     }
-    /// Compares the lower 32 bits.
     pub fn if_u32_is(&mut self, a: Reg, value: u32, to: Label) {
         self.jump_if(0x16, a, 0, value as i32, to);
     }
@@ -150,7 +140,6 @@ impl Asm {
     pub fn call(&mut self, f: Helper) {
         self.put(0x85, R0, 0, 0, f as i32);
     }
-    /// Loads a map, given its descriptor.
     pub fn map(&mut self, dst: Reg, fd: i32) {
         self.put(0x18, dst, 1, 0, fd);
         self.code.push([0; 8]);

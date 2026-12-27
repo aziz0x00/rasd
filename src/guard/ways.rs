@@ -1,9 +1,3 @@
-//! Tells when a new way into this computer opens: a port, a tunnel, a paired Bluetooth device, or
-//! something plugged in.
-//!
-//! People open ports by hand, to move a file from one device to another, so an open port is only an
-//! alert where it is unusual and others can get to it. The rest is on the quiet list.
-
 use super::cause::Suspect;
 use super::programs::{self, without_numbers};
 use super::reads::{self, Recent};
@@ -22,41 +16,30 @@ pub const PORTS: &str = "Open ports";
 pub const BLUETOOTH: &str = "Bluetooth";
 pub const USB: &str = "USB devices";
 
-/// Seconds between looks at everything but USB.
 pub const EVERY: f64 = 5.0;
-/// Seconds between looks at paired devices while no connection comes or goes.
 const PAIRED_EVERY: f64 = 60.0;
-/// Seconds that Bluetooth may be visible. Settings make it so for up to three minutes to pair.
 const VISIBLE: f64 = 300.0;
-/// Looks at a new USB device, one each second, until it is known what the kernel made of it.
 const USB_LOOKS: u8 = 10;
 
 #[derive(Default)]
 pub struct Ways {
     owners: Owners,
     tunnels: Tunnels,
-    /// What was open at the last look. What is gone by the next one isn't told.
     before: HashSet<String>,
     links: Vec<String>,
     next_paired: f64,
     visible_since: Option<f64>,
-    /// What is plugged in, how often it was looked at, and how it looked while it was new.
     usb: HashMap<(PathBuf, String), (u8, Option<usb::Device>)>,
 }
 
-/// Something open, by the name to remember it by.
 struct Open {
     key: String,
     text: String,
     pid: Option<i32>,
-    /// Whether the firewall keeps others out, if its rules were read.
     blocked: Option<bool>,
-    /// The program's file, where a port is what it opened.
     program: Option<String>,
 }
 
-/// Programs that do what whoever starts them says, so that having opened a port before says
-/// nothing of the next time.
 const DOES_ANYTHING: &[&str] = &["nc", "ncat", "netcat", "socat", "busybox"];
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "fish", "dash", "ksh", "ash"];
 
@@ -64,20 +47,16 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// Whether someone typed the command that runs as this process. What else is between it and the
-/// shell, such as an agent or a script, started it by itself.
 fn by_hand(pid: i32, recent: &Recent) -> bool {
     let above = reads::chain(pid, &[], recent).into_iter().skip(1).map(|p| (p, programs::name(p)));
     let mut started_by = above.skip_while(|p| WRAPPERS.contains(&p.1.as_str()));
     started_by.next().is_some_and(|p| reads::typed_into(p.0, &p.1))
 }
 
-/// Why a port that this opened is nothing to tell of, if it isn't.
 fn usual(g: &Guard, o: &Open, recent: &Recent) -> Option<&'static str> {
     let path = o.program.as_deref()?;
     let name = file_name(path);
     let script = o.pid.filter(|_| connect::is_interpreter(path)).and_then(connect::script_of);
-    // A bare shell that takes connections is how one is let in.
     if SHELLS.contains(&name) || programs::oddity(path).is_some() || script.is_some_and(|s| programs::oddity(&s).is_some()) {
         return None;
     }
@@ -89,8 +68,6 @@ fn usual(g: &Guard, o: &Open, recent: &Recent) -> Option<&'static str> {
     before.then_some("a program that has opened ports before")
 }
 
-/// A name or path without what is another after each start or build: numbers, hashes, and the
-/// folder that an AppImage runs from.
 pub fn steady(text: &str) -> String {
     const HASH: usize = 8;
     let text = match text.strip_prefix("/tmp/.mount_") {
@@ -105,7 +82,6 @@ pub fn steady(text: &str) -> String {
     without_numbers(&parts.collect::<String>())
 }
 
-/// Notes a program as one that opens ports, once that is known to the user or usual.
 fn remember_opener(g: &mut Guard, o: &Open) {
     if let Some(path) = &o.program {
         g.log.memory.set("opener", &steady(path), "yes");
@@ -115,7 +91,6 @@ fn remember_opener(g: &mut Guard, o: &Open) {
 fn open_port(p: &Port, owner: &Owner) -> Open {
     let kind = if p.tcp { "TCP" } else { "UDP" };
     let path = owner.path.as_deref();
-    // A program that lets the kernel pick has another port each time.
     let port = if p.picked { "any".to_string() } else { p.port.to_string() };
     let key = format!("{kind} {port} {} {}", steady(&owner.name), path.map(steady).unwrap_or_default());
     let at = if p.addr.is_unspecified() { String::new() } else { format!(" at {}", p.addr) };
@@ -163,7 +138,6 @@ impl Ways {
         let first = g.first_look("open");
         for o in &open {
             let known = g.log.memory.get("open", &o.key);
-            // One that was kept out, and that the firewall now lets in, is looked at again.
             let let_in = known == Some("blocked") && o.blocked == Some(false);
             if known.is_some() && !let_in {
                 if known != Some("blocked") {
@@ -214,7 +188,6 @@ impl Ways {
             self.visible_since = None;
             return g.log.status(BLUETOOTH, "no adapter".into());
         }
-        // One that was just plugged in may not answer yet.
         let (adapters, silent): (Vec<_>, Vec<_>) = adapters.partition(Result::is_ok);
         let adapters: Vec<_> = adapters.into_iter().flatten().collect();
         let now = time::awake();
@@ -222,7 +195,6 @@ impl Ways {
         let service = bluetooth::has_service();
         let mut text = if adapters.iter().any(|a| a.on) { "on" } else { "adapter off" }.to_string();
         if service {
-            // Pairing makes a connection, so that is when to look.
             if links != self.links || now >= self.next_paired {
                 self.next_paired = now + PAIRED_EVERY;
                 match bluetooth::devices() {
@@ -248,13 +220,10 @@ impl Ways {
             self.visible_since = None;
         } else if now - *self.visible_since.get_or_insert(now) >= VISIBLE {
             g.report_again(BLUETOOTH, "This computer has been visible to every device nearby for 5 minutes".into());
-            // Not again before it was hidden.
             self.visible_since = Some(f64::INFINITY);
         }
     }
 
-    /// Looks for new USB devices. This is cheap enough for every second, which matters, because one
-    /// that types needs no longer than a few.
     pub fn look_at_usb(&mut self, g: &mut Guard, sys: &Path) {
         let first = g.first_look("usb");
         let places = usb::places(sys);
@@ -262,7 +231,6 @@ impl Ways {
         self.usb.retain(|place, device| {
             let there = places.contains(place);
             if !there {
-                // It was only there for a moment.
                 done.extend(device.1.take());
             }
             there
@@ -270,7 +238,6 @@ impl Ways {
         for place in places {
             match self.usb.get_mut(&place) {
                 None => {
-                    // The kernel needs a moment to make a keyboard of it.
                     let device = usb::read(sys, &place.0);
                     if first {
                         done.extend(device.clone());
@@ -280,7 +247,6 @@ impl Ways {
                 Some((looks, device)) if *looks < USB_LOOKS => {
                     *looks += 1;
                     *device = usb::read(sys, &place.0).or(device.take());
-                    // Drivers can take a while, but a keyboard can't wait.
                     if device.as_ref().is_some_and(|d| d.keyboard) || looks.is_multiple_of(USB_LOOKS / 2) {
                         done.extend(device.clone());
                     }
@@ -302,7 +268,6 @@ fn check_usb(g: &mut Guard, d: &usb::Device, first: bool) {
     let powers = d.powers().join(", ");
     let key = format!("{} {}", d.id, d.serial);
     let known = g.log.memory.get("usb", &key).map(String::from);
-    // One that is known and suddenly types is another matter.
     let old = known.as_deref().unwrap_or_default();
     if known.is_some() && d.powers().iter().all(|p| old.contains(p)) {
         return;
@@ -314,14 +279,12 @@ fn check_usb(g: &mut Guard, d: &usb::Device, first: bool) {
     }
 }
 
-/// `adapters` are those that the list of devices covers.
 fn check_paired(g: &mut Guard, adapters: &[String], devices: &[Device]) {
     if adapters.is_empty() {
         return;
     }
     let first = g.first_look("paired");
     let known = g.log.memory.names("paired");
-    // One that was removed is new when it comes back, but not one whose adapter is unplugged.
     for gone in known.iter().filter(|k| !devices.iter().any(|d| d.paired && d.address == **k)) {
         if g.log.memory.get("paired", gone).is_some_and(|a| adapters.iter().any(|b| a == b)) {
             g.log.memory.remove("paired", gone);
@@ -348,7 +311,6 @@ mod tests {
         Open { key: name.into(), text: name.into(), pid: None, blocked, program: program.map(String::from) }
     }
 
-    /// Two looks, as a port has to stay open.
     fn look(w: &mut Ways, g: &mut Guard, open: impl Fn() -> Vec<Open>) {
         for _ in 0..2 {
             w.compare(g, open(), &Recent::new());
@@ -360,7 +322,6 @@ mod tests {
         let mut g = Guard::for_test("unusual-ports");
         let mut w = Ways::default();
         look(&mut w, &mut g, || vec![port("there", Some("/usr/bin/syncthing"), None)]);
-        // It has opened ports before. Python runs whatever it is given, so for it that says nothing.
         look(&mut w, &mut g, || vec![port("again", Some("/usr/bin/syncthing"), Some(false))]);
         look(&mut w, &mut g, || vec![port("first", Some("/usr/bin/python3"), None)]);
         look(&mut w, &mut g, || vec![port("second", Some("/usr/bin/python3"), None)]);
@@ -378,7 +339,6 @@ mod tests {
         look(&mut w, &mut g, || vec![port("web", Some("/tmp/web"), Some(true))]);
         assert_eq!(g.found(), [""; 0]);
         assert_eq!(g.noted(), ["web, which the firewall blocks"]);
-        // Not knowing the rules for a while, as right after a start, changes nothing.
         look(&mut w, &mut g, || vec![port("web", Some("/tmp/web"), None)]);
         assert_eq!(g.found(), [""; 0]);
         for _ in 0..2 {
@@ -394,7 +354,6 @@ mod tests {
         let mut w = Ways::default();
         let open = |names: &[&str]| -> Vec<Open> { names.iter().map(|n| port(n, None, None)).collect() };
         w.compare(&mut g, open(&["sshd"]), &Recent::new());
-        // Gone by the next look.
         w.compare(&mut g, open(&["sshd", "test"]), &Recent::new());
         w.compare(&mut g, open(&["sshd", "web"]), &Recent::new());
         assert_eq!(g.found(), [""; 0]);
@@ -430,7 +389,6 @@ mod tests {
         look("A1", &[]);
         look("A1", std::slice::from_ref(&phone));
         look("A1", std::slice::from_ref(&phone));
-        // The adapter is unplugged for a while.
         look("B2", &[]);
         look("A1", std::slice::from_ref(&phone));
         let mut w = Ways::default();

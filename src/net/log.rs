@@ -1,6 +1,3 @@
-//! How talks are stored: the frames of [`crate::codec`], with another content. Each frame holds
-//! hours, and each hour lists apps, peers and bytes.
-
 use super::counters::{Peer, Talk, merge};
 use crate::codec::{Decoded, Magic, Reader, put, put_signed, quantize, read_frames, restore, seal};
 use crate::row::App;
@@ -10,7 +7,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const MAGIC: Magic = *b"RST\x01";
 
-/// Stands for all peers that weren't kept one by one.
 pub const OTHERS: Peer =
     Peer { addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED), port: 0, udp: false, incoming: false };
 
@@ -18,11 +14,8 @@ const UDP: u8 = 1;
 const INCOMING: u8 = 2;
 const V4: u8 = 4;
 
-/// Who talked to whom in the hour that starts at a Unix time.
 type Hour = (i64, Vec<Talk>);
 
-/// Keeps `n` peers, and adds up the others for each app. A quarter of the places go to incoming
-/// connections first, because one can matter without sending much.
 pub fn keep_top(mut talks: Vec<Talk>, n: usize) -> Vec<Talk> {
     let size = |t: &Talk| std::cmp::Reverse(t.bytes[0].saturating_add(t.bytes[1]));
     talks.sort_by_cached_key(|t| (t.peer == OTHERS, size(t), t.app.clone(), t.peer));
@@ -32,7 +25,6 @@ pub fn keep_top(mut talks: Vec<Talk>, n: usize) -> Vec<Talk> {
     merge(talks)
 }
 
-/// Sorts hours, and merges those with the same start.
 pub fn tidy(mut hours: Vec<Hour>) -> Vec<Hour> {
     hours.sort_by_key(|h| h.0);
     hours
@@ -42,7 +34,6 @@ pub fn tidy(mut hours: Vec<Hour>) -> Vec<Hour> {
 }
 
 pub fn encode(hours: &[Hour], level: i32) -> io::Result<Vec<u8>> {
-    // Sorted, so that similar things are close together.
     let mut hours = hours.to_vec();
     hours.iter_mut().for_each(|h| h.1.sort_by(|a, b| (&a.app, a.peer).cmp(&(&b.app, b.peer))));
     let all: Vec<&Talk> = hours.iter().flat_map(|h| &h.1).collect();
@@ -100,7 +91,6 @@ fn decode(payload: &[u8]) -> Option<Vec<Hour>> {
         lengths.push((last, p.count()?));
     }
     let total = lengths.iter().map(|l| l.1).sum::<usize>();
-    // Every talk takes at least one byte, so this can't ask for more memory than the payload.
     if total > payload.len() {
         return None;
     }
@@ -129,7 +119,6 @@ fn decode(payload: &[u8]) -> Option<Vec<Hour>> {
     Some(lengths.into_iter().map(|(ts, n)| (ts, talks.by_ref().take(n).collect())).collect())
 }
 
-/// Reads every intact frame.
 pub fn read(data: &[u8]) -> Decoded<Hour> {
     read_frames(MAGIC, data, decode)
 }

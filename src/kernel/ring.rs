@@ -11,9 +11,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
-/// Places in a circle that a lot goes through. A power of two, as all are.
 pub const PLACES: u32 = 4096;
-/// The largest entry.
 const LARGEST: usize = 1024;
 
 pub fn four(entry: &[u8], at: i16) -> u32 {
@@ -24,7 +22,6 @@ pub fn eight(entry: &[u8], at: i16) -> u64 {
     entry.get(at as usize..).and_then(|e| e.first_chunk()).map_or(0, |b| u64::from_ne_bytes(*b))
 }
 
-/// Text that ends at a zero byte, or fills its place.
 pub fn text(entry: &[u8], at: i16, len: i16) -> String {
     let part = entry.get(at as usize..(at + len) as usize).unwrap_or_default();
     String::from_utf8_lossy(part.split(|b| *b == 0).next().unwrap_or_default()).into_owned()
@@ -33,7 +30,6 @@ pub fn text(entry: &[u8], at: i16, len: i16) -> String {
 #[derive(Debug, PartialEq, Eq)]
 enum State {
     Complete,
-    /// Still being written.
     Unfinished,
     Overwritten,
 }
@@ -52,22 +48,17 @@ fn state(entry: &[u8], number: u64) -> State {
 struct Tables {
     ring: OwnedFd,
     count: OwnedFd,
-    /// Tells this setup from a later one.
     id: (u64, u64),
 }
 
-/// Reads one circle.
 pub struct Ring {
     pin: PathBuf,
     count_pin: PathBuf,
     size: usize,
     places: u64,
     tables: Option<Tables>,
-    /// How many have been read.
     read: u64,
-    /// How many were overwritten before they could be read.
     pub missed: u64,
-    /// How far an earlier reader got, and in which setup.
     before: Option<(u64, u64)>,
 }
 
@@ -77,8 +68,6 @@ impl Ring {
         Ring { pin, count_pin, size, places: places as u64, tables: None, read: 0, missed: 0, before: None }
     }
 
-    /// The entries since the last call, or `None` if the kernel doesn't write them. The first call
-    /// returns what is still there.
     pub fn read(&mut self) -> Option<Vec<Vec<u8>>> {
         let id = fs::metadata(&self.pin).ok().map(|m| (m.dev(), m.ino()))?;
         let known = self.missed;
@@ -97,23 +86,19 @@ impl Ring {
         }
         let entries = self.read_new().ok();
         if new {
-            // What was overwritten before anyone was there to read it isn't missed.
             self.missed = known;
         }
         entries
     }
 
-    /// How many entries there are that haven't been read.
     pub fn waiting(&self) -> u64 {
         self.count().map_or(0, |c| c.saturating_sub(self.read))
     }
 
-    /// Which setup is read, and how far, for a later reader to go on from.
     pub fn position(&self) -> Option<(u64, u64)> {
         self.tables.as_ref().map(|t| (t.id.1, self.read)).or(self.before)
     }
 
-    /// Leaves out what an earlier reader has already read.
     pub fn resume(&mut self, before: (u64, u64)) {
         self.before = Some(before);
     }
@@ -143,13 +128,11 @@ impl Ring {
             match state(&entry, self.read + 1) {
                 State::Complete => out.push((self.read, entry)),
                 State::Overwritten => self.missed += 1,
-                // It takes a moment, unless something went wrong with this one.
                 State::Unfinished if count - self.read < 64 => break,
                 State::Unfinished => self.missed += 1,
             }
             self.read += 1;
         }
-        // Whatever the kernel may have begun to overwrite meanwhile can be half of each.
         let oldest = self.count()?.saturating_sub(self.places - 1);
         let read = out.len();
         out.retain(|(at, _)| *at >= oldest);

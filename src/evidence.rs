@@ -1,9 +1,3 @@
-//! What Rasd puts before an agent about files: those that an alert names, and those that it asks
-//! about. The agent can open nothing itself, and what it is given goes to the company behind its
-//! model. So only this goes: that a file is there, what kind it is, and the start of it where it is
-//! a program or something that gets run, and doesn't look like it holds secrets. Of a folder, only
-//! the names in it go.
-
 use crate::guard::{self, Finding};
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -16,38 +10,27 @@ use std::thread;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
-/// Files of one alert that are looked at.
 const FILES: usize = 3;
-/// How much of a file is read, and how many lines of it go.
 const BYTES: u64 = 2048;
 const LINES: usize = 40;
-/// The same for a file that the agent asked for.
 const MORE_BYTES: u64 = 8192;
 const MORE_LINES: usize = 150;
-/// Names in a folder that are told.
 const ENTRIES: usize = 80;
-/// Files that a shell runs as it starts, which have no first line that says so.
 const SHELL_FILES: [&str; 8] = [".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zprofile", ".zshenv", "config.fish"];
-/// Folders that hold keys and passwords.
 const CLOSED: [&str; 9] =
     [".ssh", ".gnupg", ".aws", ".kube", ".docker", ".password-store", "gcloud", "keyrings", ".mozilla"];
-/// In the name of a file that may hold them.
 const NAMES: [&str; 8] = ["history", "secret", "token", "password", "passwd", "credential", "shadow", ".env"];
-/// In a line that may hold one.
 const WORDS: [&str; 18] = [
     "password", "passwd", "secret", "token", "api_key", "apikey", "api-key", "authorization", "bearer", "credential",
     "cookie", "pass=", "pwd=", "_pass", "psk", "privatekey", "private_key", "access_key",
 ];
 
-/// Runs what reads files, and gives up on it where it doesn't come back: a mount that doesn't
-/// answer, which anyone can make, would hold the recorder up for as long.
 pub fn in_time<T: Send + 'static>(seconds: u64, read: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (tell, told) = mpsc::channel();
     thread::Builder::new().name("evidence".into()).spawn(move || tell.send(read())).ok()?;
     told.recv_timeout(Duration::from_secs(seconds)).ok()
 }
 
-/// What is there now of what an alert names.
 pub fn about(f: &Finding, program: Option<&str>) -> String {
     let home = env::var("HOME").unwrap_or_default();
     let mut places: Vec<PathBuf> = Vec::new();
@@ -65,12 +48,10 @@ pub fn about(f: &Finding, program: Option<&str>) -> String {
     places.iter().map(|p| file(p, BYTES, LINES)).collect()
 }
 
-/// What a file is, and how it begins if that can go.
 pub fn read(path: &Path) -> String {
     file(path, MORE_BYTES, MORE_LINES)
 }
 
-/// The names in a folder, those that changed last first.
 pub fn folder(path: &Path) -> String {
     let real = fs::canonicalize(path).unwrap_or_else(|_| path.into());
     if closed(&real) || real.starts_with("/proc") {
@@ -98,7 +79,6 @@ pub fn folder(path: &Path) -> String {
 fn file(path: &Path, bytes: u64, lines: usize) -> String {
     let name = guard::plain(&path.display().to_string());
     let mut out = format!("  File now:   {name}: ");
-    // What it leads to counts, or a link could stand for any file.
     let Ok((real, meta)) = fs::canonicalize(path).and_then(|p| Ok((p.clone(), fs::metadata(p)?))) else {
         return out + "not there, or out of reach\n";
     };
@@ -115,21 +95,17 @@ fn file(path: &Path, bytes: u64, lines: usize) -> String {
     out
 }
 
-/// Whether a file may hold keys, passwords or what someone typed.
 fn closed(path: &Path) -> bool {
     let inside = path.components().any(|c| CLOSED.iter().any(|d| c.as_os_str() == *d));
     let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().to_lowercase());
     inside || NAMES.iter().any(|w| name.contains(w)) || [".pem", ".key"].iter().any(|e| name.ends_with(e))
 }
 
-/// The first lines of a program or of what gets run.
 fn start(path: &Path, size: u64, lines: usize) -> Option<String> {
     if closed(path) {
         return None;
     }
-    // Not to hang on what was swapped for a pipe meanwhile.
     let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path).ok()?;
-    // A folder above it may have been swapped for a link to another since it was looked at.
     let opened = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
     if opened != path || !file.metadata().ok()?.is_file() {
         return None;
@@ -151,7 +127,6 @@ fn start(path: &Path, size: u64, lines: usize) -> Option<String> {
     let mut out = String::new();
     for l in text.lines().take(lines) {
         let holds = secret(l);
-        // Its value can stand on the next line.
         let left_out = holds || follows;
         follows = holds && l.trim_end().ends_with([':', '=', '\\']);
         out += &format!("  | {}\n", if left_out { "(left out: it may hold a secret)".into() } else { guard::plain(l) });
@@ -162,14 +137,11 @@ fn start(path: &Path, size: u64, lines: usize) -> Option<String> {
     Some(out)
 }
 
-/// Whether a line may hold a key or a password: it says so, or it has a long run of mixed letters
-/// and digits.
 fn secret(line: &str) -> bool {
     let lower = line.to_lowercase();
     let long = line
         .split(|c: char| !(c.is_ascii_alphanumeric() || "+=_-".contains(c)))
         .any(|w| w.len() >= 24 && w.contains(|c: char| c.is_ascii_digit()) && w.contains(|c: char| c.is_ascii_alphabetic()));
-    // Base64 holds slashes too, and unlike a path mixes all of these.
     let encoded = line.split(|c: char| !(c.is_ascii_alphanumeric() || "+=/".contains(c))).any(|w| {
         w.len() >= 32 && !w.starts_with('/') && [char::is_ascii_digit, char::is_ascii_uppercase, char::is_ascii_lowercase].iter().all(|is| w.chars().any(|c| is(&c)))
     });
@@ -199,15 +171,12 @@ mod tests {
             assert!(!read(&dir.join(name)).contains("private"), "{name}");
         }
         assert!(read(&dir.join("gone")).contains("not there"));
-        // Outside the folders for temporary files, only what gets run is shown.
         let kept = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         assert!(!read(&kept).contains("It begins"));
-        // Forms that a password or a key often has.
         for line in ["DB_PASS=hunter2", "Environment=MYSQL_PWD=x", "key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYzEXAMPLEKEY"] {
             assert!(secret(line), "{line}");
         }
         assert!(!secret("exec /usr/lib/x86_64-linux-gnu/Thing2/bin --once"));
-        // Of a folder only names are told, and of one with keys nothing.
         assert!(folder(&dir).contains(".ssh/") && !folder(&dir).contains("a.example"));
         assert!(!folder(&dir.join(".ssh")).contains("config"));
         assert!(!read(Path::new("/proc/self/environ")).contains("It begins"));

@@ -1,12 +1,3 @@
-//! What the firewall does with a connection that another computer starts.
-//!
-//! Only root may read the rules. `rasd-setup firewall` reads them once a minute with the kernel's
-//! own tools and leaves them in [`RULES`] for one user, and they are judged here. ufw, firewalld,
-//! nftables and iptables all end up in those listings, so there is one way for all of them.
-//!
-//! A port is only called blocked when nothing in the rules lets a new connection to it through. A
-//! rule that lets in some senders counts as open. A rule that can't be followed makes it unknown.
-
 use super::ports::Port;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -17,11 +8,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// Where the rules are left, for one user to read.
 pub const RULES: &str = "/run/rasd/firewall/rules";
-/// Older than this, and they say nothing about now.
 const FRESH: u64 = 180;
-/// What holds words apart in nft's listing besides spaces. In iptables' one, a comma joins a list.
 const NFT: &[char] = &[',', '{', '}', ';'];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -41,13 +29,10 @@ impl Access {
     }
 }
 
-/// How well a rule fits a new connection. The least of its tests counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Fit {
     No,
-    /// There is a test that can't be followed.
     Unclear,
-    /// It fits some senders.
     Some,
     All,
 }
@@ -70,16 +55,13 @@ struct Arrives<'a> {
     v6: bool,
     tcp: bool,
     port: u16,
-    /// As the kernel numbers it: to this computer, to all, or to a group.
     kind: u8,
     from: &'a str,
 }
 
 struct Chain {
-    /// Which table it is in. Chains only lead to others of the same one.
     table: usize,
     name: String,
-    /// Whether what comes in goes through it, and what happens at its end.
     input: Option<bool>,
     v4: bool,
     v6: bool,
@@ -89,18 +71,13 @@ struct Chain {
 #[derive(Default)]
 pub struct Firewall {
     chains: Vec<Chain>,
-    /// What is in each named set or map, by table.
     sets: HashMap<(usize, String), Vec<String>>,
-    /// Whether the chains are those of iptables' own listing, by table.
     old: Vec<bool>,
 }
 
-/// What a chain does with what reaches it.
 #[derive(Clone, Copy, Default)]
 struct End {
-    /// Whether something lets it in, and whether that is sure.
     lets: Option<Access>,
-    /// Whether some of it comes back to the chain that led here.
     back: bool,
 }
 
@@ -114,7 +91,6 @@ fn sure(fit: Fit) -> Access {
     if fit == Fit::Unclear { Access::Unknown } else { Access::Open }
 }
 
-/// The words of a line, split at `between` too. What is in quotes is one word.
 fn words(line: &str, between: &[char]) -> Vec<String> {
     let mut out = Vec::new();
     let (mut word, mut quoted) = (String::new(), false);
@@ -146,7 +122,6 @@ fn words(line: &str, between: &[char]) -> Vec<String> {
     out
 }
 
-/// The lines of nft's listing, with those of a list in braces joined.
 fn joined(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut open = 0i32;
@@ -176,7 +151,6 @@ fn joined(text: &str) -> Vec<String> {
 }
 
 impl Firewall {
-    /// The rules as last read, if that was a short while ago.
     pub fn read() -> Option<Firewall> {
         Firewall::read_from(Path::new(RULES))
     }
@@ -189,7 +163,6 @@ impl Firewall {
         Some(Firewall::parse(&fs::read_to_string(path).ok()?))
     }
 
-    /// Reads what [`list`] put together.
     pub fn parse(text: &str) -> Firewall {
         let mut parts: HashMap<&str, String> = HashMap::new();
         let mut part = "";
@@ -245,8 +218,6 @@ impl Firewall {
         any
     }
 
-    /// `taken` tells which of IPv4 and IPv6 have their rules from iptables already, which lists
-    /// them better than nft does.
     fn nft(&mut self, text: &str, taken: [bool; 2]) {
         let lines = joined(text);
         let mut lines = lines.iter().map(String::as_str);
@@ -329,7 +300,6 @@ impl Firewall {
         end
     }
 
-    /// The tests of a rule, and each thing that it may then do.
     fn nft_rule(&self, table: usize, rule: &[String], at: &Arrives) -> (Fit, Vec<(Fit, String, String)>) {
         let word = |i: usize| rule.get(i).map_or("", String::as_str);
         let (mut fit, mut then, mut i) = (Fit::All, Vec::new(), 0);
@@ -398,7 +368,6 @@ impl Firewall {
                 fit = fit.min(Fit::Unclear);
                 continue;
             }
-            // Negated or not, a test of one protocol's field fits none of another.
             if matches!((key, at.tcp, at.v6), ("tcp", false, _) | ("udp", true, _) | ("v4", _, true) | ("v6", _, false)) {
                 return (Fit::No, Vec::new());
             }
@@ -409,8 +378,6 @@ impl Firewall {
             i += usize::from(not || word(i) == "==");
             let map = word(i) == "vmap";
             i += usize::from(map);
-            // What it is held against: a list in braces, a named set, or words joined by commas,
-            // which are apart by now.
             let mut values: Vec<&str> = Vec::new();
             if word(i) == "{" {
                 i += 1;
@@ -420,7 +387,6 @@ impl Firewall {
                 }
                 i += 1;
             } else if let Some(name) = word(i).strip_prefix('@') {
-                // An empty one holds nothing.
                 values.extend(self.sets.get(&(table, name.to_string())).into_iter().flatten().map(String::as_str));
                 i += 1;
             } else {
@@ -449,10 +415,8 @@ impl Firewall {
         (fit, then)
     }
 
-    /// What happens to a new connection to this port.
     fn arrives(&self, at: &Arrives) -> Access {
         let ins = self.chains.iter().filter(|c| c.input.is_some() && if at.v6 { c.v6 } else { c.v4 });
-        // Every one of them has to let it in.
         ins.map(|chain| {
             let mut end = self.walk(chain, at, 0);
             if end.back && chain.input == Some(true) {
@@ -464,9 +428,7 @@ impl Firewall {
         .unwrap_or(Access::Open)
     }
 
-    /// Whether another computer can start a connection to this port, over any of the links.
     pub fn access(&self, tcp: bool, port: u16, addr: IpAddr, links: &[String]) -> Access {
-        // One that listens on every IPv6 address mostly takes IPv4 as well.
         let families: &[bool] = match addr {
             IpAddr::V4(_) => &[false],
             IpAddr::V6(a) if a.is_unspecified() => &[false, true],
@@ -494,7 +456,6 @@ impl Firewall {
         self.access(port.tcp, port.port, port.addr, links)
     }
 
-    /// Whether it keeps out what nothing asked for, judged by a port that no rule would name.
     pub fn on(&self, links: &[String]) -> Option<bool> {
         let any = |tcp| self.access(tcp, 1, IpAddr::from([0u16; 8]), links);
         match any(true).max(any(false)) {
@@ -505,7 +466,6 @@ impl Firewall {
     }
 }
 
-/// How well a test with these values fits.
 fn holds(key: &str, values: &[&str], at: &Arrives) -> Fit {
     let number = |v: &str| v.strip_prefix("0x").map_or_else(|| v.parse::<u32>().ok(), |h| u32::from_str_radix(h, 16).ok());
     let port = |values: &[&str]| {
@@ -523,7 +483,6 @@ fn holds(key: &str, values: &[&str], at: &Arrives) -> Fit {
     let any = |found: &dyn Fn(&str) -> bool| Fit::when(values.iter().any(|v| found(v)));
     let link = |name: &str| name.strip_suffix('*').map_or(at.from == name, |start| at.from.starts_with(start));
     match key {
-        // The protocol and the family were looked at before.
         "tcp" | "udp" | "port" => port(values),
         "sport" | "v4" | "v6" => Fit::Some,
         "iif" if at.from.is_empty() => if values.iter().all(|v| *v == "lo") { Fit::No } else { Fit::Some },
@@ -531,16 +490,13 @@ fn holds(key: &str, values: &[&str], at: &Arrives) -> Fit {
         "proto" => any(&|v| number(v) == Some(if at.tcp { 6 } else { 17 }) || v == if at.tcp { "tcp" } else { "udp" }),
         "family" => any(&|v| number(v) == Some(if at.v6 { 10 } else { 2 }) || v == if at.v6 { "ipv6" } else { "ipv4" }),
         "pkttype" => any(&|v| number(v) == Some(at.kind.into()) || v == ["host", "broadcast", "multicast"][at.kind as usize]),
-        // A new connection.
         "state" => any(&|v| number(v).is_some_and(|n| n & 8 != 0) || v == "new"),
-        // Nothing that comes straight to a port was sent on by this computer.
         "status" => any(&|v| number(v).is_none_or(|n| n & 0x30 == 0) && v != "dnat"),
         "fib" => any(&|v| number(v) == Some([2, 3, 5][at.kind as usize]) || v == ["local", "broadcast", "multicast"][at.kind as usize]),
         _ => Fit::Unclear,
     }
 }
 
-/// The same for a rule as iptables lists it.
 fn iptables_rule(rule: &[String], at: &Arrives) -> (Fit, Vec<(Fit, String, String)>) {
     let (mut fit, mut then, mut i, mut not) = (Fit::All, Vec::new(), 0, false);
     while i < rule.len() {
@@ -579,7 +535,6 @@ fn iptables_rule(rule: &[String], at: &Arrives) -> (Fit, Vec<(Fit, String, Strin
             "--src-type" => Fit::Some,
             "--pkt-type" => Fit::when(value == ["unicast", "broadcast", "multicast"][at.kind as usize]),
             _ => {
-                // What it takes can't be known, so it ends where the next option starts.
                 i -= 1;
                 while rule.get(i).is_some_and(|w| !w.starts_with('-') && w != "!") {
                     i += 1;
@@ -592,20 +547,16 @@ fn iptables_rule(rule: &[String], at: &Arrives) -> (Fit, Vec<(Fit, String, Strin
     (fit, then)
 }
 
-/// The links that others can come in over: those that are up and lead out of this computer, and
-/// not those to its own containers.
 pub fn links() -> Vec<String> {
     let all = fs::read_dir("/sys/class/net").into_iter().flatten().flatten();
     let outside = all.filter(|link| {
         let file = |name: &str| fs::read_to_string(link.path().join(name)).unwrap_or_default();
-        // A card, or a tunnel to other computers.
         let leads_out = link.path().join("device").exists() || file("type").trim() == "65534";
         leads_out && file("operstate").trim() != "down"
     });
     outside.filter_map(|link| link.file_name().into_string().ok()).collect()
 }
 
-/// The rules as the kernel's tools list them. Only root gets them.
 pub fn list() -> io::Result<String> {
     let run = |program: &str, args: &[&str]| -> io::Result<Option<String>> {
         let path = OsString::from("/usr/sbin:/usr/bin:/sbin:/bin");
@@ -632,7 +583,6 @@ pub fn list() -> io::Result<String> {
             out += &rules;
             listed = true;
         }
-        // Rules of the old kind, next to those of the new one.
         if fs::read_to_string(names).is_ok_and(|n| n.lines().any(|l| l == "filter")) {
             out += &run(old, &["-t", "filter"])?.ok_or_else(|| io::Error::other(format!("{old} is missing")))?;
         }
@@ -647,7 +597,6 @@ pub fn list() -> io::Result<String> {
 mod tests {
     use super::*;
 
-    /// Whether another computer on the Wi-Fi gets to a port, over IPv4 and over IPv6.
     fn reach(rules: &Firewall, tcp: bool, port: u16) -> [Access; 2] {
         ["0.0.0.0", "fe80::1"].map(|a| rules.access(tcp, port, a.parse().unwrap(), &["wlan0".into()]))
     }
@@ -672,7 +621,6 @@ mod tests {
         }
         assert_eq!(reach(&rules, true, 22), [Access::Open, Access::Blocked]);
         assert_eq!(reach(&rules, true, 9999), CLOSED);
-        // A rule for TCP says nothing of UDP, also when it is turned around.
         assert_eq!(reach(&rules, false, 80), CLOSED);
         assert_eq!(reach(&rules, false, 9999), [Access::Open, Access::Blocked]);
         assert_eq!(rules.on(&["wlan0".into()]), Some(true));
@@ -683,17 +631,13 @@ mod tests {
         let rules = nft("policy drop;\n\t\tmeta mark 0x00000001 tcp dport 22 accept", "");
         assert_eq!(reach(&rules, true, 22), [Access::Unknown; 2]);
         assert_eq!(reach(&rules, true, 23), CLOSED);
-        // Dropping some senders is no firewall, and neither is none at all.
         assert_eq!(nft("policy accept;\n\t\tip saddr 1.2.3.4 drop", "").on(&[]), Some(false));
         assert_eq!(Firewall::parse("#rasd nft\n").on(&[]), Some(false));
-        // Every chain that sees what comes in has to let it in.
         let two = "table ip a {\n\tchain b {\n\t\ttype filter hook input priority 9; policy accept;\n\t\ttcp dport 22 drop\n\t}\n}\n";
         let both = Firewall::parse(&format!("#rasd nft\ntable inet c {{\n\tchain d {{\n\t\ttype filter hook input priority 0; policy accept;\n\t}}\n}}\n{two}"));
         assert_eq!(reach(&both, true, 22), [Access::Blocked, Access::Open]);
     }
 
-    /// As ufw sets it up, which iptables lists. nft's listing of the same table hides what the
-    /// rules test, so it is left out.
     #[test]
     fn reads_iptables_own_listing() {
         let listing = "*filter\n:INPUT DROP [0:0]\n:user - [0:0]\n-A INPUT -i lo -j ACCEPT\n\
@@ -710,7 +654,6 @@ mod tests {
         }
         assert_eq!(reach(&rules, false, 53)[0], Access::Open);
         assert_eq!(reach(&rules, true, 23)[0], Access::Blocked);
-        // Nothing was set up for IPv6 here.
         assert_eq!(reach(&rules, true, 23)[1], Access::Open);
     }
 }

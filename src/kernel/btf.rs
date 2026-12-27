@@ -1,12 +1,10 @@
-//! Looks up functions and structure layouts in the kernel's own type information, so that one
-//! build of Rasd fits every kernel.
-
 use std::collections::HashMap;
 
 const PTR: u32 = 2;
 const ARRAY: u32 = 3;
 const STRUCT: u32 = 4;
 const UNION: u32 = 5;
+const ENUM: u32 = 6;
 const FUNC: u32 = 12;
 const FUNC_PROTO: u32 = 13;
 
@@ -14,9 +12,7 @@ const FUNC_PROTO: u32 = 13;
 struct Type {
     name: u32,
     info: u32,
-    /// Its size, or the type it refers to.
     size: u32,
-    /// Where its members or parameters start.
     more: usize,
 }
 
@@ -35,7 +31,6 @@ pub struct Btf {
     types: Vec<Type>,
 }
 
-/// A kernel function that can be hooked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Func {
     pub id: u32,
@@ -54,7 +49,6 @@ impl Btf {
         let word = |at| u32_at(&data, at).map(|v| v as usize);
         let header = word(4)?;
         let (from, len, strings) = (header + word(8)?, word(12)?, header + word(16)?);
-        // Type 0 stands for void.
         let mut types = vec![Type { name: 0, info: 0, size: 0, more: 0 }];
         let mut at = from;
         while at < from + len {
@@ -68,9 +62,8 @@ impl Btf {
                 1 | 14 | 17 => 4,
                 ARRAY => 12,
                 STRUCT | UNION | 15 | 19 => 12 * t.len(),
-                6 | FUNC_PROTO => 8 * t.len(),
+                ENUM | FUNC_PROTO => 8 * t.len(),
                 PTR | 7..=FUNC | 16 | 18 => 0,
-                // The size of an unknown kind is unknown too, so nothing after it can be read.
                 _ => return None,
             };
             types.push(t);
@@ -83,7 +76,6 @@ impl Btf {
         text.split(|b| *b == 0).next().unwrap_or_default()
     }
 
-    /// Finds functions by name.
     pub fn funcs(&self, names: &[&'static str]) -> HashMap<&'static str, Func> {
         let mut found = HashMap::new();
         for (id, t) in self.types.iter().enumerate().filter(|(_, t)| t.kind() == FUNC) {
@@ -97,14 +89,17 @@ impl Btf {
         found
     }
 
-    /// Finds the type that describes a tracepoint's arguments.
     pub fn tracepoint(&self, name: &str) -> Option<u32> {
         let name = format!("btf_trace_{name}");
         self.types.iter().position(|t| t.kind() == 8 && self.name(t.name) == name.as_bytes()).map(|i| i as u32)
     }
 
-    /// The offset in bytes of a member, such as `sock` and `__sk_common.skc_daddr`. Members of
-    /// unnamed structures inside it are found too.
+    pub fn choice(&self, list: &str, name: &str) -> Option<u32> {
+        let list = self.types.iter().find(|t| t.kind() == ENUM && t.len() > 0 && self.name(t.name) == list.as_bytes())?;
+        let named = |at: &usize| u32_at(&self.data, *at).is_some_and(|n| self.name(n) == name.as_bytes());
+        (0..list.len()).map(|i| list.more + 8 * i).find(named).and_then(|at| u32_at(&self.data, at + 4))
+    }
+
     pub fn offset(&self, structure: &str, path: &str) -> Option<i16> {
         let named = |t: &&Type| t.kind() == STRUCT && t.len() > 0 && self.name(t.name) == structure.as_bytes();
         let mut within = *self.types.iter().find(named)?;
@@ -127,7 +122,6 @@ impl Btf {
             let own = u32_at(&self.data, at)?;
             let (id, mut bits) = (u32_at(&self.data, at + 4)?, u32_at(&self.data, at + 8)?);
             if t.info >> 31 != 0 {
-                // The upper bits hold the width of a bit field.
                 bits &= 0xff_ffff;
             }
             if own != 0 {
@@ -138,7 +132,6 @@ impl Btf {
         })
     }
 
-    /// Follows a type through its aliases and qualifiers.
     fn plain(&self, mut id: u32) -> Option<Type> {
         for _ in 0..32 {
             let t = *self.types.get(id as usize)?;
@@ -155,7 +148,6 @@ impl Btf {
 mod tests {
     use super::*;
 
-    /// `struct outer { int a; union { int b; struct { int c; int d; }; }; } ` and a function.
     fn sample() -> Vec<u8> {
         let strings = b"\0a\0b\0c\0d\0outer\0call\0btf_trace_start\0";
         let kind = |k: u32, n: u32| k << 24 | n;

@@ -1,5 +1,3 @@
-//! A grid of character cells, and the shapes that every page is made of.
-
 use super::Act;
 use super::select::{Cut, Source};
 use super::theme::{Rgb, Theme, mix};
@@ -7,14 +5,12 @@ use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
-    /// The character, or [`REST`] behind one that is two cells wide.
     pub c: char,
     pub f: Rgb,
     pub b: Rgb,
     pub bold: bool,
 }
 
-/// What a click does on a part of the screen.
 #[derive(Clone)]
 struct Hit {
     x: i32,
@@ -30,27 +26,19 @@ pub struct Canvas {
     pub h: i32,
     pub cells: Vec<Cell>,
     pub t: Theme,
-    /// Whether the section being drawn has the keys, which its heading shows.
     pub lit: bool,
     hits: Vec<Hit>,
-    /// The columns of the page, which a selection doesn't leave: x, y, width and height.
     pub regions: Vec<(i32, i32, i32, i32)>,
     pub sources: Vec<Source>,
-    /// Seconds since the selection last moved, or nothing if text shouldn't move either.
     pub since: Option<f64>,
-    /// Seconds until text that moves takes its next step.
     pub next: Option<f64>,
-    /// The cells that fade out, how much is left of them, and whether what is behind them fades too.
     soft: Vec<(usize, f64, bool)>,
 }
 
-/// How long moving text stays on each column, how long it rests at its start, and the gap between
-/// its end and its start.
 const STEP: f64 = 0.12;
 const REST_SECS: f64 = 1.5;
 const GAP: i32 = 4;
 
-/// The right half of a wide character.
 pub const REST: char = '\0';
 
 const EIGHTHS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -66,7 +54,6 @@ impl Canvas {
         inside.then(|| &mut self.cells[(y * self.w + x) as usize])
     }
 
-    /// Writes text and returns the column after it. The background stays.
     pub fn put(&mut self, mut x: i32, y: i32, text: &str, color: Rgb) -> i32 {
         for c in text.chars() {
             let mut c = safe(c);
@@ -86,8 +73,6 @@ impl Canvas {
         x
     }
 
-    /// Clears a wide character that starts before column `x` and ends in it, so that no half of
-    /// one is left when either side is drawn over.
     fn split(&mut self, x: i32, y: i32) {
         if self.cell(x, y).is_some_and(|c| c.c == REST) {
             for x in [x - 1, x] {
@@ -114,7 +99,6 @@ impl Canvas {
         }
     }
 
-    /// Tells what the lines of wrapped text were before, for who copies them.
     pub fn paragraph(&mut self, x: i32, y: i32, text: &str, lines: &[String]) {
         let mut rest = text;
         let mut joined = None;
@@ -126,7 +110,6 @@ impl Canvas {
         }
     }
 
-    /// Writes text shortened to `w` columns. Who copies it gets all of it.
     pub fn put_cut(&mut self, x: i32, y: i32, w: i32, text: &str, color: Rgb) -> i32 {
         let end = self.put(x, y, &cut(text, w), color);
         if len(text) > w {
@@ -135,7 +118,6 @@ impl Canvas {
         end
     }
 
-    /// The same where the end says more than the start.
     pub fn put_end(&mut self, x: i32, y: i32, w: i32, text: &str, color: Rgb) -> i32 {
         let over = len(text) - w;
         if over <= 0 {
@@ -147,13 +129,10 @@ impl Canvas {
         end
     }
 
-    /// Writes text of a selected row. What doesn't fit in `w` columns goes round in them, and its
-    /// ends fade out.
     pub fn slide(&mut self, x: i32, y: i32, w: i32, text: &str, color: Rgb) -> i32 {
         self.slide_in(x, y, w, text, |_| color)
     }
 
-    /// The same with a color for each character.
     pub fn slide_in(&mut self, x: i32, y: i32, w: i32, text: &str, ink: impl Fn(usize) -> Rgb) -> i32 {
         let all = len(text) + GAP;
         if len(text) <= w {
@@ -168,7 +147,6 @@ impl Canvas {
             let next = if time < 0.0 { STEP - time } else { (shift + 1) as f64 * STEP - time };
             self.next = Some(self.next.map_or(next, |n| n.min(next)));
         }
-        // The columns from `shift` on. Half of a wide character is left blank.
         let (mut at, mut out) = (-shift, Vec::new());
         let gap = (0..GAP).map(|_| (0, ' '));
         for (i, c) in text.chars().enumerate().chain(gap).chain(text.chars().enumerate()) {
@@ -182,7 +160,6 @@ impl Canvas {
             at += wide;
         }
         self.write(x, y, out.into_iter(), true);
-        // While it goes round, the columns tell little, so all of them stand for all of it.
         self.sources.push(Source { x, y, w, text: text.into(), cut: Some(Cut::End), joined: None });
         let ends = [(w - 1, 0.2), (w - 2, 0.45), (w - 3, 0.75), (0, 0.3), (1, 0.65)];
         for (i, left) in ends.into_iter().take(if shift > 0 { 5 } else { 3 }) {
@@ -191,7 +168,6 @@ impl Canvas {
         x + w
     }
 
-    /// Writes characters that each have a color.
     pub fn write(&mut self, x: i32, y: i32, all: impl Iterator<Item = (char, Rgb)>, bold: bool) -> i32 {
         let all: Vec<(char, Rgb)> = all.collect();
         let mut x = x;
@@ -202,8 +178,6 @@ impl Canvas {
         x
     }
 
-    /// Puts a color behind every place in an area where one of these texts is, or only where a word
-    /// starts with it.
     pub fn mark(&mut self, x: i32, y: i32, w: i32, h: i32, texts: &[(&str, bool)], color: Rgb) {
         let texts: Vec<(Vec<char>, bool)> = texts.iter().map(|w| (w.0.chars().collect(), w.1)).collect();
         for y in y..y + h {
@@ -223,19 +197,16 @@ impl Canvas {
         }
     }
 
-    /// Marks a cell for [`Canvas::settle`].
     pub fn soften(&mut self, x: i32, y: i32, left: f64, behind: bool) {
         if (0..self.w).contains(&x) && (0..self.h).contains(&y) {
             self.soft.push(((y * self.w + x) as usize, left, behind));
         }
     }
 
-    /// Fades what was marked for it. This comes after [`Canvas::lift`], which would undo it.
     pub fn settle(&mut self) {
         let back = self.t.back;
         for (i, left, behind) in std::mem::take(&mut self.soft) {
             let cell = &mut self.cells[i];
-            // In a box, that is what is behind everything.
             let back = if cell.b == self.t.band { cell.b } else { back };
             cell.f = mix(if behind { back } else { cell.b }, cell.f, left);
             if behind {
@@ -244,7 +215,6 @@ impl Canvas {
         }
     }
 
-    /// Writes text that ends before column `x`.
     pub fn right(&mut self, x: i32, y: i32, text: &str, color: Rgb) {
         self.put(x - len(text), y, text, color);
     }
@@ -263,7 +233,6 @@ impl Canvas {
         }
     }
 
-    /// Clears a part of the screen for something else.
     pub fn wipe(&mut self, x: i32, y: i32, w: i32, h: i32, color: Rgb) {
         self.fill(x, y, w, h, color);
         for y in y..y + h {
@@ -279,7 +248,6 @@ impl Canvas {
         self.sources.retain(|s| s.x + s.w <= x || s.x >= x + w || s.y < y || s.y >= y + h);
     }
 
-    /// Fades everything drawn so far, and makes it stop taking clicks.
     pub fn fade(&mut self) {
         let back = self.t.back;
         for cell in &mut self.cells {
@@ -290,11 +258,9 @@ impl Canvas {
         self.sources.clear();
     }
 
-    /// Turns `from` into this frame, where `p` runs from 0 to 1. What both have doesn't change.
     pub fn blend(&mut self, from: &[Cell], p: f64) {
         for (to, from) in self.cells.iter_mut().zip(from) {
             if to != from {
-                // Both halves of a cell in a chart fade at the same speed, or the chart would show stripes.
                 let start = if from.c == to.c { from.f } else { from.b };
                 (to.f, to.b) = (mix(start, to.f, p), mix(from.b, to.b, p));
             }
@@ -310,12 +276,10 @@ impl Canvas {
         self.hits.into_iter().rev().find(inside).map(|k| k.act)
     }
 
-    /// Makes sure that every word can be read on what is behind it.
     pub fn lift(&mut self) {
         let mut known: HashMap<(Rgb, Rgb), Rgb> = HashMap::new();
         let t = self.t;
         for cell in &mut self.cells {
-            // Shapes are not words, and are meant to be faint.
             let shape = matches!(cell.c, ' ' | '─' | '━' | '╸' | '\u{2580}'..='\u{259f}' | '\u{2800}'..='\u{28ff}');
             if !shape && cell.f != t.rule {
                 cell.f = *known.entry((cell.f, cell.b)).or_insert_with(|| t.readable(cell.f, cell.b));
@@ -323,7 +287,6 @@ impl Canvas {
         }
     }
 
-    /// A line up to `v` of `w`. `ink` is the color at each part of the whole, from 0 to 1.
     pub fn bar(&mut self, x: i32, y: i32, w: i32, v: f64, ink: impl Fn(f64) -> Rgb, track: Rgb) {
         let halves = if v > 0.0 { ((v.min(1.0) * w as f64 * 2.0).round() as i32).max(1) } else { 0 };
         for i in 0..w {
@@ -331,29 +294,24 @@ impl Canvas {
             self.put(x + i, y, "━", if i < halves / 2 { ink(at.min(v)) } else { track });
         }
         if halves % 2 == 1 {
-            // Half a line, and the rest of the cell stays empty.
             self.put(x + halves / 2, y, "╸", ink(v));
         }
     }
 
-    /// A line made of parts, each with its share of `w`.
     pub fn parts(&mut self, x: i32, y: i32, w: i32, parts: impl Iterator<Item = (f64, Rgb)>, track: Rgb) {
         self.bar(x, y, w, 0.0, |_| track, track);
         let (mut sum, mut at) = (0.0, 0);
         for (v, color) in parts {
             sum += v;
-            // Rounded as a whole, so that many small ones don't add up to too much.
             let end = ((sum.min(1.0) * w as f64).round() as i32).max(at);
             self.put(x + at, y, &"━".repeat((end - at) as usize), color);
             at = end;
         }
     }
 
-    /// A filled curve on a faint background, with one value from 0 to 1 for each column.
     pub fn graph(&mut self, x: i32, y: i32, w: i32, h: i32, get: impl Fn(i32) -> Option<f64>, ink: impl Fn(f64) -> Rgb) {
         self.wipe(x, y, w, h, self.t.panel);
         for i in 0..w {
-            // Even next to nothing leaves a line, and a time without a record a dot.
             match get(i) {
                 Some(v) => self.column(x + i, y, 1, h, v.clamp(1e-3, 1.0), &ink),
                 None => drop(self.put(x + i, y + h - 1, "·", self.t.faint)),
@@ -361,7 +319,6 @@ impl Canvas {
         }
     }
 
-    /// One upright bar, `w` wide and up to `h` tall, with a color for each height.
     pub fn column(&mut self, x: i32, y: i32, w: i32, h: i32, v: f64, ink: impl Fn(f64) -> Rgb) {
         let tall = if v > 0.0 { ((v * h as f64 * 8.0).round() as i32).clamp(1, h * 8) } else { 0 };
         for row in 0..h {
@@ -369,7 +326,6 @@ impl Canvas {
             let y = y + h - 1 - row;
             let color = |quarter: i32| ink(((row * 4 + quarter) as f64 / (h * 4) as f64).min(v));
             if part == 8 {
-                // Two colors in each cell make the change from one to the next smoother.
                 self.put(x, y, &"▀".repeat(w as usize), color(3));
                 for x in x..x + w {
                     if let Some(cell) = self.cell(x, y) {
@@ -382,7 +338,6 @@ impl Canvas {
         }
     }
 
-    /// A heading, a line, and a note at the end if there is room.
     pub fn section(&mut self, x: i32, y: i32, w: i32, name: &str, note: &str) {
         let color = if self.lit { self.t.res[0] } else { self.t.strong };
         let start = self.bold(x, y, &cut(name, w), color) + 1;
@@ -406,12 +361,10 @@ impl Canvas {
     }
 }
 
-/// How many columns text takes.
 pub fn len(text: &str) -> i32 {
     text.chars().map(|c| cells(safe(c))).sum()
 }
 
-/// Shortens text to `w` columns.
 pub fn cut(text: &str, w: i32) -> String {
     match w {
         w if len(text) <= w => text.into(),
@@ -427,10 +380,6 @@ pub fn cut(text: &str, w: i32) -> String {
     }
 }
 
-/// Program names can hold anything. What isn't as wide as expected would shift the line, and marks
-/// that change the direction of text could disguise a name. So this lists what is known to take one
-/// cell, which is most alphabets without combining marks and the shapes that the pages draw, and
-/// with [`cells`] what is known to take two.
 fn safe(c: char) -> char {
     let plain = matches!(c,
         ' '..='~' | '\u{a1}'..='\u{ac}' | '\u{ae}'..='\u{2ff}' | '\u{370}'..='\u{482}'
@@ -443,7 +392,6 @@ fn safe(c: char) -> char {
     if plain || cells(c) == 2 { c } else { '?' }
 }
 
-/// The columns of a character that [`safe`] lets through: two for Chinese, Japanese and Korean.
 fn cells(c: char) -> i32 {
     let wide = matches!(c,
         '\u{1100}'..='\u{115f}' | '\u{3001}'..='\u{3029}' | '\u{3030}'..='\u{303e}'
@@ -460,7 +408,7 @@ mod tests {
 
     #[test]
     fn fades() {
-        let t = Theme::named("rasd", None).unwrap();
+        let t = Theme::named("terminal", None).unwrap();
         let page = |text: &str| {
             let mut c = Canvas::new(4, 1, t);
             c.put(0, 0, text, t.strong);
@@ -474,9 +422,7 @@ mod tests {
         };
         assert!(at(1.0) == new.cells);
         let cells = at(0.0);
-        // What stays doesn't flicker, and what is new comes out of the background.
         assert!(cells[0] == new.cells[0] && cells[1].c == 'c' && cells[1].f == t.back);
-        // A cell of one color stays one color on the way.
         let mut c = Canvas::new(1, 1, t);
         c.cells[0] = Cell { c: '▀', f: t.strong, b: t.strong, ..c.cells[0] };
         let empty = Canvas::new(1, 1, t);
@@ -486,7 +432,7 @@ mod tests {
 
     #[test]
     fn slides_what_does_not_fit() {
-        let t = Theme::named("rasd", None).unwrap();
+        let t = Theme::named("terminal", None).unwrap();
         let at = |text: &str, since| {
             let mut c = Canvas::new(5, 1, t);
             c.since = since;
@@ -514,18 +460,16 @@ mod tests {
 
     #[test]
     fn fits_wide_characters() {
-        let t = Theme::named("rasd", None).unwrap();
+        let t = Theme::named("terminal", None).unwrap();
         let row = |c: &Canvas| c.cells.iter().map(|c| if c.c == REST { '_' } else { c.c }).collect::<String>();
         assert_eq!((len("a本語"), cut("日本語", 6), cut("日本語", 5), cut("日本語", 4)), (5, "日本語".into(), "日本…".into(), "日…".into()));
         let mut c = Canvas::new(6, 1, t);
         assert_eq!(c.put(0, 0, "a日本", t.text), 5);
         assert_eq!(row(&c), "a日_本_ ");
-        // Drawing over one half takes the other half with it.
         c.put(2, 0, "b", t.text);
         assert_eq!(row(&c), "a b本_ ");
         c.put(3, 0, "c", t.text);
         assert_eq!(row(&c), "a bc  ");
-        // Half of one never sticks out.
         c.put(5, 0, "日", t.text);
         c.put(-1, 0, "日", t.text);
         assert_eq!(row(&c), "  bc  ");

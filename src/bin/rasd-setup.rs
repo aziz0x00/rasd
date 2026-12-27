@@ -1,6 +1,3 @@
-//! Lets the kernel count network use per app and note every program that starts, for one user to
-//! read. This is the only part of Rasd that needs root. It sets things up and exits.
-
 use rasd::kernel::{self, DIR};
 use rasd::ways::firewall;
 use std::error::Error;
@@ -44,8 +41,6 @@ fn start(user: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Leaves the firewall's rules for the user to read. They say nothing that the user can act on as
-/// root, and are only good for a few minutes.
 fn firewall(user: &str) -> Result<(), Box<dyn Error>> {
     let group = group(user).ok_or_else(|| format!("there is no user {user}"))?;
     let rules = Path::new(firewall::RULES);
@@ -53,14 +48,11 @@ fn firewall(user: &str) -> Result<(), Box<dyn Error>> {
         let text = firewall::list()?;
         let dir = rules.parent().ok_or("no folder")?;
         std::fs::create_dir_all(dir)?;
-        // Whatever the umask says, the user has to get through.
         for dir in dir.ancestors().take(2) {
             std::fs::set_permissions(dir, Permissions::from_mode(0o755))?;
         }
         let new = rules.with_extension("new");
         let _ = std::fs::remove_file(&new);
-        // Root's, so that nothing that runs as the user can change what it says. The user reads it
-        // by their group.
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o400).open(&new)?;
         file.write_all(text.as_bytes())?;
         std::os::unix::fs::fchown(&file, None, Some(group))?;
@@ -68,7 +60,6 @@ fn firewall(user: &str) -> Result<(), Box<dyn Error>> {
         std::fs::rename(&new, rules)?;
         Ok(())
     })();
-    // Better nothing than what was true before.
     if written.is_err() {
         let _ = std::fs::remove_file(rules);
     }
@@ -79,13 +70,10 @@ fn uid(user: &str) -> Option<u32> {
     account(user, 2)
 }
 
-/// The group that the user is in first.
 fn group(user: &str) -> Option<u32> {
     account(user, 3)
 }
 
-/// Asks the C library's own program for users that aren't in the file. A static build can't ask the
-/// library itself.
 fn account(user: &str, field: usize) -> Option<u32> {
     let find = |text: &str| {
         let mut lines = text.lines().map(|l| l.split(':').collect::<Vec<_>>());

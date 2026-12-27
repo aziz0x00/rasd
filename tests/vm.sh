@@ -1,8 +1,4 @@
 #!/bin/sh
-# Runs the tests that need root in a small virtual machine: this computer's own kernel, the test
-# program and the libraries it needs, and nothing else. Needs qemu, cpio and a static busybox.
-#
-#   sh tests/vm.sh [test name]
 set -eu
 cd "$(dirname "$0")/.."
 kernel=${KERNEL:-/usr/lib/modules/$(uname -r)/vmlinuz}
@@ -15,7 +11,6 @@ rm -rf target/vm
 mkdir -p "$root/bin" "$root/proc" "$root/sys" "$root/dev" "$root/run" "$root/tmp" "$root/etc"
 cp "$busybox" "$root/bin/busybox"
 cp "$program" "$root/tests"
-# Busybox here has no mount and no insmod.
 cp /usr/bin/mount "$root/bin/mount"
 cp /usr/bin/kmod "$root/bin/insmod"
 echo 'root:x:0:0::/root:/bin/sh' >"$root/etc/passwd"
@@ -24,7 +19,6 @@ ldd "$program" "$busybox" /usr/bin/mount /usr/bin/kmod | grep -o '/[^ :]*[^ :]' 
     mkdir -p "$root$(dirname "$lib")"
     cp -L "$lib" "$root$lib"
 done
-# A network card that leads nowhere, to have somewhere to send to.
 zstd -dqf "$(find /usr/lib/modules/$(uname -r) -name 'dummy.ko.zst')" -o "$root/dummy.ko"
 cat >"$root/init" <<INIT
 #!/bin/busybox sh

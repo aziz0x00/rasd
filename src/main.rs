@@ -1,5 +1,3 @@
-//! The command people type: the full-screen interface, or plain text for one question.
-
 use rasd::agent::{self, Choice};
 use rasd::verdict::{self, Verdict};
 use rasd::app::Via;
@@ -102,10 +100,8 @@ fn main() {
         }
         _ => Err("unknown command; see rasd help".into()),
     };
-    // A closed pipe, as with `rasd apps | head`, is not an error.
     let _ = io::stdout().write_all(out.as_bytes());
     if let Err(e) = result {
-        // Not `eprintln`, which would abort if the terminal is gone.
         let _ = writeln!(io::stderr(), "rasd: {e}");
         std::process::exit(1);
     }
@@ -140,7 +136,6 @@ fn bait(out: &mut String, args: &[&str]) -> Done {
 
 fn now(out: &mut String) -> Done {
     let mut sampler = Sampler::new()?;
-    // The first look works hard, and would show Rasd itself as what keeps the computer busy.
     sampler.sample(time::now())?;
     sleep(Duration::from_millis(500));
     let mut row = sampler.sample(time::now())?;
@@ -256,7 +251,6 @@ fn net_at(out: &mut String, when: &str) -> Done {
     Ok(())
 }
 
-/// Lists apps by how much they used the network, each with the peers it used it with most.
 fn show_net(
     out: &mut String,
     names: &Names,
@@ -272,7 +266,6 @@ fn show_net(
     }
     let mut apps: Vec<(&App, [u64; 2])> =
         total.iter().filter(|a| size(a.1) > 0 || by_app.contains_key(a.0)).map(|a| (a.0, *a.1)).collect();
-    // The hourly history holds only the biggest apps, so some may appear among the talks alone.
     let missing = by_app.keys().filter(|a| !total.contains_key(*a));
     apps.extend(missing.map(|a| {
         let sum = |i: usize| by_app[a].iter().map(|p| p.1[i]).fold(0, u64::saturating_add);
@@ -288,7 +281,6 @@ fn show_net(
     for (app, b) in apps {
         *out += &line(app, now.map(|n| n.get(app).copied().unwrap_or_default()), b);
         let mut peers = by_app.get(app).cloned().unwrap_or_default();
-        // The ones that were added up go last, and so do those that don't fit.
         peers.sort_by_key(|(p, b)| (*p == log::OTHERS, std::cmp::Reverse(size(b)), *p));
         let shown = if peers.len() > PEERS + 1 { PEERS } else { peers.len() };
         let blank = if now.is_some() { " ".repeat(22) } else { String::new() };
@@ -329,7 +321,6 @@ fn apps(out: &mut String) -> Done {
     Ok(())
 }
 
-/// Shows every way in, whether or not the guard runs.
 fn exposed(out: &mut String) -> Done {
     use rasd::ways::{bluetooth, firewall, network, ports, tunnels, usb};
     let open = ports::open()?;
@@ -337,7 +328,6 @@ fn exposed(out: &mut String) -> Done {
     owners.refresh(&open);
     let (rules, links) = (firewall::Firewall::read(), firewall::links());
     *out += &format!("{:<11}{:<24}{:<26}FROM\n", "PORT", "APP", "ADDRESS");
-    // One that listens on both IPv4 and IPv6 is there twice.
     let mut lines: Vec<String> = Vec::new();
     for p in &open {
         let from = match p.reach {
@@ -455,14 +445,13 @@ fn paused(out: &mut String) -> Done {
     list(out, &paused, &format!("{}/guard/pauses", dir.display()));
     *out += match paused.is_empty() {
         true => "Nothing would have been paused yet.\n",
-        false if guard::pause::is_on() => "",
+        false if guard::pause::is_on() || paused.iter().any(|p| p.check == "Agent") => "",
         false => "\nPausing is off, so this is a record of what would have been paused. rasd setup turns it on.\n",
     };
     waiting(out, &dir);
     Ok(())
 }
 
-/// What is paused now and waits for an answer.
 fn waiting(out: &mut String, dir: &std::path::Path) {
     let numbers = guard::numbered(dir).unwrap_or_default();
     for h in guard::pause::held(dir) {
@@ -517,10 +506,8 @@ fn agent_for(name: &str, session: Option<&str>) -> Done {
     if session.is_some() {
         println!("Alert text becomes part of that session. When you work in it later, with your usual rights, the agent still has it in mind.");
     }
-    // Without a terminal nothing is asked, and it stays as it was.
     let defend = match std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         true => Some(setup::ask(setup::DEFEND, true)?),
-        // And a yes that was given for one agent isn't one for another.
         false => (!matches!(Choice::current(), Choice::Agent { agent, .. } if agent.id == a.id)).then_some(false),
     };
     choose(Choice::Agent { agent: a, program, session }, defend)
@@ -535,7 +522,6 @@ fn own_program(program: &str, args: &[&str]) -> Done {
     choose(choice, None)
 }
 
-/// Writes the choice where only root can.
 fn choose(choice: Choice, defend: Option<bool>) -> Done {
     println!("This is kept in {}, which only root can write.", agent::SETTINGS);
     setup::choose_agent(&choice, defend)?;
@@ -564,7 +550,6 @@ fn details(out: &mut String, numbers: &[&str]) -> Done {
     Ok(())
 }
 
-/// Replaces this program with the agent, in the session where it looked at an alert.
 fn talk(number: &str) -> Done {
     let dir = default_dir().ok_or("no home directory; set RASD_DIR")?;
     let number: u64 = number.trim_start_matches('#').parse().map_err(|_| "give a number that rasd alerts shows")?;

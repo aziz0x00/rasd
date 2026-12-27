@@ -1,6 +1,3 @@
-# More of an ordinary day: work by an AI agent, the owner's own builds, and a newly installed
-# service. All of this must stay silent; any alert here is a false one.
-
 use "Claude Code: scratchpad and shell commands" '
 rm -rf ~/work/agent-demo && mkdir -p ~/work/agent-demo && cd ~/work/agent-demo &&
 git init -q && printf "first\n" > notes.txt && git add notes.txt && git commit -qm "First" &&

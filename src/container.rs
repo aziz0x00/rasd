@@ -1,6 +1,3 @@
-//! Finds the names of containers, so that history says `container:postgres` and not an id that
-//! changes every time the container is made again.
-
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::FromRawFd;
@@ -9,26 +6,18 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Docker answers in a few milliseconds. The recorder must not wait for one that hangs, so this
-/// is the most that all of its answer may take.
 const PATIENCE: Duration = Duration::from_millis(200);
 const MAX_ANSWER: usize = 1 << 20;
-/// Samples to wait before asking again after a failure.
 const RETRY: u64 = 60;
 
 pub struct Names {
-    /// Where Docker may listen.
     sockets: Vec<PathBuf>,
-    /// Podman's lists of containers. Podman runs no service, but its files can be read.
     lists: Vec<PathBuf>,
     known: HashMap<String, String>,
-    /// Containers without a known name, and when to ask again.
     unknown: HashMap<String, u64>,
-    /// When to talk to Docker again after it didn't answer in time.
     docker_from: u64,
 }
 
-/// Where Docker may listen.
 pub fn sockets() -> Vec<PathBuf> {
     let host = std::env::var("DOCKER_HOST").ok();
     let host = host.and_then(|h| h.strip_prefix("unix://").map(PathBuf::from));
@@ -53,7 +42,6 @@ impl Names {
         Names { sockets, lists, known: HashMap::new(), unknown: HashMap::new(), docker_from: 0 }
     }
 
-    /// Puts the container's name in place of its id in an app's name, if it is known.
     pub fn rename(&mut self, app: String, tick: u64) -> String {
         match app.strip_prefix("container:").and_then(|id| self.get(id, tick)) {
             Some(name) => format!("container:{name}"),
@@ -61,7 +49,6 @@ impl Names {
         }
     }
 
-    /// The name of the container with this id, which may be shortened. `tick` counts samples.
     pub fn get(&mut self, id: &str, tick: u64) -> Option<String> {
         if let Some(name) = self.known.get(id) {
             return Some(name.clone());
@@ -81,8 +68,6 @@ impl Names {
         Some(name)
     }
 
-    /// Asks again for the names that are due, and returns the ones found. Containers that aren't
-    /// `running` any more are forgotten.
     pub fn retry(&mut self, tick: u64, running: impl Fn(&str) -> bool) -> Vec<(String, String)> {
         let due: Vec<String> =
             self.unknown.iter().filter(|(_, at)| tick >= **at).map(|(id, _)| id.clone()).collect();
@@ -98,7 +83,6 @@ impl Names {
     }
 
     fn look_up(&mut self, id: &str, tick: u64) -> Option<String> {
-        // The id goes into a request, so it must be nothing but an id.
         if id.len() < 12 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
@@ -119,19 +103,14 @@ impl Names {
 }
 
 fn ask_docker(socket: &Path, id: &str) -> io::Result<Option<String>> {
-    // Only the container's own name starts with a slash. Quotes inside other values are escaped,
-    // so they can't imitate this.
     let answer = ask(socket, &format!("/containers/{id}/json"), PATIENCE)?;
     Ok(answer.and_then(|a| text_after(&a, "\"Name\":\"/")))
 }
 
-/// Asks Docker one question. There is no answer if it doesn't know what was asked about.
 pub fn ask(socket: &Path, path: &str, patience: Duration) -> io::Result<Option<String>> {
     let deadline = Instant::now() + patience;
     let mut s = connect(socket)?;
     s.set_write_timeout(Some(patience))?;
-    // Version 1.0 makes Docker close the connection after its answer.
-    // All at once, as an answer to the first part would end it early.
     s.write_all(format!("GET {path} HTTP/1.0\r\n\r\n").as_bytes())?;
     let mut answer = Vec::new();
     let mut part = [0; 4096];
@@ -152,12 +131,8 @@ pub fn ask(socket: &Path, path: &str, patience: Duration) -> io::Result<Option<S
     Ok(body.filter(|_| found))
 }
 
-/// Connects at once or not at all. The standard library would wait without a limit for a server
-/// that has stopped accepting.
 pub fn connect(path: &Path) -> io::Result<UnixStream> {
     let path = path.as_os_str().as_bytes();
-    // SAFETY: an all-zero address is valid, the path is checked to fit with its final zero, and
-    // the new descriptor is owned right away.
     unsafe {
         let mut addr: libc::sockaddr_un = std::mem::zeroed();
         addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
@@ -182,11 +157,9 @@ pub fn connect(path: &Path) -> io::Result<UnixStream> {
     }
 }
 
-/// Looks for `{"id":"<id>...","names":["<name>"],...}`.
 fn find_in_list(list: &str, id: &str) -> Option<String> {
     let at = list.find(&format!("\"id\":\"{id}"))?;
     let rest = &list[at + 6..];
-    // Stop at the next container, in case this one has no name.
     text_after(rest.split("\"id\":\"").next()?, "\"names\":[\"")
 }
 
@@ -220,7 +193,6 @@ mod tests {
         let mut names = Names::new(vec!["/nowhere".into(), path.clone()], vec![]);
         assert_eq!(names.get(ID, 0).as_deref(), Some("shop-db-1"));
         assert!(answer.join().unwrap().starts_with("GET /containers/a1b2c3d4e5f6/json HTTP/1.0\r\n"));
-        // The server is gone, so this comes from memory.
         assert_eq!(names.get(ID, 0).as_deref(), Some("shop-db-1"));
         assert_eq!(names.get("ffffffffffff", 0), None);
         assert_eq!(names.get("../../version", 0), None);
@@ -232,7 +204,6 @@ mod tests {
         let path = std::env::temp_dir().join(format!("rasd-hang-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let server = UnixListener::bind(&path).unwrap();
-        // It sends something now and then, which must not extend the wait.
         std::thread::spawn(move || {
             let (mut s, _) = server.accept().unwrap();
             while s.write_all(b"H").is_ok() {
@@ -244,7 +215,6 @@ mod tests {
         });
         let start = Instant::now();
         let mut names = Names::new(vec![path.clone()], vec![]);
-        // Many processes and containers, but only one wait.
         for id in [ID, ID, ID, "ffffffffffff"] {
             assert_eq!(names.get(id, 5), None);
         }

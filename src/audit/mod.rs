@@ -1,9 +1,3 @@
-//! `rasd audit`: shows the weak spots and the odd things that a system has already, and keeps what
-//! it saw, so that the guard only has to tell what changes from then on.
-//!
-//! It only reads, runs no exploit, guesses no password, and sends nothing anywhere. It can't prove
-//! that a system is clean: malware with root can hide from it.
-
 pub mod packages;
 pub mod present;
 pub mod progress;
@@ -27,10 +21,8 @@ use system::System;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
-    /// Worth fixing today.
     Serious,
     Weak,
-    /// Fine if the user knows it. Only they can tell.
     Look,
 }
 
@@ -46,25 +38,20 @@ impl Level {
     }
 }
 
-/// One thing that was found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Weak {
-    /// What to remember it by. It stays the same until the thing itself changes.
     pub key: String,
     pub level: Level,
     pub what: String,
     pub why: String,
-    /// A command, or what to do. Rasd never does it itself.
     pub fix: String,
 }
 
 impl Weak {
-    /// A short name to type.
     fn id(&self) -> String {
         id(&self.key)
     }
 
-    /// What it shares with others of the same cause, and what sets it apart from them.
     fn cause(&self) -> Option<(String, String)> {
         let kind = self.key.split(' ').next()?;
         match kind {
@@ -72,7 +59,6 @@ impl Weak {
                 let (first, rest) = self.what.split_once(" is ")?;
                 let mut words = first.split(' ');
                 let port = format!("{} {}", words.next()?, words.nth(1)?);
-                // "open to the network, by x" or "blocked by the firewall, opened by x".
                 let (state, by) = rest.split_once(", opened by ").or_else(|| rest.split_once(", by "))?;
                 let program = by.split(", ").next()?;
                 Some((format!("ports of {program}, {state}"), port))
@@ -112,35 +98,27 @@ impl Weak {
 }
 
 fn id(key: &str) -> String {
-    startup::hash(plain(key).into_bytes())[..5].to_string()
+    startup::hash(plain(key).as_bytes())[..5].to_string()
 }
 
-/// Writes a path so that a shell takes it as one word.
 pub fn quote(text: &str) -> String {
     let usual = |c: char| c.is_ascii_alphanumeric() || "/._-+:@%,=".contains(c);
     if !text.is_empty() && !text.starts_with('-') && text.chars().all(usual) { text.to_string() } else { format!("'{}'", text.replace('\'', "'\\''")) }
 }
 
-/// What a scan found, and how far it got.
 #[derive(Default)]
 struct Scan {
     found: Vec<Weak>,
     special: Vec<Special>,
-    /// What was looked at, in a few words each.
     checked: Vec<String>,
-    /// What couldn't be, and why.
     missed: Vec<String>,
-    /// Folders and files that only root can look into.
     closed: Vec<PathBuf>,
     unread: Vec<PathBuf>,
 }
 
-/// The name of this check, which root can make up for.
 const SSH: &str = "settings of the SSH server";
-/// Ends what only a scan with root can look at.
 const NEEDS_SUDO: &str = " (needs sudo)";
 
-/// What a check says of what it found.
 fn said(found: &[Weak], fine: impl Into<String>) -> (String, bool) {
     let worth = found.iter().filter(|w| w.level != Level::Look).count();
     let fine = fine.into();
@@ -152,7 +130,6 @@ fn said(found: &[Weak], fine: impl Into<String>) -> (String, bool) {
     }
 }
 
-/// Runs a check, and tells what it found.
 fn check(shown: &Progress, key: &str, out: &mut Vec<Weak>, fine: &str, run: impl FnOnce() -> Vec<Weak>) {
     shown.begin(key);
     let found = run();
@@ -224,7 +201,6 @@ fn scan(s: &System, shown: &Progress) -> Scan {
     out
 }
 
-/// What only root can see. `closed` and `unread` are what the user couldn't look into.
 fn scan_as_root(s: &System, closed: Vec<PathBuf>, unread: &[PathBuf], shown: &Progress) -> (Vec<Weak>, Option<bool>) {
     shown.begin("root.packages");
     let packages = Packages::load();
@@ -232,10 +208,8 @@ fn scan_as_root(s: &System, closed: Vec<PathBuf>, unread: &[PathBuf], shown: &Pr
     let mut found = Vec::new();
     check(shown, "root.sudo", &mut found, "", || system::sudo(&s.root));
     check(shown, "root.accounts", &mut found, "", || {
-        // Some of what these read can be closed to the user.
         let mut all = system::quick(s);
         all.extend(system::shadow(&s.root));
-        // The user's part has most of these too.
         all.retain(|w| w.level != Level::Look);
         all
     });
@@ -256,10 +230,8 @@ fn scan_as_root(s: &System, closed: Vec<PathBuf>, unread: &[PathBuf], shown: &Pr
     (found, system::filters(&s.root))
 }
 
-/// Says that nothing keeps the network out, if there is something to get to.
 fn firewall(found: &[Weak], filters: Option<bool>) -> Option<Weak> {
     let ports = found.iter().filter(|w| w.key.starts_with("port ")).count();
-    // Nothing is said when the rules weren't read.
     (ports > 0 && filters == Some(false)).then(|| Weak {
         key: "firewall".into(),
         level: Level::Weak,
@@ -269,25 +241,18 @@ fn firewall(found: &[Weak], filters: Option<bool>) -> Option<Weak> {
     })
 }
 
-/// What earlier scans saw, and what the user knows. Kept in a file of its own, which the guard
-/// only reads.
 #[derive(Default)]
 pub struct Baseline {
     pub ts: Option<i64>,
-    /// When a scan last had root.
     root_ts: Option<i64>,
-    /// Open findings, and whether root was needed to see them.
     seen: Vec<(bool, Weak)>,
-    /// What the user said is fine, by key.
     known: BTreeMap<String, String>,
-    /// Programs that give extra rights, and how each looked.
     pub special: Vec<(String, String)>,
 }
 
 pub const FILE: &str = "audit";
 
 impl Baseline {
-    /// `dir` is the directory of the history.
     pub fn read(dir: &Path) -> io::Result<Self> {
         let mut b = Baseline::default();
         let text = match fs::read(dir.join("guard").join(FILE)) {
@@ -325,10 +290,8 @@ impl Baseline {
         write_private(&dir.join(FILE), &text)
     }
 
-    /// Marks findings as known. Returns those it knew nothing about.
     fn accept(&mut self, ids: &[&str]) -> Vec<String> {
         let all = ids.contains(&"all");
-        // A code of a whole group stands for all that is in it now.
         let group: HashMap<String, String> = entries(&self.seen)
             .into_iter()
             .filter(|e| e.members.len() > 1)
@@ -346,10 +309,8 @@ impl Baseline {
     }
 }
 
-/// One line of the list: a finding, or several that have one cause.
 struct Entry<'a> {
     id: String,
-    /// Shared by all of them.
     heading: Option<String>,
     members: Vec<&'a (bool, Weak)>,
 }
@@ -372,7 +333,6 @@ fn entries(seen: &[(bool, Weak)]) -> Vec<Entry<'_>> {
 
 type Done = Result<(), Box<dyn Error>>;
 
-/// Runs `rasd audit` with the words after it.
 pub fn command(args: &[&str]) -> Done {
     let dir = || store::default_dir().ok_or("no home directory; set RASD_DIR");
     match args {
@@ -430,12 +390,9 @@ fn print(text: &str) {
     let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
 }
 
-/// Where a scan that runs by itself tells how far it is, in the data folder.
 pub const PROGRESS: &str = "audit-progress";
 
-/// How many columns and rows the terminal behind `fd` has, or none if it is no terminal.
 fn size(fd: i32) -> (usize, usize) {
-    // SAFETY: an all-zero winsize is valid, and TIOCGWINSZ fills it in.
     unsafe {
         let mut s: libc::winsize = std::mem::zeroed();
         libc::ioctl(fd, libc::TIOCGWINSZ, &mut s);
@@ -447,13 +404,11 @@ fn width(person: bool) -> usize {
     if person { size(1).0.clamp(60, 110) } else { 110 }
 }
 
-/// When the last scan was, and what of it is open. `dir` is the directory of the history.
 pub fn last(dir: &Path) -> Option<(i64, String)> {
     let b = Baseline::read(dir).ok()?;
     Some((b.ts?, summary(&b)))
 }
 
-/// Counts the lines that a person gets to see, not all that is in them.
 fn summary(b: &Baseline) -> String {
     let all = entries(&b.seen);
     let n = |level| all.iter().filter(|e| e.members[0].1.level == level).count();
@@ -461,19 +416,15 @@ fn summary(b: &Baseline) -> String {
     format!("{} serious, {weak} weak {}, {} to look over", n(Level::Serious), if weak == 1 { "spot" } else { "spots" }, n(Level::Look))
 }
 
-/// Lets everything else on the computer go first.
 fn be_nice() {
-    // SAFETY: only changes how much this process gets to run.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
 }
 
 fn of_user() -> Result<System, Box<dyn Error>> {
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).ok_or("HOME isn't set")?;
-    // SAFETY: reads who runs this.
     Ok(System { root: "/".into(), home: home.into(), uid: unsafe { libc::geteuid() } })
 }
 
-/// `brief` asks nothing and prints one line, as for a setup.
 fn run(dir: &Path, brief: bool) -> Done {
     let s = of_user()?;
     if s.uid == 0 && std::env::var_os("SUDO_UID").is_some_and(|u| u != "0") {
@@ -485,7 +436,6 @@ fn run(dir: &Path, brief: bool) -> Done {
     if person {
         print("rasd audit · only reads\n\n");
     }
-    // Without it, nothing is timed or shown elsewhere, and the scan goes on.
     let _ = fs::create_dir_all(dir);
     let last = Times::read(dir);
     let sink = match brief {
@@ -499,7 +449,7 @@ fn run(dir: &Path, brief: bool) -> Done {
     shown.finish().keep(dir);
     let mut root = None;
     if s.uid == 0 {
-        let shown = Progress::start(progress::AS_ROOT, last.clone(), progress::terminal(person, size(2)));
+        let shown = Progress::start(progress::AS_ROOT, last, progress::terminal(person, size(2)));
         root = Some(scan_as_root(&s, Vec::new(), &[], &shown));
     } else if person {
         let adds = last.get("root").map_or("time not known yet".into(), |secs| format!("adds {}", progress::about(secs)));
@@ -523,7 +473,6 @@ fn run(dir: &Path, brief: bool) -> Done {
         print("\n");
     }
     let as_root = root.is_some();
-    // Without root, what rasd setup leaves to read says it.
     let filters = root.as_ref().and_then(|r| r.1).or_else(|| crate::ways::firewall::Firewall::read()?.on(&crate::ways::firewall::links()));
     if as_root {
         if scan.missed.iter().any(|m| m.starts_with(SSH)) {
@@ -539,7 +488,6 @@ fn run(dir: &Path, brief: bool) -> Done {
     let mut found: Vec<(bool, Weak)> = scan.found.drain(..).map(|w| (false, w)).collect();
     match root {
         Some((more, _)) => found.extend(more.into_iter().map(|w| (true, w))),
-        // What only root can see is still there, as far as anyone knows.
         None => found.extend(before.seen.iter().filter(|s| s.0).cloned()),
     }
     let mut keys = HashSet::new();
@@ -578,17 +526,13 @@ fn run(dir: &Path, brief: bool) -> Done {
     Ok(())
 }
 
-/// Reads an answer to what was just asked. What was typed before is dropped: an Enter pressed while
-/// the scan ran would answer a question that wasn't seen yet, and leave the next line on its own.
 fn answer() -> io::Result<(String, bool)> {
-    // SAFETY: only drops input that wasn't read; it fails harmlessly if this is no terminal.
     unsafe { libc::tcflush(0, libc::TCIFLUSH) };
     let mut answer = String::new();
     let any = io::stdin().read_line(&mut answer)? > 0;
     Ok((answer, any))
 }
 
-/// Enter means no.
 fn ask(question: &str, usual: bool) -> io::Result<bool> {
     print(&format!("{question} {} ", if usual { "[Y/n]" } else { "[y/N]" }));
     let (answer, any) = answer()?;
@@ -598,9 +542,9 @@ fn ask(question: &str, usual: bool) -> io::Result<bool> {
     })
 }
 
-/// Has the part that needs root done by a second Rasd, which gets a list of what to look into and
-/// writes what it found.
-fn with_sudo(scan: &Scan, last: &Times) -> Result<(Vec<Weak>, Option<bool>, Times), Box<dyn Error>> {
+type AsRoot = (Vec<Weak>, Option<bool>, Times);
+
+fn with_sudo(scan: &Scan, last: &Times) -> Result<AsRoot, Box<dyn Error>> {
     let exe = std::env::current_exe()?;
     print(&format!("$ sudo {} audit --as-root\n\n", quote(&exe.to_string_lossy())));
     let mut child = Command::new("/usr/bin/sudo").arg("--").arg(exe).args(["audit", "--as-root"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
@@ -608,7 +552,6 @@ fn with_sudo(scan: &Scan, last: &Times) -> Result<(Vec<Weak>, Option<bool>, Time
     let times: String = last.text().lines().map(|l| format!("time\t{l}\n")).collect();
     let text = list("closed", &scan.closed) + &list("unread", &scan.unread) + &times;
     let mut to = child.stdin.take().ok_or("no way to talk to it")?;
-    // It reads all of it before it writes anything.
     let sent = to.write_all(text.as_bytes());
     drop(to);
     let out = child.wait_with_output()?;
@@ -629,7 +572,6 @@ fn with_sudo(scan: &Scan, last: &Times) -> Result<(Vec<Weak>, Option<bool>, Time
     if complete { Ok((found, filters, Times::parse(&times))) } else { Err("it ended early".into()) }
 }
 
-/// The part of a scan that runs with root. It writes to nothing but its output.
 fn as_root() -> Done {
     let mut s = of_user()?;
     if s.uid != 0 {
@@ -646,7 +588,6 @@ fn as_root() -> Done {
             _ => {}
         }
     }
-    // Drawn on the error output, as the other one goes back to the Rasd that asked.
     let shown = Progress::start(progress::AS_ROOT, Times::parse(&last), progress::terminal(true, size(2)));
     let (found, filters) = scan_as_root(&s, closed, &unread, &shown);
     let times = shown.finish();
@@ -657,7 +598,6 @@ fn as_root() -> Done {
     Ok(())
 }
 
-/// Breaks text into lines that fit. The first starts after `first`, the rest are moved in as far.
 fn wrap(first: &str, text: &str, width: usize) -> String {
     let indent = first.chars().count();
     let (mut out, mut at) = (first.to_string(), indent);
@@ -680,17 +620,14 @@ fn paint(color: bool, code: &str, text: &str) -> String {
     if color { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_string() }
 }
 
-/// One line of the results.
 pub struct Row {
     pub level: Level,
     pub id: String,
     pub new: bool,
-    /// What or where it is, and what is wrong with it, in a few words each.
     pub what: String,
     pub said: String,
     pub why: String,
     pub fix: String,
-    /// What was found, in full.
     pub full: Vec<String>,
 }
 
@@ -704,7 +641,6 @@ impl Level {
     }
 }
 
-/// Puts `~` for the home folder.
 fn tilde(text: &str) -> String {
     match std::env::var("HOME") {
         Ok(home) if home.len() > 1 => text.replace(&format!("{home}/"), "~/").replace("%h/", "~/"),
@@ -712,7 +648,6 @@ fn tilde(text: &str) -> String {
     }
 }
 
-/// What or where, and what about it, for one finding.
 fn brief(w: &Weak) -> (String, String) {
     let what = w.what.as_str();
     let kind = w.key.split(' ').next().unwrap_or("");
@@ -770,7 +705,6 @@ fn brief(w: &Weak) -> (String, String) {
     (tilde(&what), tilde(&said))
 }
 
-/// The same for several of one cause.
 fn brief_all(heading: &str, members: &[&(bool, Weak)]) -> (String, String) {
     let n = members.len();
     let items: Vec<String> = members.iter().filter_map(|(_, w)| Some(tilde(&w.cause()?.1))).collect();
@@ -821,13 +755,11 @@ fn rows(b: &Baseline, old: Option<&HashSet<String>>, each: bool) -> Vec<Row> {
     rows
 }
 
-/// What the last scan found that is still open, for the screen. `dir` is that of the history.
 pub fn open(dir: &Path) -> Option<(i64, Vec<Row>)> {
     let b = Baseline::read(dir).ok()?;
     Some((b.ts?, rows(&b, None, false)))
 }
 
-/// Shortens in the middle, as both ends of a path tell something.
 pub fn fit(text: &str, width: usize) -> String {
     let n = text.chars().count();
     if n <= width {
@@ -847,7 +779,6 @@ fn level_paint(color: bool, level: Level) -> String {
     paint(color, code, &format!("{:7}", level.label()))
 }
 
-/// How many there are of each, how much is hidden and how long it took.
 fn heading(now: &Baseline, hidden: usize, took: Option<f64>, color: bool) -> String {
     let all = entries(&now.seen);
     let n = |level| all.iter().filter(|e| e.members[0].1.level == level).count();
@@ -871,8 +802,6 @@ fn heading(now: &Baseline, hidden: usize, took: Option<f64>, color: bool) -> Str
     out + "\n\n"
 }
 
-/// The findings, a line each, the worst first. `old` are the keys of what was open at the last
-/// scan, if there was one. With `each`, those of one cause aren't put together.
 fn show(now: &Baseline, old: Option<&HashSet<String>>, width: usize, color: bool, each: bool) -> String {
     let rows = rows(now, old, each);
     if rows.is_empty() {
@@ -884,7 +813,6 @@ fn show(now: &Baseline, old: Option<&HashSet<String>>, width: usize, color: bool
     let room = width.saturating_sub(wide + 19);
     let mut out = String::new();
     for r in &rows {
-        // Cut only where a person looks, who can ask for the whole.
         let said = if color { fit(&r.said, room) } else { r.said.clone() };
         let what = fit(&name(r), wide);
         out += format!("{} {}  {what:wide$}  {said}", level_paint(color, r.level), paint(color, "2", &r.id)).trim_end();
@@ -896,7 +824,6 @@ fn show(now: &Baseline, old: Option<&HashSet<String>>, width: usize, color: bool
     out + &paint(color, "2", "\nrasd audit show <id>   why, and how to fix") + "\n"
 }
 
-/// All there is to say about one line of the results.
 fn details(now: &Baseline, id: &str, width: usize, color: bool) -> Option<String> {
     let all = rows(now, None, false).into_iter().chain(rows(now, None, true));
     let r = all.into_iter().find(|r| r.id == id)?;
@@ -905,17 +832,14 @@ fn details(now: &Baseline, id: &str, width: usize, color: bool) -> Option<String
         out += &wrap(if i == 0 { "  what  " } else { "        " }, full, width);
     }
     out += &wrap("  why   ", &r.why, width);
-    // Where each has its own, it stands next to it above.
     if !r.fix.ends_with(&format!("rasd audit show {id}")) {
         out += &wrap("  fix   ", &r.fix, width.max(100));
     }
     Some(out)
 }
 
-/// How far a scan got.
 fn reach(now: &Baseline, scan: &Scan, width: usize, color: bool) -> String {
     let mut out = String::new();
-    // A person just saw each check in the list.
     if !color {
         out += "\nCHECKED\n";
         scan.checked.iter().for_each(|c| out += &wrap("  ", c, width));

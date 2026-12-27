@@ -1,5 +1,3 @@
-//! What the whole computer is doing right now, beyond what the history keeps.
-
 use crate::procfs::{arc_kib, fields, page_kib, value};
 use crate::sensors::{Battery, self, Gpu};
 use std::sync::mpsc::Receiver;
@@ -7,64 +5,43 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 
-/// How long a processor thread has to be busy without a break to count as stuck, in looks.
 const STUCK: usize = 10;
-/// Seconds over which slowing down because of heat is judged.
 const HEAT: f64 = 60.0;
-/// Looks over which the kinds of processor use are averaged.
 const KINDS: usize = 4;
 
 #[derive(Clone, Debug, Default)]
 pub struct Machine {
-    /// For each processor thread its number, from 0, and how busy it is, from 0 to 1.
     pub cores: Vec<(u32, f64)>,
-    /// The threads that are busy without a break while most others aren't.
     pub stuck: Vec<u32>,
-    /// Shares of the whole processor, from 0 to 1: programs with low priority, other programs, the
-    /// kernel, and virtual machines.
     pub cpu: [f64; 4],
-    /// All in KiB. What is cached is given back when programs need it.
     pub mem_total: u64,
     pub mem_used: u64,
     pub mem_cached: u64,
     pub mem_free: u64,
-    /// By what it is for: programs, what they share, what is compressed, and what can be given back
-    /// as buffers and as a cache of files.
     pub mem_parts: [u64; 5],
     pub swap_total: u64,
     pub swap_used: u64,
-    /// The part of it that is in memory as well.
     pub swap_cached: u64,
-    /// Bytes per second read from swap and written to it.
     pub swapped: [f64; 2],
     pub load: [f64; 3],
     pub running: u64,
     pub threads: u64,
-    /// Seconds since the start of the computer.
     pub up: f64,
-    /// Of the processor, in degrees Celsius.
     pub temperature: Option<f64>,
-    /// Whether heat has been slowing the processor down for most of the last minute.
     pub slowed: bool,
-    /// How busy the graphics card is, from 0 to 1.
     pub gpu: Option<f64>,
     pub battery: Option<Battery>,
-    /// Turns per minute of the fastest fan.
     pub fan: Option<u64>,
 }
 
-/// Looks at the computer again and again, and tells what happened in between.
 pub struct Machinist {
     at: f64,
-    /// Busy and all clock ticks of each processor thread.
     cores: Vec<(u32, [u64; 2])>,
     busy: VecDeque<Vec<(u32, f64)>>,
-    /// Clock ticks of each kind, and all of them.
     kinds: VecDeque<([u64; 4], u64)>,
     swapped: [u64; 2],
     sensors: Vec<PathBuf>,
     throttle: Vec<PathBuf>,
-    /// When, and for how many milliseconds heat had slowed the processor down until then.
     slowed: VecDeque<(f64, u64)>,
     gpu: Gpu,
     fans: Vec<PathBuf>,
@@ -99,7 +76,6 @@ impl Machinist {
         m
     }
 
-    /// Reads everything, and compares it with the last time.
     pub fn look(&mut self) -> Machine {
         let read = |path: &str| fs::read(path).unwrap_or_default();
         let mut m = Machine::default();
@@ -133,7 +109,6 @@ impl Machinist {
         m.mem_used = m.mem_total.saturating_sub(available);
         m.mem_cached = available.saturating_sub(m.mem_free);
         let (shared, compressed, buffers) = (kib("Shmem:"), kib("Zswap:"), kib("Buffers:"));
-        // Shared memory is counted among the cached files, but can't be given back.
         let cache = (kib("Cached:") + kib("SReclaimable:") + arc).saturating_sub(shared);
         let others = m.mem_free + shared + compressed + buffers + cache;
         m.mem_parts = [m.mem_total.saturating_sub(others), shared, compressed, buffers, cache];
@@ -149,7 +124,6 @@ impl Machinist {
         let mut words = load.split_whitespace();
         m.load = [(); 3].map(|()| words.next().and_then(|w| w.parse().ok()).unwrap_or(0.0));
         let (running, threads) = words.next().and_then(|w| w.split_once('/')).unwrap_or_default();
-        // The one that is running now is the one asking.
         m.running = running.parse::<u64>().unwrap_or(1).saturating_sub(1);
         m.threads = threads.parse().unwrap_or(0);
         let up = String::from_utf8(read("/proc/uptime")).unwrap_or_default();
@@ -172,7 +146,6 @@ impl Machinist {
     }
 }
 
-/// Files below the numbered folders of `dir`, such as those of each processor thread.
 fn matching(dir: &str, start: &str, file: &str) -> Vec<PathBuf> {
     let all = fs::read_dir(dir).into_iter().flatten().flatten();
     let numbered = all.filter(|e| {
@@ -183,7 +156,6 @@ fn matching(dir: &str, start: &str, file: &str) -> Vec<PathBuf> {
     numbered.map(|e| e.path().join(file)).filter(|p| p.exists()).collect()
 }
 
-/// The files that tell how hot the processor is, with one for each package.
 fn heat() -> Vec<PathBuf> {
     let chips = matching("/sys/class/hwmon", "hwmon", "name");
     let named = |names: &[&str]| -> Vec<PathBuf> {
@@ -199,24 +171,19 @@ fn heat() -> Vec<PathBuf> {
     zones.filter(cpu).filter_map(|p| p.parent().map(|p| p.join("temp"))).collect()
 }
 
-/// Clock ticks of each kind of use, and all of them.
 fn kinds(stat: &[u8]) -> Option<([u64; 4], u64)> {
     let line = stat.split(|b| *b == b'\n').find_map(|l| l.strip_prefix(b"cpu "))?;
     let t: Vec<u64> = fields(line).collect();
     let at = |i: usize| t.get(i).copied().unwrap_or(0);
-    // user nice system idle iowait irq softirq steal guest guest_nice, with guests also in the first
-    // two.
     let kinds = [at(1).saturating_sub(at(9)), at(0).saturating_sub(at(8)), at(2) + at(5) + at(6), at(7) + at(8) + at(9)];
     Some((kinds, t.iter().take(8).sum()))
 }
 
-/// Busy and all clock ticks of each processor thread.
 fn cores(stat: &[u8]) -> Vec<(u32, [u64; 2])> {
     stat.split(|b| *b == b'\n')
         .filter_map(|l| {
             let mut f = fields(l.strip_prefix(b"cpu").filter(|l| l.first() != Some(&b' '))?);
             let n = f.next()? as u32;
-            // user nice system idle iowait irq softirq steal; guest time is already in user.
             let times: Vec<u64> = f.take(8).collect();
             let all = times.iter().sum::<u64>();
             let idle = [3, 4, 7].iter().filter_map(|i| times.get(*i)).sum::<u64>();
@@ -225,8 +192,6 @@ fn cores(stat: &[u8]) -> Vec<(u32, [u64; 2])> {
         .collect()
 }
 
-/// A program that hangs in a loop keeps one thread busy. When most of them are busy, that is
-/// only a lot of work.
 fn stuck(looks: &VecDeque<Vec<(u32, f64)>>) -> Vec<u32> {
     let Some(last) = looks.back().filter(|_| looks.len() >= STUCK) else { return Vec::new() };
     let busy = |n: u32| looks.iter().all(|l| l.iter().any(|c| c.0 == n && c.1 >= 0.95));

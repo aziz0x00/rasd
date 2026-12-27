@@ -1,5 +1,3 @@
-//! What the guard found, as short lines, and which of it was seen or cleared.
-
 use super::data::midnight;
 use crate::disks;
 use crate::guard::{self, Cause, Finding};
@@ -10,41 +8,29 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// One line of the list.
 #[derive(Clone, Debug)]
 pub struct Alert {
     pub ts: i64,
     pub name: String,
     pub reason: String,
-    /// What else is known, by name.
     pub facts: Vec<(&'static str, String)>,
-    /// Something that ordinary use never does.
     pub serious: bool,
     pub cleared: bool,
-    /// The process behind it, if that was known.
     pub cause: Option<Cause>,
-    /// What an agent decided about it, with the alert's number.
     pub looked: Option<(u64, Looked)>,
-    /// If its program is paused and waits for an answer, by what that is known.
     pub held: Option<String>,
-    /// The findings behind it.
     keys: Vec<String>,
 }
 
 #[derive(Default)]
 pub struct Alerts {
-    /// The newest first, with the cleared ones at the end.
     pub all: Vec<Alert>,
-    /// Each check, and how far it reaches. This is from when the recorder last ran.
     pub checks: Vec<(String, String)>,
-    /// Alerts up to this time were on the screen before.
     pub seen: i64,
     cleared: HashSet<String>,
-    /// When the files behind these were last changed.
     changed: Option<[Option<SystemTime>; 6]>,
 }
 
-/// Holds what was seen and cleared, next to the findings.
 const STATE: &str = "seen";
 
 impl Alert {
@@ -52,7 +38,6 @@ impl Alert {
         self.facts.iter().find(|f| f.0 == name).map(|f| &*f.1)
     }
 
-    /// Shows that its program is paused.
     fn waits(&mut self, h: &guard::pause::Held) {
         (self.held, self.serious) = (Some(h.id.clone()), true);
         self.reason = "paused, waits for you".into();
@@ -63,13 +48,11 @@ impl Alert {
         &self.keys[0]
     }
 
-    /// The process behind it in a few words. Nothing for what no process does.
     pub fn cause_text(&self) -> Option<String> {
         if let Some(c) = &self.cause {
             return Some(format!("{} {}, {}", c.name, c.pid, if c.runs() { "running" } else { "ended" }));
         }
         let missing = match self.key().split('\t').nth(1)? {
-            // From before causes were saved, or too short to be read.
             "Programs" | "Connections" | "Open ports" | "Hidden processes" | "Piped scripts" => "not saved",
             "Startup" | "Installs" | "Packages" | "Projects" | "AI tools" | "Extensions" | "Kernel modules" | "Containers" => "not known",
             _ => return None,
@@ -77,7 +60,6 @@ impl Alert {
         Some(missing.into())
     }
 
-    /// The files and folders that it is about, the closest one first.
     fn places(&self) -> Vec<PathBuf> {
         let full = |text: &str| match text.strip_prefix("~/") {
             Some(rest) => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest),
@@ -91,7 +73,6 @@ impl Alert {
         all.into_iter().flatten().filter(|p| p.is_absolute()).collect()
     }
 
-    /// The closest of them that is still there, or else the one that is gone.
     pub fn place(&self) -> Option<Result<PathBuf, PathBuf>> {
         let places = self.places();
         let there = places.iter().find(|p| p.symlink_metadata().is_ok());
@@ -99,7 +80,6 @@ impl Alert {
     }
 }
 
-/// What pacman keeps about a package: the script that ran at its install, or else the folder.
 fn installed(package: &str) -> Option<PathBuf> {
     let same = |name: &str| name.rsplitn(3, '-').nth(2) == Some(package);
     let mut all = fs::read_dir("/var/lib/pacman/local").ok()?.flatten();
@@ -107,11 +87,9 @@ fn installed(package: &str) -> Option<PathBuf> {
     Some(dir.join("install")).filter(|f| f.exists()).or(Some(dir))
 }
 
-/// What a check says when it stopped, and not when this computer has nothing to check.
 const STOPPED: [&str; 4] = ["restart needed", "not checked", "max_user_watches reached", "needs rasd-setup"];
 
 impl Alerts {
-    /// The checks that don't work right now, though they could.
     pub fn stopped(&self) -> impl Iterator<Item = &(String, String)> {
         self.checks.iter().filter(|c| STOPPED.iter().any(|s| c.1.contains(s)))
     }
@@ -121,7 +99,6 @@ impl Alerts {
         self.changed = None;
     }
 
-    /// Reads the files again if they changed.
     pub fn refresh(&mut self, dir: &Path, now: i64) {
         let time = |name| fs::metadata(dir.join("guard").join(name)).and_then(|m| m.modified()).ok();
         let changed = Some(["findings", "status", guard::CAUSES, STATE, verdict::FILE, guard::pause::HELD].map(time));
@@ -130,7 +107,6 @@ impl Alerts {
         }
         self.changed = changed;
         self.checks = guard::status(dir).unwrap_or_default();
-        // What was found before anyone could see it here isn't news for long.
         (self.seen, self.cleared) = (now - 24 * 3600, HashSet::new());
         for line in fs::read_to_string(dir.join("guard").join(STATE)).unwrap_or_default().lines() {
             match line.split_once('\t') {
@@ -146,7 +122,6 @@ impl Alerts {
         for (n, f) in guard::numbered(dir).unwrap_or_default() {
             let cause = causes.remove(&line(&f));
             self.add(&f, cause);
-            // What `rasd alerts` and an agent know it by.
             let decided = looked.remove(&(n, f.ts)).map(|l| (n, l));
             if let Some(a) = self.all.last_mut() {
                 a.facts.push(("Number", n.to_string()));
@@ -156,7 +131,6 @@ impl Alerts {
                 }
             }
         }
-        // There can be one without an alert, such as when there were too many of them.
         for h in held {
             let mut a = read(&Finding { ts: h.ts, check: h.check.clone(), text: h.text.clone() });
             a.waits(&h);
@@ -168,7 +142,6 @@ impl Alerts {
     fn add(&mut self, f: &Finding, cause: Option<Cause>) {
         let mut alert = Alert { cause, ..read(f) };
         alert.cleared = self.cleared.contains(&alert.keys[0]);
-        // A disk that hangs again and again is one alert each day.
         if f.check == disks::CHECK {
             let day = midnight(f.ts, 0);
             let same = |a: &Alert| a.name == alert.name && a.reason == alert.reason && a.ts >= day;
@@ -187,7 +160,6 @@ impl Alerts {
         self.all.sort_by_key(|a| (a.held.is_none(), a.cleared, std::cmp::Reverse(a.ts)));
     }
 
-    /// How many are neither cleared nor seen, and whether one of them is serious.
     pub fn news(&self) -> (usize, bool) {
         let new = self.all.iter().filter(|a| self.is_new(a));
         new.fold((0, false), |(n, serious), a| (n + 1, serious || a.serious))
@@ -197,14 +169,11 @@ impl Alerts {
         !a.cleared && a.ts > self.seen
     }
 
-    /// How many aren't cleared. They come first.
     pub fn open(&self) -> usize {
         self.all.iter().filter(|a| !a.cleared).count()
     }
 
-    /// Remembers that everything up to now was on the screen.
     pub fn see(&mut self, dir: &Path, now: i64) -> io::Result<()> {
-        // More can still be found within this second.
         let newest = self.all.iter().map(|a| a.ts).max().unwrap_or(0).min(now - 1);
         if newest <= self.seen {
             return Ok(());
@@ -213,10 +182,8 @@ impl Alerts {
         self.save(dir)
     }
 
-    /// Clears an alert, or brings it back.
     pub fn clear(&mut self, dir: &Path, i: usize) -> io::Result<()> {
         let Some(alert) = self.all.get_mut(i) else { return Ok(()) };
-        // One that waits for an answer stays in sight.
         alert.cleared = !alert.cleared && alert.held.is_none();
         self.sort();
         self.save(dir)
@@ -230,7 +197,6 @@ impl Alerts {
         self.save(dir)
     }
 
-    /// Lets what is paused go on, or ends it.
     pub fn answer(&mut self, dir: &Path, i: usize, go_on: bool) -> io::Result<()> {
         let Some(id) = self.all.get(i).and_then(|a| a.held.as_deref()) else { return Ok(()) };
         let done = guard::pause::answer(dir, id, go_on);
@@ -248,12 +214,10 @@ impl Alerts {
     }
 }
 
-/// The line that a finding is written as, which stands for it.
 fn line(f: &Finding) -> String {
     format!("{}\t{}\t{}", f.ts, f.check, f.text)
 }
 
-/// Turns the sentence that the guard wrote into a name, a reason and facts.
 fn read(f: &Finding) -> Alert {
     let mut a = Alert {
         ts: f.ts,
@@ -273,7 +237,6 @@ fn read(f: &Finding) -> Alert {
     a
 }
 
-/// Short words for what a script does, and whether scripts hardly ever do that for good reasons.
 fn sign(text: &str) -> (&'static str, bool) {
     [
         ("runs what it downloads", "runs a download", true),
@@ -291,26 +254,52 @@ fn sign(text: &str) -> (&'static str, bool) {
 }
 
 fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
-    let text = f.text.as_str();
-    let last = |path: &str| path.trim_end_matches('/').rsplit(['/', ':']).next().unwrap_or(path).to_string();
-    let mut set = |name: String, reason: &str, serious: bool| {
-        (a.name, a.reason, a.serious) = (name, reason.into(), serious);
+    let (text, by) = match f.check.as_str() {
+        "Startup" | "Commands" => f.text.split_once(", written by ").map_or((f.text.as_str(), None), |(t, by)| (t, Some(by))),
+        _ => (f.text.as_str(), None),
     };
-    match f.check.as_str() {
+    a.facts.extend(by.map(|b| ("Written by", b.to_string())));
+    let check = f.check.as_str();
+    match check {
+        "Lost files" | "Programs" | "Hidden processes" | "Kernel modules" | "Firmware" | "Containers" => about_programs(check, text, a)?,
+        "Installs" | "Piped scripts" | "Packages" | "Projects" | "AI tools" | "Extensions" => about_supply(check, text, a)?,
+        "Connections" | "Open ports" | "Bluetooth" | "Network" | "USB devices" => about_ways(check, text, a)?,
+        _ => about_system(check, text, a)?,
+    }
+    let reason = ("Reason", a.reason.clone());
+    a.facts.insert(0, reason);
+    Some(())
+}
+
+fn set(a: &mut Alert, name: String, reason: &str, serious: bool) {
+    (a.name, a.reason, a.serious) = (name, reason.into(), serious);
+}
+
+fn last(path: &str) -> String {
+    path.trim_end_matches('/').rsplit(['/', ':']).next().unwrap_or(path).to_string()
+}
+
+fn about_programs(check: &str, text: &str, a: &mut Alert) -> Option<()> {
+    match check {
         "Lost files" => {
             let text = text.strip_prefix("Something let a paused program go on without your answer, and it was paused again: ").unwrap_or(text);
             let (at, reason, serious) = [(" overwrote ", "encrypts your files", true), (" deleted ", "deletes your files", true), (" changed ", "changes your files", false)]
                 .into_iter()
                 .find_map(|(verb, reason, serious)| Some((text.find(verb)?, reason, serious)))?;
-            set(last(&text[..at]), reason, serious);
+            set(a, last(&text[..at]), reason, serious);
             a.facts.push(("Program", text[..at].into()));
             a.facts.push(("Detail", text[at + 1..].into()));
         }
         "Programs" if text.contains(" passed itself off as ") => {
             let (path, claimed) = text.split_once(" passed itself off as ")?;
-            set(last(path), "borrowed name", true);
+            set(a, last(path), "borrowed name", true);
             a.facts.push(("Program", path.into()));
             a.facts.push(("Passed as", claimed.into()));
+        }
+        "Programs" if text.ends_with(" has the name of a program of the system, and isn't it") => {
+            let path = text.strip_suffix(" has the name of a program of the system, and isn't it")?;
+            set(a, last(path), "borrowed name", true);
+            a.facts.push(("Program", path.into()));
         }
         "Programs" => {
             let (what, by) = match text.rsplit_once(", started by ") {
@@ -326,9 +315,65 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
             ]
             .into_iter()
             .find_map(|(end, reason, serious)| Some((what.strip_suffix(end)?, reason, serious)))?;
-            set(last(path), reason, serious);
+            set(a, last(path), reason, serious);
             a.facts.push(("Program", path.into()));
             a.facts.extend(by.map(|b| ("Started by", b.to_string())));
+        }
+        "Hidden processes" => {
+            let (name, rest) = text.split_once(" is running as process ")?;
+            set(a, name.into(), "hidden process", true);
+            a.facts.push(("PID", rest.split(',').next()?.into()));
+        }
+        "Kernel modules" if text.contains(" was given to the kernel to load") => {
+            let (name, rest) = text.split_once(" was given to the kernel to load, from ")?;
+            set(a, name.into(), "unknown kernel module", true);
+            a.facts.push(("Module", name.into()));
+            a.facts.push(("File", rest.split_once(", which no package installed")?.0.into()));
+        }
+        "Kernel modules" => {
+            let name = text.split_once(" is loaded")?.0;
+            set(a, name.into(), "unknown kernel module", true);
+            a.facts.push(("Module", name.into()));
+        }
+        "Firmware" => {
+            let (what, change) = text.strip_prefix("This computer's ")?.split_once(" changed from ")?;
+            set(a, what.into(), "firmware changed", false);
+            let (from, to) = change.split_once(" to ")?;
+            a.facts.push(("Before", from.into()));
+            a.facts.push(("Now", to.split(". ").next()?.into()));
+        }
+        "Containers" => {
+            let (from, powers) = text.strip_prefix("A container")?.split_once(" can control this computer: ")?;
+            let (project, image) = from.split_once("from ")?;
+            set(a, image.rsplit('/').next()?.into(), "controls the computer", false);
+            a.facts.push(("Image", image.into()));
+            a.facts.extend(project.trim().strip_prefix("of ").map(|p| ("Compose", p.to_string())));
+            a.facts.push(("Detail", powers.into()));
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn about_system(check: &str, text: &str, a: &mut Alert) -> Option<()> {
+    match check {
+        "Startup" if text.contains(" was written to and holds what it held before") => {
+            let (what, path) = text.strip_suffix(" was written to and holds what it held before")?.split_once(" /")?;
+            set(a, last(path), "changed and put back", true);
+            a.facts.push(("File", format!("/{path}")));
+            a.facts.push(("Kind", what.trim_start_matches("The ").into()));
+        }
+        "Startup" if text.contains(" came and went within a moment: ") => {
+            let (what, path) = text.split_once(" came and went within a moment: ")?;
+            set(a, last(path), "came and went", true);
+            a.facts.push(("File", path.into()));
+            a.facts.push(("Kind", what.trim_start_matches("A ").into()));
+        }
+        "Commands" if text.contains(" was changed") => {
+            let (path, rest) = text.split_once(" was changed")?;
+            set(a, last(path), if rest.starts_with(" and put back") { "changed and put back" } else { "changed system program" }, true);
+            a.facts.push(("Program", path.into()));
+            a.facts.extend(rest.split_once("the package ").map(|r| ("Package", r.1.to_string())));
         }
         "Startup" => {
             let (what, place) = text.split_once(": ")?;
@@ -339,10 +384,62 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
             let (verb, what) = what.split_once(' ')?;
             let key = what == "list of keys that can log in";
             let what = if key { "login key" } else { what.trim_end_matches(" of yours") };
-            set(last(path), &format!("{} {what}", verb.to_lowercase()), key);
+            set(a, last(path), &format!("{} {what}", verb.to_lowercase()), key);
             a.facts.push(("File", path.into()));
             a.facts.extend(starts.map(|p| ("Starts", p.to_string())));
         }
+        "Weak spots" | "Root programs" => {
+            let path = text.split([' ', ',']).find(|w| w.starts_with('/') && w.len() > 1);
+            let reason = [
+                (" can change /", "others can change it"),
+                (" is in the group ", "in a risky group"),
+                ("has user ID 0", "is root by another name"),
+                ("has no password", "no password"),
+                ("SSH ", "SSH server opened up"),
+                ("other users can read ", "others can read it"),
+                (" can run in place of ", "stands in for a system program"),
+                ("control Docker", "gets root's rights"),
+                ("runs as root for", "runs as root for anyone"),
+                ("runs with the rights of", "gives a group's rights"),
+                (" may ", "gives extra rights"),
+            ]
+            .into_iter()
+            .find(|r| text.contains(r.0))?;
+            let name = path.map(last).or_else(|| text.strip_prefix("account ").unwrap_or(text).split(' ').next().map(String::from))?;
+            set(a, name, reason.1, true);
+            a.facts.extend(path.map(|p| ("File", p.to_string())));
+            a.facts.push(("Detail", text.into()));
+        }
+        "Tampering" => {
+            if let Some(rest) = text.strip_prefix("Protection lowered: ") {
+                let (_, setting) = rest.rsplit_once(" (")?;
+                set(a, setting.split(' ').next()?.into(), "protection lowered", true);
+                a.facts.push(("Detail", rest.into()));
+            } else if text.starts_with("The firewall ") {
+                set(a, "firewall".into(), "switched off", true);
+            } else {
+                let path = text.strip_suffix(" was emptied or removed")?.split(' ').find(|w| w.starts_with('/'))?;
+                set(a, last(path), "emptied", false);
+                a.facts.push(("File", path.into()));
+            }
+        }
+        disks::CHECK => {
+            let (name, rest) = text.split_once(" gave no answer for ")?;
+            let (secs, trim) = match rest.split_once("; ") {
+                Some((secs, _)) => (secs, true),
+                None => (rest, false),
+            };
+            set(a, name.into(), "disk stuck", true);
+            a.facts.push(("Duration", secs.into()));
+            a.facts.extend(trim.then(|| ("Trim", "not scheduled".to_string())));
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn about_supply(check: &str, text: &str, a: &mut Alert) -> Option<()> {
+    match check {
         "Installs" => {
             let (name, rest) = text.split_once(": ")?;
             let command = rest.split_once('`').and_then(|r| Some(r.1.rsplit_once('`')?.0));
@@ -363,71 +460,24 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
             ]
             .into_iter()
             .find(|r| rest.contains(r.0))?;
-            set(name.into(), reason.1, root && downloads);
+            set(a, name.into(), reason.1, root && downloads);
             a.facts.push(("Package", name.into()));
             match command {
                 Some(c) => a.facts.push(("Command", c.into())),
                 None => a.facts.push(("Detail", rest.into())),
             }
         }
-        "Connections" if text.contains(", which has no business on the internet, ") => {
-            let (path, rest) = text.split_once(", which has no business on the internet, ")?;
-            set(last(path), "should never be online", true);
-            a.facts.push(("Program", path.into()));
-            a.facts.push(("Address", rest.rsplit_once(" to ")?.1.into()));
-        }
-        "Connections" if text.ends_with(", on an unusual port") => {
-            let (script, rest) = text.strip_suffix(", on an unusual port")?.split_once(", which ")?;
-            let (program, rest) = rest.split_once(" runs, ")?;
-            set(last(script), "script on an unusual port", true);
-            a.facts.push(("Script", script.into()));
-            a.facts.push(("Program", program.into()));
-            a.facts.push(("Address", rest.rsplit_once(" to ")?.1.into()));
-        }
-        "Connections" => {
-            let (path, rest) = text.split_once(", which no package installed, ")?;
-            let odd = !rest.starts_with("connected");
-            set(last(path), if odd { "online from an odd place" } else { "first connection" }, odd);
-            a.facts.push(("Program", path.into()));
-            a.facts.push(("Address", rest.rsplit_once(" to ")?.1.into()));
-            a.facts.push(("Package", "none".into()));
-        }
-        "Hidden processes" => {
-            let (name, rest) = text.split_once(" is running as process ")?;
-            set(name.into(), "hidden process", true);
-            a.facts.push(("PID", rest.split(',').next()?.into()));
-        }
-        "Kernel modules" => {
-            let name = text.split_once(" is loaded")?.0;
-            set(name.into(), "unknown kernel module", true);
-            a.facts.push(("Module", name.into()));
-        }
-        "Firmware" => {
-            let (what, change) = text.strip_prefix("This computer's ")?.split_once(" changed from ")?;
-            set(what.into(), "firmware changed", false);
-            let (from, to) = change.split_once(" to ")?;
-            a.facts.push(("Before", from.into()));
-            a.facts.push(("Now", to.split(". ").next()?.into()));
-        }
-        "Containers" => {
-            let (from, powers) = text.strip_prefix("A container")?.split_once(" can control this computer: ")?;
-            let (project, image) = from.split_once("from ")?;
-            set(image.rsplit('/').next()?.into(), "controls the computer", false);
-            a.facts.push(("Image", image.into()));
-            a.facts.extend(project.trim().strip_prefix("of ").map(|p| ("Compose", p.to_string())));
-            a.facts.push(("Detail", powers.into()));
-        }
         "Piped scripts" => {
             let (program, rest) = text.strip_prefix("stopped ")?.split_once(" before it ran the script from ")?;
             let (from, why) = rest.split_once(": ")?;
-            set(last(from), "script stopped", true);
+            set(a, last(from), "script stopped", true);
             a.facts.push(("Address", from.into()));
             a.facts.push(("Program", program.into()));
             a.facts.push(("Detail", why.into()));
         }
         "Packages" => {
             if let Some((path, code)) = text.split_once(" runs each time Python starts: ") {
-                set(last(path), "runs with Python", false);
+                set(a, last(path), "runs with Python", false);
                 a.facts.push(("File", path.into()));
                 a.facts.push(("Command", code.into()));
             } else {
@@ -441,7 +491,7 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
                     None => first.trim_start_matches("Rust crate ").trim_start_matches("Ruby gem ").into(),
                 };
                 a.facts.insert(0, ("Package", name.clone()));
-                set(name, reason, serious);
+                set(a, name, reason, serious);
                 a.facts.push(("Detail", rest.into()));
             }
         }
@@ -452,7 +502,7 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
                 r if r.starts_with("git runs `") => ("runs with git", false),
                 r => sign(r),
             };
-            set(last(project), reason, serious);
+            set(a, last(project), reason, serious);
             a.facts.push(("Directory", project.into()));
             let command = rest.split_once('`').and_then(|r| Some(r.1.rsplit_once('`')?.0));
             let hook = rest.strip_prefix("git hook ").and_then(|r| r.split(' ').next());
@@ -472,7 +522,7 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
             if let Some((who, rest)) = text.split_once(" now starts `") {
                 let (command, place) = rest.rsplit_once("`, ")?;
                 let (project, tool) = who.split_once(": ").unwrap_or(("", who));
-                set(tool.into(), "new command", false);
+                set(a, tool.into(), "new command", false);
                 a.facts.extend((!project.is_empty()).then(|| ("Directory", project.to_string())));
                 let file = place.trim_start_matches("set in ").trim_start_matches("added to ");
                 a.facts.push(("File", file.trim_end_matches(" without a commit").into()));
@@ -482,7 +532,7 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
                 let (project, rest) = text.split_once(": ")?;
                 let (script, why) = rest.split_once(", which a tool starts by itself, ")?;
                 let (reason, serious) = sign(why);
-                set(last(script), reason, serious);
+                set(a, last(script), reason, serious);
                 a.facts.push(("Directory", project.into()));
                 a.facts.push(("File", script.into()));
                 a.facts.push(("Detail", why.into()));
@@ -490,7 +540,7 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
         }
         "Extensions" => {
             if let Some((browser, name)) = text.split_once(" has a new extension that isn't from its store: ") {
-                set(name.into(), "not from the store", false);
+                set(a, name.into(), "not from the store", false);
                 a.facts.push(("Browser", browser.into()));
             } else {
                 let (app, rest) = text.split_once(" extension ")?;
@@ -506,15 +556,44 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
                     let (reason, serious) = sign(what);
                     Some((name, what, reason, serious))
                 })?;
-                set(name.into(), reason, serious);
+                set(a, name.into(), reason, serious);
                 a.facts.push(("App", app.into()));
                 a.facts.push(("Detail", what.trim_start().into()));
             }
         }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn about_ways(check: &str, text: &str, a: &mut Alert) -> Option<()> {
+    match check {
+        "Connections" if text.contains(", which has no business on the internet, ") => {
+            let (path, rest) = text.split_once(", which has no business on the internet, ")?;
+            set(a, last(path), "should never be online", true);
+            a.facts.push(("Program", path.into()));
+            a.facts.push(("Address", rest.rsplit_once(" to ")?.1.into()));
+        }
+        "Connections" if text.ends_with(", on an unusual port") => {
+            let (script, rest) = text.strip_suffix(", on an unusual port")?.split_once(", which ")?;
+            let (program, rest) = rest.split_once(" runs, ")?;
+            set(a, last(script), "script on an unusual port", true);
+            a.facts.push(("Script", script.into()));
+            a.facts.push(("Program", program.into()));
+            a.facts.push(("Address", rest.rsplit_once(" to ")?.1.into()));
+        }
+        "Connections" => {
+            let (path, rest) = text.split_once(", which no package installed, ")?;
+            let odd = !rest.starts_with("connected");
+            set(a, last(path), if odd { "online from an odd place" } else { "first connection" }, odd);
+            a.facts.push(("Program", path.into()));
+            a.facts.push(("Address", rest.rsplit_once(" to ")?.1.into()));
+            a.facts.push(("Package", "none".into()));
+        }
         "Open ports" => {
             if let Some((name, rest)) = text.split_once(" opened a tunnel from ") {
                 let (from, to) = rest.split_once(" to ")?;
-                set(name.into(), "tunnel opened", false);
+                set(a, name.into(), "tunnel opened", false);
                 a.facts.push(("From", from.into()));
                 a.facts.push(("Target", to.into()));
             } else {
@@ -524,7 +603,7 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
                     Some((at, path)) => (at, Some(format!("/{path}"))),
                     None => (rest, None),
                 };
-                set(name.into(), "port opened", false);
+                set(a, name.into(), "port opened", false);
                 a.facts.push(("Port", port.replace(" port", "")));
                 a.facts.extend(at.strip_prefix(" at ").map(|l| ("Listens", l.to_string())));
                 a.facts.extend(path.map(|p| ("Program", p)));
@@ -534,13 +613,12 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
             Some(rest) => {
                 let (what, rest) = rest.split_once(": ")?;
                 let (name, mac) = rest.strip_suffix(')')?.rsplit_once(" (")?;
-                set(name.into(), if what == "keyboard" { "keyboard paired" } else { "device paired" }, false);
+                set(a, name.into(), if what == "keyboard" { "keyboard paired" } else { "device paired" }, false);
                 a.facts.push(("MAC", mac.into()));
             }
-            None => set("Bluetooth".into(), "discoverable", false),
+            None => set(a, "Bluetooth".into(), "discoverable", false),
         },
         "Network" => {
-            // The name of a Wi-Fi network can be anything, so the end of the text is what counts.
             let (name, rest) = text.rsplit_once(": ")?;
             let (reason, serious) = [
                 ("Wi-Fi with no", "no encryption", false),
@@ -551,7 +629,7 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
             ]
             .into_iter()
             .find_map(|r| rest.starts_with(r.0).then_some((r.1, r.2)))?;
-            set(name.into(), reason, serious);
+            set(a, name.into(), reason, serious);
             match rest.strip_prefix("new DNS server ") {
                 Some(server) => a.facts.push(("Server", server.into())),
                 None => a.facts.push(("Detail", rest.into())),
@@ -561,60 +639,12 @@ fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
             let (what, rest) = text.strip_prefix("New device")?.split_once(": ")?;
             let (name, id) = rest.strip_suffix(')')?.rsplit_once(" (")?;
             let powers = what.strip_prefix(" as ").unwrap_or("");
-            set(name.into(), if powers.contains("keyboard") { "new keyboard" } else { "new device" }, false);
+            set(a, name.into(), if powers.contains("keyboard") { "new keyboard" } else { "new device" }, false);
             a.facts.push(("ID", id.into()));
             a.facts.extend((!powers.is_empty()).then(|| ("Acts as", powers.to_string())));
         }
-        "Weak spots" | "Root programs" => {
-            // Most name a file, which is what to open.
-            let path = text.split([' ', ',']).find(|w| w.starts_with('/') && w.len() > 1);
-            let reason = [
-                (" can change /", "others can change it"),
-                (" is in the group ", "in a risky group"),
-                ("has user ID 0", "is root by another name"),
-                ("has no password", "no password"),
-                ("SSH ", "SSH server opened up"),
-                ("other users can read ", "others can read it"),
-                (" can run in place of ", "stands in for a system program"),
-                ("control Docker", "gets root's rights"),
-                ("runs as root for", "runs as root for anyone"),
-                ("runs with the rights of", "gives a group's rights"),
-                (" may ", "gives extra rights"),
-            ]
-            .into_iter()
-            .find(|r| text.contains(r.0))?;
-            let name = path.map(last).or_else(|| text.strip_prefix("account ").unwrap_or(text).split(' ').next().map(String::from))?;
-            set(name, reason.1, true);
-            a.facts.extend(path.map(|p| ("File", p.to_string())));
-            a.facts.push(("Detail", text.into()));
-        }
-        "Tampering" => {
-            if let Some(rest) = text.strip_prefix("Protection lowered: ") {
-                let (_, setting) = rest.rsplit_once(" (")?;
-                set(setting.split(' ').next()?.into(), "protection lowered", true);
-                a.facts.push(("Detail", rest.into()));
-            } else if text.starts_with("The firewall ") {
-                set("firewall".into(), "switched off", true);
-            } else {
-                let path = text.strip_suffix(" was emptied or removed")?.split(' ').find(|w| w.starts_with('/'))?;
-                set(last(path), "emptied", false);
-                a.facts.push(("File", path.into()));
-            }
-        }
-        disks::CHECK => {
-            let (name, rest) = text.split_once(" gave no answer for ")?;
-            let (secs, trim) = match rest.split_once("; ") {
-                Some((secs, _)) => (secs, true),
-                None => (rest, false),
-            };
-            set(name.into(), "disk stuck", true);
-            a.facts.push(("Duration", secs.into()));
-            a.facts.extend(trim.then(|| ("Trim", "not scheduled".to_string())));
-        }
         _ => return None,
     }
-    let reason = ("Reason", a.reason.clone());
-    a.facts.insert(0, reason);
     Some(())
 }
 
@@ -638,6 +668,13 @@ mod tests {
             ("Programs", "/memfd:x was started from memory, without a file", "x", "running from memory", true),
             ("Startup", "New service of yours: /home/me/.config/systemd/user/a.service, which starts /x", "a.service", "new service", false),
             ("Startup", "Changed list of keys that can log in: /home/me/.ssh/authorized_keys", "authorized_keys", "changed login key", true),
+            ("Startup", "Changed sudo rule: /etc/sudoers.d/a, written by /usr/bin/sh, under sudo ← x, in /home/me/b", "a", "changed sudo rule", false),
+            ("Startup", "A system service came and went within a moment: /etc/systemd/system/a.service, written by /usr/bin/sh", "a.service", "came and went", true),
+            ("Startup", "The login rule (PAM) /etc/pam.d/su was written to and holds what it held before, written by /usr/bin/sh", "su", "changed and put back", true),
+            ("Commands", "/usr/bin/tac was changed, though it belongs to the package coreutils, written by /usr/bin/mv", "tac", "changed system program", true),
+            ("Commands", "/usr/bin/nl was changed and put back, written by /usr/bin/mv", "nl", "changed and put back", true),
+            ("Programs", "/tmp/systemd-logind has the name of a program of the system, and isn't it", "systemd-logind", "borrowed name", true),
+            ("Kernel modules", "x was given to the kernel to load, from /home/a/x.ko, which no package installed, under sudo", "x", "unknown kernel module", true),
             ("Installs", "x: its install script, which pacman runs as root, runs `curl https://a.b | sh`", "x", "install script downloads", true),
             ("Installs", "x: its install script, which pacman runs as root, runs `npm install`", "x", "install script", false),
             ("Installs", "x: its maintainer changed from a to b", "x", "maintainer changed", false),
@@ -687,7 +724,6 @@ mod tests {
         fs::create_dir_all(guard.join("held")).unwrap();
         let text = "/home/a/x.py deleted 150 of your files within a minute";
         fs::write(guard.join("findings"), format!("5\tLost files\t{text}\t1\n9\tDisks\tsda gave no answer for 12 s\t2\n")).unwrap();
-        // Of a process that can't exist, so that the answer reaches nobody.
         fs::write(guard.join("held/a"), format!("{}\n5\nLost files\n{text}\n99999999 1\n", guard::boot())).unwrap();
         let mut alerts = Alerts::default();
         alerts.refresh(&dir, 10);
@@ -744,7 +780,6 @@ mod tests {
         a.clear(&dir, 1).unwrap();
         assert_eq!(read(now).open(), 2);
         a.clear_these(&dir, &(0..a.all.len()).collect::<Vec<_>>()).unwrap();
-        // It hangs once more, which nobody has seen yet.
         let all = fs::read_to_string(dir.join("guard/findings")).unwrap() + &hang(now);
         fs::write(dir.join("guard/findings"), all).unwrap();
         let a = read(now + 60);

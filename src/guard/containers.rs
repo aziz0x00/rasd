@@ -1,6 +1,3 @@
-//! Looks at containers as Docker makes them. One that gets the computer's own files, or its
-//! kernel, isn't held in by being a container.
-
 use super::json::walk;
 use super::log::short;
 use super::{Guard, plain};
@@ -13,11 +10,8 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::time::Duration;
 
 const CHECK: &str = "Containers";
-/// How long to wait before trying to reach Docker again.
 const RETRY: Duration = Duration::from_secs(30);
-/// Docker is slow while it makes many containers, and nothing else waits for this thread.
 const PATIENCE: Duration = Duration::from_secs(5);
-/// Longer than any answer to one event.
 const MAX_LINE: usize = 1 << 20;
 
 enum News {
@@ -37,7 +31,6 @@ pub struct Containers {
 }
 
 impl Containers {
-    /// Listens on a thread of its own, since a container can be gone again within a second.
     pub fn new(sockets: &[PathBuf], home: &Path) -> Self {
         let (send, news) = sync_channel(64);
         let (sockets, home) = (sockets.to_vec(), home.to_path_buf());
@@ -76,9 +69,7 @@ impl Containers {
 }
 
 enum Stop {
-    /// Docker ended or was never there.
     Docker,
-    /// Nobody listens to us any more.
     Guard,
 }
 
@@ -89,13 +80,11 @@ impl From<io::Error> for Stop {
 }
 
 fn listen(socket: &Path, home: &Path, send: &SyncSender<News>) -> Result<(), Stop> {
-    // systemd starts Docker for whoever asks at this one, and we don't need it to run.
     if socket == Path::new("/run/docker.sock") && !Path::new("/run/docker.pid").exists() {
         return Err(Stop::Docker);
     }
     let mut s = connect(socket)?;
     s.set_read_timeout(None)?;
-    // {"type":["container"],"event":["create"]}
     let filter = "%7B%22type%22%3A%5B%22container%22%5D%2C%22event%22%3A%5B%22create%22%5D%7D";
     write!(s, "GET /events?filters={filter} HTTP/1.0\r\n\r\n")?;
     let (mut data, mut part, mut on) = (Vec::new(), [0; 4096], false);
@@ -134,8 +123,6 @@ fn listen(socket: &Path, home: &Path, send: &SyncSender<News>) -> Result<(), Sto
     }
 }
 
-/// Reads Docker's description of a container. `volume` asks for that of a volume, which can stand
-/// for any folder of the computer.
 fn read(text: &str, home: &Path, volume: impl Fn(&str) -> Option<String>) -> Made {
     let mut m = Made { image: String::new(), project: String::new(), powers: BTreeSet::new() };
     let (mut from, mut volumes) = (Vec::new(), Vec::new());
@@ -169,7 +156,6 @@ fn read(text: &str, home: &Path, volume: impl Fn(&str) -> Option<String>) -> Mad
         });
     }
     for path in from {
-        // A link leads somewhere else.
         let real = fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(&path));
         if is_sensitive(&real, home) {
             m.powers.insert(format!("it has {}", plain(&real.display().to_string())));
@@ -182,7 +168,6 @@ fn is_disk(device: &str) -> bool {
     ["/dev/sd", "/dev/nvme", "/dev/vd", "/dev/dm-", "/dev/mapper", "/dev/mem", "/dev/kmsg"].iter().any(|d| device.starts_with(d))
 }
 
-/// Folders and files through which a container can take over the computer or the user's accounts.
 fn is_sensitive(path: &Path, home: &Path) -> bool {
     let own = [".ssh", ".aws", ".gnupg", ".kube", ".config", ".local", ".bashrc", ".zshrc", ".docker"];
     let whole = ["/", "/etc", "/boot", "/root", "/home", "/usr", "/var", "/var/lib", "/var/lib/docker", "/run", "/run/systemd", "/proc", "/sys", "/dev"];

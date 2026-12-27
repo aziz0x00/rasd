@@ -1,5 +1,3 @@
-//! The words people use for a moment, and how moments are written.
-
 use super::data::{HOUR, hour_of};
 use crate::time;
 
@@ -15,25 +13,20 @@ pub fn month(i: i64) -> &'static str {
     MONTHS[(i - 1).rem_euclid(12) as usize]
 }
 
-/// `Thu 24 Dec`
 pub fn day(ts: i64) -> String {
     let t = time::local(ts);
     format!("{} {} {}", weekday(t.weekday), t.day, month(t.month))
 }
 
-/// `21:00`
 pub fn clock(ts: i64) -> String {
     let t = time::local(ts);
     format!("{:02}:{:02}", t.hour, t.minute)
 }
 
-/// `Thu 24 Dec 2026, 21:00`
 pub fn full(ts: i64) -> String {
     format!("{} {}, {}", day(ts), time::local(ts).year, clock(ts))
 }
 
-/// Reads `yesterday 21`, `last fri 9pm`, `14 nov 2025 21:30`, `2025-11-14`, `3 days ago` or `now`
-/// as the start of an hour up to `now`.
 pub fn parse(text: &str, now: i64) -> Option<i64> {
     let text = text.to_lowercase();
     let words: Vec<&str> = text
@@ -64,7 +57,6 @@ pub fn parse(text: &str, now: i64) -> Option<i64> {
             set(&mut hour, h)?;
             rest = &rest[used..];
         } else {
-            // A day and a month in either order, and perhaps a year.
             let (d, m) = match (word.parse::<i64>(), tail.first()) {
                 (Ok(d), Some(m)) if named(m, &MONTHS).is_some() => (d, named(m, &MONTHS)?),
                 (Err(_), Some(d)) => (d.parse().ok()?, named(word, &MONTHS)?),
@@ -91,7 +83,6 @@ pub fn parse(text: &str, now: i64) -> Option<i64> {
     let ts = match (date, hour) {
         (None, None) => return None,
         (Some((y, m, d)), h) => {
-            // Noon is the best guess for a whole day, as far as it has come.
             let ts = time::at(y, m, d, h.unwrap_or(12));
             if h.is_none() && ts > now { time::at(y, m, d, 0) } else { ts }
         }
@@ -103,12 +94,10 @@ pub fn parse(text: &str, now: i64) -> Option<i64> {
     (ts <= now).then(|| hour_of(ts))
 }
 
-/// Sets something that may only be said once.
 fn set<T>(place: &mut Option<T>, value: T) -> Option<()> {
     place.replace(value).is_none().then_some(())
 }
 
-/// `3 days`, `2w` or `5h`, counted back from now.
 fn back(words: &[&str], now: i64) -> Option<i64> {
     let text = words.concat();
     let digits = text.find(|c: char| !c.is_ascii_digit())?;
@@ -125,7 +114,6 @@ fn back(words: &[&str], now: i64) -> Option<i64> {
     Some(hour_of(ts))
 }
 
-/// The same hour and day some months later or earlier, or the last day of a shorter month.
 pub fn months_from(ts: i64, months: i64) -> i64 {
     let t = time::local(ts);
     let month = t.year * 12 + t.month - 1 + months;
@@ -134,7 +122,6 @@ pub fn months_from(ts: i64, months: i64) -> i64 {
     hour_of(time::at(y, m, day, t.hour) + t.minute * 60)
 }
 
-/// The place of a name that is written out or cut to three letters or more.
 fn named(word: &str, names: &[&str]) -> Option<usize> {
     let full = [
         "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "january",
@@ -153,7 +140,6 @@ fn iso(word: &str) -> Option<(i64, i64, i64)> {
     if n.next().is_some() { None } else { real(y, m, d) }
 }
 
-/// Refuses days like February 30.
 fn real(y: i64, m: i64, d: i64) -> Option<(i64, i64, i64)> {
     if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
@@ -162,7 +148,6 @@ fn real(y: i64, m: i64, d: i64) -> Option<(i64, i64, i64)> {
     ((t.month, t.day) == (m, d)).then_some((y, m, d))
 }
 
-/// `21:30`, `9pm` or `9 pm`, as an hour and how many of the following words belong to it.
 fn clock_words(word: &str, next: &[&str]) -> Option<(i64, usize)> {
     let (word, half, used) = match (word.strip_suffix("am"), word.strip_suffix("pm"), next.first()) {
         (Some(w), ..) => (w, Some(0), 0),
@@ -186,13 +171,11 @@ fn clock_words(word: &str, next: &[&str]) -> Option<(i64, usize)> {
     }
 }
 
-/// The same hour `days` later or earlier, also when the clocks change in between.
 pub fn days_from(ts: i64, days: i64) -> i64 {
     let t = time::local(ts);
     hour_of(time::at(t.year, t.month, t.day + days, t.hour) + t.minute * 60)
 }
 
-/// The first hour of a month in local time.
 pub fn month_start(ts: i64, months: i64) -> i64 {
     let t = time::local(ts);
     time::at(t.year, t.month + months, 1, 0)
@@ -204,7 +187,6 @@ mod tests {
 
     #[test]
     fn reads_moments() {
-        // A Thursday, at 14:02 local time.
         let now = time::at(2026, 12, 24, 14) + 2 * 60;
         let at = |m, d, h| Some(hour_of(time::at(2026, m, d, h)));
         for (text, want) in [

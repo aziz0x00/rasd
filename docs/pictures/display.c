@@ -1,5 +1,3 @@
-// The smallest display there is: one output without a screen, which one window fills. When that closes,
-// it ends. Only demo.py uses it, to photograph Ghostty: display width height scale command...
 #define WLR_USE_UNSTABLE
 #include <signal.h>
 #include <stdio.h>

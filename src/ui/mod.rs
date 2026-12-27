@@ -1,6 +1,3 @@
-//! The full-screen interface. Home and the processes always show the present. The history and an
-//! open app can also show the past.
-
 mod alerts;
 mod brand;
 mod canvas;
@@ -47,16 +44,11 @@ use term::{Key, Term};
 use theme::Theme;
 
 const TICK: Duration = Duration::from_secs(1);
-/// How long reading old files may hold up the next key.
 const SLICE: Duration = Duration::from_millis(15);
-/// How often to look for the first numbers.
 const SOON: Duration = Duration::from_millis(20);
-/// How long one page takes to turn into another, and how often it is drawn meanwhile.
 const FADE: Duration = Duration::from_millis(140);
-/// How often freed memory is given back.
 const TRIM: Duration = Duration::from_secs(10);
 const FRAME: Duration = Duration::from_millis(16);
-/// How long lists keep their order, so that rows can be read and picked.
 const ORDER: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,13 +65,10 @@ const VIEWS: [(View, &str); 5] = [
 ];
 
 const RANGES: [&str; 5] = ["Day", "Week", "Month", "Year", "All"];
-/// The section with the connections, on the page of an app or a process.
 const LINKS: usize = 1;
-/// The other sections with what belongs to a process. The first one has its family.
 const THREADS: usize = 2;
 const FILES: usize = 3;
 const ENVIRONMENT: usize = 4;
-/// The section with the heat map, on the first page.
 const MAP: usize = 2;
 const DAYS: usize = 0;
 const WEEK: usize = 1;
@@ -88,24 +77,17 @@ const YEAR: usize = 3;
 const ALL: usize = 4;
 
 const METRICS: [&str; 4] = ["CPU", "memory", "disk", "network"];
-/// Sorts apps by swap, which has no column of its own.
 const BY_SWAP: usize = 4;
 
-/// What is open over a page.
 #[derive(Clone, PartialEq, Eq)]
 enum Open {
     App(App),
-    /// Its id, when it started, and its name.
     Process(i32, u64, String),
-    /// The other end of connections.
     Address(IpAddr),
-    /// A file or a folder.
     File(PathBuf),
-    /// The process behind an alert, which is given by the line of its finding.
     Cause(String),
 }
 
-/// A place to come back to: a page with what is open over it, and what was selected there.
 #[derive(Clone)]
 struct Place {
     view: View,
@@ -114,35 +96,27 @@ struct Place {
     linked: Option<(App, Peer)>,
     selected: Option<App>,
     task: Option<i32>,
-    /// The section, and the selected rows.
     at: [usize; 7],
     held: bool,
     time: (usize, Option<i64>, Option<usize>),
     map: (Option<i64>, Option<Left>),
     meter: (Meter, bool),
-    /// What was selected of a process.
     inside: (Option<i32>, Option<Option<i32>>, usize, Option<usize>),
-    /// The alert by its time and name, as others may come in above it.
     alert: Option<(i64, String)>,
     cleared: bool,
     origin: Option<(i64, String, bool)>,
     filter: (String, Option<(usize, Filter)>),
 }
 
-/// The range, moment and section that a heat map was left from.
 type Left = (usize, Option<i64>, usize);
 
-/// How many places are remembered in each direction.
 const PLACES: usize = 100;
 
-/// The connections of an app with one peer.
 #[derive(Clone)]
 struct Link {
     app: App,
     peer: Peer,
-    /// Received and sent.
     bytes: [u64; 2],
-    /// The hours of the first and the last one, where that is known.
     seen: Option<(i64, i64)>,
 }
 
@@ -150,23 +124,18 @@ struct Link {
 enum Mode {
     Page,
     Filter,
-    /// The box that goes to anything.
     Go,
     Help,
     Settings,
-    /// Asks which signal to send to processes.
     End,
-    /// Asks for their priority.
     Nice,
 }
 
-/// One of the rows at the top of the first page.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Meter {
     Cpu,
     Memory,
     Swap,
-    /// The place of the file system in the list.
     Space(usize),
     Disk,
     Network,
@@ -179,35 +148,28 @@ pub enum Level {
     Bad,
 }
 
-/// What a click or a choice does.
 #[derive(Clone)]
 pub enum Act {
     Press(Key),
     View(usize),
-    /// Gives a section the keys.
     Focus(usize),
     Select(App),
     Open(App),
     Task(i32),
     Process(i32),
     Link(usize),
-    /// One of the family of the open process, one of its files, and one of its variables.
     Kin(i32),
     Held(Option<i32>),
     Var(usize),
-    /// A line of a file.
     Line(usize),
     Port(usize),
-    /// The number of an open port, wherever it is in the list.
     PortNumber(u16),
     Address(IpAddr),
     Sort(usize),
     SortTasks(Column),
     Range(usize),
-    /// The name in the corner.
     Name,
     At(i64),
-    /// An app in the part of the time that starts then, on a heat map.
     Moment(App, i64),
     Meter(Meter),
     Alert(usize),
@@ -215,9 +177,7 @@ pub enum Act {
     Setting(usize),
     Signal(usize),
     Show(Overlay),
-    /// Closes the box first.
     Go(Box<Act>),
-    /// Takes the click without doing anything.
     Nothing,
 }
 
@@ -227,10 +187,8 @@ pub enum Overlay {
     Settings,
 }
 
-/// Keeps a list in the same order for a while.
 struct Steady<K> {
     since: Instant,
-    /// What it was sorted by.
     by: (usize, bool, String),
     ranks: HashMap<K, usize>,
 }
@@ -252,16 +210,13 @@ impl<K: Hash + Eq> Steady<K> {
             self.ranks = items.iter().enumerate().map(|(i, t)| (name(t), i)).collect();
             (self.by, self.since) = (by, Instant::now());
         } else {
-            // What is new goes to the end until the next time.
             items.sort_by_key(|t| self.ranks.get(&name(t)).copied().unwrap_or(usize::MAX));
         }
     }
 }
 
-/// A process by its id, its start and its name.
 type Target = (i32, u64, String);
 
-/// The values that a process can have for its priority. Less means more of the processor.
 const NICE: std::ops::Range<i32> = -20..20;
 
 struct Ui {
@@ -269,34 +224,24 @@ struct Ui {
     history: History,
     config: Config,
     config_path: Option<PathBuf>,
-    /// Whether the guard that runs as a service is older than this.
     guard_old: bool,
     theme: Theme,
-    /// The colors of the terminal, if it told them.
     own: Option<theme::Palette>,
     clock: i64,
-    /// The hour being looked at in the history or in an app, if it isn't the present.
     past: Option<i64>,
     range: usize,
-    /// The range that a chosen day or hour was picked in.
     wider: Option<usize>,
     view: View,
-    /// The last one is on the screen.
     open: Vec<Open>,
-    /// The section that has the keys. 0 is the main one.
     focus: usize,
 
-    /// The apps in the current list, in order.
     list: Vec<(App, Uses)>,
     order: Steady<App>,
-    /// What to sort apps and draw their history by, and whether the other way around.
     sort: usize,
     reverse: bool,
-    /// The selected app, and its place, which is kept when the app goes away.
     selected: Option<App>,
     cursor: usize,
 
-    /// The processes in the current list, in order.
     lines: Vec<Line>,
     task_order: Steady<i32>,
     task_sort: Column,
@@ -305,105 +250,72 @@ struct Ui {
     row: usize,
     tree: bool,
     folded: HashSet<i32>,
-    /// Whether someone chose the row, so that it stays on what it shows even at the top.
     held: bool,
-    /// How far a list without a selection is scrolled.
     scroll: usize,
 
-    /// The processes that were tagged.
     tags: BTreeMap<i32, (u64, String)>,
-    /// Whether the list of processes stays as it is.
     still: bool,
 
-    /// The open process between its parents and its children, and which of them is selected.
     family: Vec<Line>,
     kin: Option<i32>,
-    /// What it has open, and the selected file and variable.
     inside: Option<Inside>,
     fd: Option<Option<i32>>,
     var: usize,
-    /// Which section is shown next to its family, if someone chose one.
     tab: Option<usize>,
 
-    /// The file that is open, and the selected line of it.
     file: Option<File>,
     line: usize,
-    /// The hour that is selected on the heat map.
     cell: Option<i64>,
     left: Option<Left>,
 
-    /// The address whose names are all shown.
     named: Option<IpAddr>,
 
-    /// The connections on the page, and the selected one.
     links: Vec<Link>,
-    /// The same without a filter.
     all_links: Vec<Link>,
-    /// How many apps and processes there are without a filter.
     all_apps: usize,
     all_tasks: usize,
     all_family: usize,
     link: usize,
     linked: Option<(App, Peer)>,
-    /// What was selected below each open page, to come back to it.
     marks: Vec<Option<(App, Peer)>>,
 
-    /// The row at the top whose graph is shown, and whether someone chose it.
     meter: Meter,
     picked: bool,
     trouble: Vec<(Meter, Level)>,
-    /// What the graph already pointed at, and when that was last a trouble.
     known: Vec<(Meter, Level, Instant)>,
-    /// The file systems that the rows stand for.
     places: Vec<String>,
-    /// How full the disks were, and when that was read.
     room: (i64, Vec<(i64, Space)>),
 
-    /// What can get into this computer.
     outside: Outside,
 
     alerts: Alerts,
     alert: usize,
-    /// Whether cleared alerts are shown too.
     cleared: bool,
-    /// The alert that led to the history, by time and name, and whether cleared ones were shown.
     origin: Option<(i64, String, bool)>,
-    /// The lines of the page about the process behind an alert, and when they were made.
     leads: Vec<cause::Lead>,
     led: Instant,
 
-    /// Where Ctrl-O and Ctrl-I go, with the nearest place at the end.
     before: Vec<Place>,
     after: Vec<Place>,
 
-    /// What was typed after `/`, the section whose list it is for, and what it means.
     filter: String,
     sieve: Option<(usize, Filter)>,
-    /// The processes that hold the port of the filter, when that was found out, and whether some
-    /// are hidden.
     holders: Option<(String, Instant, HashSet<i32>, bool)>,
     mode: Mode,
     input: String,
     pick: usize,
-    /// The processes that the open box is about: id, start and name.
     targets: Vec<Target>,
-    /// What is selected, and since when.
     spot: (u64, Instant),
     toast: Option<(String, Instant)>,
     size: (i32, i32),
-    /// Whether to open the setup.
     setting_up: bool,
-    /// The name was clicked.
     play: bool,
-    /// Whether to go to the background.
     pause: bool,
     quit: bool,
 }
 
-/// Shows what can be set up, and does what is chosen. Returns whether to open Rasd afterwards.
 pub fn set_up() -> io::Result<bool> {
     match setup::alone() {
-        // The window was closed.
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof || e.raw_os_error() == Some(libc::EIO) => Ok(false),
         done => done,
     }
@@ -411,7 +323,6 @@ pub fn set_up() -> io::Result<bool> {
 
 pub fn run(store: Store) -> io::Result<()> {
     match show(store) {
-        // The window was closed.
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof || e.raw_os_error() == Some(libc::EIO) => Ok(()),
         done => done,
     }
@@ -446,10 +357,8 @@ fn show(store: Store) -> io::Result<()> {
             next = Instant::now() + SOON;
         } else if Instant::now() >= next {
             ui.tick()?;
-            // A steady beat, but without catching up after the computer was asleep.
             next = (next + TICK).max(Instant::now() + TICK / 2);
         }
-        // Reading and drawing leave holes in the heap, which would stay for as long as this runs.
         if Instant::now() >= trim {
             memory::release();
             trim = Instant::now() + TRIM;
@@ -463,7 +372,6 @@ fn show(store: Store) -> io::Result<()> {
             let on = ui.config.motion && term.true_color;
             fade = on.then(|| (Instant::now(), term.shown.clone()));
         }
-        // Boxes and windows too small for the header have none of it.
         let room = ui.size.0 >= 44 && ui.size.1 >= 12 && matches!(ui.mode, Mode::Page | Mode::Filter);
         if std::mem::take(&mut ui.play) {
             brand.play(Instant::now());
@@ -471,7 +379,6 @@ fn show(store: Store) -> io::Result<()> {
         let moving = brand.draw(&mut canvas, Instant::now(), ui.config.motion && term.true_color && room);
         fade = fade.filter(|f| f.0.elapsed() < FADE && f.1.len() == canvas.cells.len());
         if let Some((start, from)) = &fade {
-            // The first frame already moves, and the last ones slow down.
             let left = 1.0 - (start.elapsed() + FRAME).as_secs_f64() / FADE.as_secs_f64();
             canvas.blend(from, 1.0 - left.max(0.0).powi(2));
         }
@@ -481,7 +388,6 @@ fn show(store: Store) -> io::Result<()> {
         let wait = if busy { Duration::ZERO } else { next.saturating_duration_since(Instant::now()) };
         let wait = if fade.is_some() { wait.min(FRAME) } else { wait };
         let wait = moving.map_or(wait, |frame| wait.min(frame));
-        // Text that moves takes its next step.
         let wait = canvas.next.map_or(wait, |next| wait.min(Duration::from_secs_f64(next + 0.002)));
         let wait = select.wait(wait);
         if std::mem::take(&mut ui.setting_up) {
@@ -509,7 +415,6 @@ fn show(store: Store) -> io::Result<()> {
                     continue;
                 }
                 select::Mouse::Click(x, y, frame) => {
-                    // After one click, the picture is out of date until it is drawn again.
                     canvas = None;
                     if let Some(act) = frame.into_hit(x, y) {
                         ui.jump(|ui| ui.act(act));
@@ -526,7 +431,6 @@ fn show(store: Store) -> io::Result<()> {
                 Key::Ctrl('l') => term.forget(),
                 key => {
                     ui.press(key);
-                    // Later keys may depend on the list that this one changed.
                     ui.prepare();
                 }
             }
@@ -566,7 +470,6 @@ impl Ui {
             task: None,
             row: 0,
             tree: false,
-            // The kernel's own threads are many, and rarely what someone looks for.
             folded: HashSet::from([2]),
             held: false,
             scroll: 0,
@@ -622,7 +525,6 @@ impl Ui {
         }
     }
 
-    /// What has to change for the page to fade into another one.
     fn scene(&self) -> (View, usize, Mode) {
         let mode = if self.mode == Mode::Filter { Mode::Page } else { self.mode };
         (self.view, self.open.len(), mode)
@@ -634,7 +536,6 @@ impl Ui {
         self.history.refresh(self.clock);
         let had = self.alerts.open();
         self.alerts.refresh(self.history.store.dir(), self.clock);
-        // The one being read stays selected.
         if self.view == View::Alerts && had > 0 {
             self.alert += self.alerts.open().saturating_sub(had);
         }
@@ -642,14 +543,12 @@ impl Ui {
         Ok(())
     }
 
-    /// The hour being looked at. An hour that just began has nothing to show yet.
     fn at(&self) -> i64 {
         let now = hour_of(self.clock);
         let known = |ts: i64| self.history.over(ts, ts + HOUR).is_some();
         self.past.unwrap_or_else(|| if !known(now) && known(now - HOUR) { now - HOUR } else { now })
     }
 
-    /// The app on the screen, if one is open.
     fn app(&self) -> Option<&App> {
         match self.open.last() {
             Some(Open::App(app)) => Some(app),
@@ -664,13 +563,10 @@ impl Ui {
         }
     }
 
-    /// The page on the screen, if nothing is open over it.
     fn page(&self) -> Option<View> {
         self.open.is_empty().then_some(self.view)
     }
 
-    /// The stretch of time that is shown. The history goes by the calendar, while an app shows the
-    /// time up to the hour being looked at, so that a week is never almost empty.
     fn stretch(&self) -> Stretch {
         let at = self.at();
         let end = hour_of(self.clock) + HOUR;
@@ -705,7 +601,6 @@ impl Ui {
         self.history.usage_for(&self.stretch())
     }
 
-    /// The section of the page whose list `/` is about, and what its rows have.
     fn sifted(&self) -> Option<(usize, Has)> {
         let at = self.focus;
         Some(match (self.open.last(), self.view) {
@@ -722,12 +617,10 @@ impl Ui {
         })
     }
 
-    /// The filter of a section, if it has one.
     fn sieve(&self, section: usize) -> Option<&Filter> {
         self.sieve.as_ref().filter(|s| s.0 == section).map(|s| &s.1)
     }
 
-    /// Changes what a list is filtered by, which starts it from the top.
     fn sift(&mut self, section: usize, has: Has, text: &str) {
         self.filter = text.trim().into();
         self.sieve = (!self.filter.is_empty()).then(|| (section, Filter::new(&self.filter, has)));
@@ -742,7 +635,6 @@ impl Ui {
         self.sieve = None;
     }
 
-    /// The rows of a list that are shown, of `n`. `fits` tells which ones fit the filter.
     fn shown(&self, section: usize, n: usize, fits: impl Fn(&Filter, usize) -> bool) -> Vec<usize> {
         match self.sieve(section) {
             Some(f) => (0..n).filter(|i| fits(f, *i)).collect(),
@@ -772,7 +664,6 @@ impl Ui {
         self.shown(FILES, all.len(), |f, i| f.fits(&[&all[i].path, all[i].kind], None))
     }
 
-    /// Only names are looked at, as a filter would tell something about the values.
     fn var_rows(&self) -> Vec<usize> {
         let all = self.vars();
         self.shown(ENVIRONMENT, all.len(), |f, i| f.fits(&[&all[i]], None))
@@ -783,7 +674,6 @@ impl Ui {
         self.shown(0, all.len(), |f, i| f.fits(&[&all[i]], None))
     }
 
-    /// The processes that fit the filter.
     fn fitting(&mut self) -> impl Fn(&Task) -> bool + use<> {
         let here = self.page() == Some(View::Processes) || self.app().is_some();
         let sieve = self.sieve(0).filter(|_| here).cloned();
@@ -795,7 +685,6 @@ impl Ui {
             });
         }
         let holders = self.holders.as_ref().map(|h| h.2.clone());
-        // While a name is being typed, its start is enough.
         let user = sieve.as_ref().and_then(|f| f.user()).unwrap_or_default();
         let whole = self.live.tasks.iter().any(|t| t.user.to_lowercase() == user);
         move |t| {
@@ -807,7 +696,6 @@ impl Ui {
         }
     }
 
-    /// The sections of the page that can have the keys. The first is the main one.
     fn sections(&self) -> usize {
         match (self.open.last(), self.view) {
             (Some(Open::App(_)), _) => 3,
@@ -820,15 +708,12 @@ impl Ui {
         }
     }
 
-    /// Whether a section is on the page, as there may be no connections, or no room for them.
     fn has_section(&self, i: usize) -> bool {
         self.app().is_none() || i != LINKS || !self.all_links.is_empty() && pages::has_room(self.size)
     }
 
-    /// Gives the keys to the next section, or the one before.
     fn next_section(&mut self, by: usize) {
         if self.process().is_some() {
-            // The family is one, and what belongs to the process is the other.
             self.focus = if self.focus == 0 { self.tab() } else { 0 };
             return;
         }
@@ -848,28 +733,23 @@ impl Ui {
         }
     }
 
-    /// Whether the keys go to the heat map of the first page.
     fn in_map(&self) -> bool {
         self.page() == Some(View::Home) && self.focus == MAP
     }
 
-    /// The selected hour on that map, which shows a week.
     fn map_hour(&self) -> i64 {
         let now = hour_of(self.clock);
         self.cell.unwrap_or(now).clamp(midnight(now, -6), now)
     }
 
-    /// Whether the keys go to the list of apps, or to the one of processes.
     fn in_apps(&self) -> bool {
         matches!((self.page(), self.focus), (Some(View::Home), 0) | (Some(View::History), 1))
     }
 
-    /// Shows the next part of what belongs to the open process, or the one before.
     fn next_tab(&mut self, by: usize) {
         self.focus = LINKS + (self.focus - LINKS + by) % ENVIRONMENT;
     }
 
-    /// Which section with what belongs to the open process is shown next to its family.
     fn tab(&self) -> usize {
         self.tab.unwrap_or(if self.links.is_empty() { THREADS } else { LINKS })
     }
@@ -882,14 +762,12 @@ impl Ui {
         self.inside.as_ref().and_then(|i| i.names.as_deref().ok()).unwrap_or_default()
     }
 
-    /// The selected one of the open files, by its place among all.
     fn file_row(&self) -> usize {
         let rows = self.file_rows();
         let chosen = self.fd.and_then(|fd| self.files().iter().position(|f| f.fd == fd));
         chosen.filter(|i| rows.contains(i)).or(rows.first().copied()).unwrap_or(0)
     }
 
-    /// The selected process of the family, which is the open one until someone chooses.
     fn kin(&self) -> Option<i32> {
         let pid = |l: &Line| self.live.tasks[l.task].pid;
         let there = |p: &i32| self.family.iter().any(|l| pid(l) == *p);
@@ -904,7 +782,6 @@ impl Ui {
         (self.page() == Some(View::Processes) || self.app().is_some()) && self.focus == 0
     }
 
-    /// Brings everything that a page needs up to date with what was chosen.
     fn prepare(&mut self) {
         let page = self.page();
         let home = page == Some(View::Home);
@@ -932,7 +809,6 @@ impl Ui {
             self.tags.retain(|pid, t| alive.contains(&(*pid, t.0)));
         }
         self.look_inside();
-        // A number that is typed there can be a port.
         if self.mode == Mode::Go && self.input.bytes().any(|b| b.is_ascii_digit()) {
             self.outside.look();
         }
@@ -986,7 +862,6 @@ impl Ui {
             } else if self.range == DAYS {
                 self.history.look_at(self.at(), 1);
             }
-            // Most stretches are ready right away, which avoids a flash of half an answer.
             if !self.history.usage_for(&time).is_done() {
                 self.history.work(SLICE);
             }
@@ -1001,7 +876,6 @@ impl Ui {
         if tasks {
             self.list_tasks();
         } else {
-            // They point into what is known only while a page shows processes.
             self.lines.clear();
         }
         self.list_links();
@@ -1019,7 +893,6 @@ impl Ui {
         }
     }
 
-    /// Reads what the open process has, and finds its family.
     fn look_inside(&mut self) {
         self.family.clear();
         let Some(Open::Process(pid, start, _)) = self.open.last() else {
@@ -1036,7 +909,6 @@ impl Ui {
         if let Some(f) = self.sieve(0).cloned() {
             let tasks = &self.live.tasks;
             self.family.retain(|l| f.fits(&[&tasks[l.task].name, &tasks[l.task].pid.to_string()], None));
-            // Without what is in between, the branches would lead nowhere.
             self.family.iter_mut().for_each(|l| l.lead.clear());
         }
         if self.focus > 0 {
@@ -1073,7 +945,6 @@ impl Ui {
                 let peers = self.history.talks.by_app.get(app).into_iter().flatten();
                 peers.map(|(peer, bytes)| Link { app: app.clone(), peer: *peer, bytes: *bytes, seen: None }).collect()
             }
-            // Another process may have the number of one that ended.
             Some(Open::Process(pid, start, _)) if self.live.find(*pid).is_some_and(|p| p.0 == *start) => {
                 self.live.talks.iter().map(live).collect()
             }
@@ -1085,7 +956,6 @@ impl Ui {
                         ((app.clone(), *peer), link)
                     })
                     .collect();
-                // The last minutes aren't written yet. Otherwise the same bytes are in both.
                 let now = hour_of(self.clock);
                 for t in &self.live.talks {
                     let link = all.entry((t.app.clone(), t.peer)).or_insert_with(|| live(t));
@@ -1109,7 +979,6 @@ impl Ui {
             }
             _ => Vec::new(),
         };
-        // Those that were added up when they were stored go last.
         self.links.sort_by(|a, b| {
             let key = |l: &Link| (l.peer == OTHERS, std::cmp::Reverse(l.bytes[0].saturating_add(l.bytes[1])), l.peer);
             key(a).cmp(&key(b)).then_with(|| a.app.cmp(&b.app))
@@ -1172,8 +1041,6 @@ impl Ui {
             if sign { order.reverse() } else { order }.then_with(|| x.0.cmp(&y.0))
         });
         self.list = list;
-        // The selection follows its app when the order changes. Until someone chooses one, it stays
-        // on whatever is on top.
         if self.cursor == 0 && !self.held {
             self.selected = None;
         }
@@ -1213,15 +1080,11 @@ impl Ui {
         }
     }
 
-    // ---------- the rows at the top ----------
-
-    /// The rows that this computer has, from top to bottom.
     fn meters(&self) -> Vec<Meter> {
         let mut all = vec![Meter::Cpu, Meter::Memory];
         if self.live.machine.swap_total > 0 {
             all.push(Meter::Swap);
         }
-        // With many disks, those in trouble and those with the least room.
         let mut spaces: Vec<usize> = (0..self.live.spaces.len()).collect();
         let judged = |i: usize| (self.judge(Meter::Space(i)), self.live.spaces[i].share());
         spaces.sort_by(|a, b| {
@@ -1235,7 +1098,6 @@ impl Ui {
         all
     }
 
-    /// How bad a row is, which is judged by what is about to go wrong and not by what is busy.
     fn judge(&self, meter: Meter) -> Level {
         let m = &self.live.machine;
         let left = 1.0 - m.mem_used as f64 / m.mem_total.max(1) as f64;
@@ -1259,11 +1121,9 @@ impl Ui {
         self.trouble.iter().find(|t| t.0 == meter).map_or(Level::Fine, |t| t.1)
     }
 
-    /// Shows the graph of what gets into trouble, once, and unless another one was chosen.
     fn watch_meters(&mut self) {
         let places: Vec<String> = self.live.spaces.iter().map(|s| s.place.clone()).collect();
         if places != self.places {
-            // A row stands for the same disk after another one was added or taken away.
             let old = std::mem::replace(&mut self.places, places);
             let moved = |m: Meter| match m {
                 Meter::Space(i) => self.places.iter().position(|p| Some(p) == old.get(i)).map(Meter::Space),
@@ -1275,7 +1135,6 @@ impl Ui {
         let meters = self.meters();
         let now: Vec<(Meter, Level)> =
             meters.iter().map(|m| (*m, self.judge(*m))).filter(|t| t.1 > Level::Fine).collect();
-        // What comes and goes around a limit is one trouble.
         self.known.retain(|k| k.2.elapsed() < Duration::from_secs(300));
         let is_new = now.iter().any(|(m, l)| !self.known.iter().any(|k| k.0 == *m && k.1 >= *l));
         for (m, l) in &now {
@@ -1284,7 +1143,6 @@ impl Ui {
             self.known.push((*m, level, Instant::now()));
         }
         if !self.picked && is_new {
-            // The first of the worst.
             let worst = now.iter().rev().max_by_key(|t| t.1).map(|t| t.0);
             self.meter = worst.unwrap_or(Meter::Cpu);
         } else if !self.picked && now.is_empty() || !meters.contains(&self.meter) {
@@ -1293,7 +1151,6 @@ impl Ui {
         self.trouble = now;
     }
 
-    /// The app that matters most for a row, with how much it uses.
     fn culprit(&self, meter: Meter) -> Option<(&App, f64)> {
         let most = |k: usize| {
             let of = self.live.now.iter().flat_map(|r| r.apps.iter().map(|(a, c)| (a, app_uses(r, c)[k])));
@@ -1309,9 +1166,6 @@ impl Ui {
         }
     }
 
-    // ---------- choosing ----------
-
-    /// Whether nothing was set up, and nobody said that this is fine.
     fn is_new(&self) -> bool {
         !self.history.recording && self.config.setup.is_empty()
     }
@@ -1350,7 +1204,6 @@ impl Ui {
                 (self.task, self.held) = (Some(pid), true);
             }
             Act::Process(pid) => {
-                // A list that was paused can hold what ended since, and its number may be taken again.
                 let listed = self.live.tasks.iter().find(|t| t.pid == pid).map(|t| t.stat.start);
                 match self.live.find(pid) {
                     Some((start, name, _)) if listed.is_none_or(|s| s == start) => {
@@ -1430,7 +1283,6 @@ impl Ui {
                     self.cell = Some(ts);
                 }
                 self.act(Act::Open(app));
-                // An app shows the time before the moment, so a month is seen from its end.
                 self.range = if months { MONTH } else { DAYS };
                 self.go(if months { when::month_start(ts, 1) - HOUR } else { ts });
                 self.left = Some(left);
@@ -1461,14 +1313,12 @@ impl Ui {
     }
 
     fn select_var(&mut self, i: usize) {
-        // A value stays on the screen only as long as its line is selected.
         if let Some(inside) = self.inside.as_mut().filter(|_| self.var != i) {
             inside.shown = None;
         }
         self.var = i;
     }
 
-    /// Whatever was on the page with the alerts counts as seen once it is left.
     fn leave(&mut self) {
         if self.page() == Some(View::Alerts) {
             let done = self.alerts.see(self.history.store.dir(), self.clock);
@@ -1501,7 +1351,6 @@ impl Ui {
         }
     }
 
-    /// Starts at the top of a page.
     fn reset(&mut self) {
         self.unsift();
         if self.mode == Mode::Filter {
@@ -1525,7 +1374,6 @@ impl Ui {
         if let Open::App(app) = &open {
             self.selected = Some(app.clone());
         }
-        // Going from one to another by name doesn't pile them up.
         let file = matches!(open, Open::File(_));
         let same = |a: &Open| !file && std::mem::discriminant(a) == std::mem::discriminant(&open);
         if self.open.last().is_some_and(|last| same(last) || matches!((last, &open), (Open::Process(..), Open::App(_)))) {
@@ -1538,7 +1386,6 @@ impl Ui {
         self.prepare();
     }
 
-    /// Closes what is open, and selects it in the list below.
     fn close(&mut self) {
         let closed = self.open.pop();
         self.reset();
@@ -1571,7 +1418,6 @@ impl Ui {
         }
     }
 
-    /// Goes to the hour of `ts`, within what was recorded.
     fn go(&mut self, ts: i64) {
         let Some(first) = self.history.first() else {
             return self.say("No history");
@@ -1583,7 +1429,6 @@ impl Ui {
         self.past = (ts < hour_of(self.clock)).then_some(ts);
     }
 
-    /// Moves by so many days, weeks, months or years, whichever is shown.
     fn step_period(&mut self, by: i64) {
         self.go(match self.range {
             DAYS => when::days_from(self.at(), by),
@@ -1605,7 +1450,6 @@ impl Ui {
         }
     }
 
-    /// Changes the chosen setting.
     fn turn(&mut self, by: isize) {
         if self.pick == 0 {
             let names = theme::NAMES;
@@ -1623,8 +1467,6 @@ impl Ui {
             self.say(&format!("Not saved: {}: {e}", path.display()));
         }
     }
-
-    // ---------- places ----------
 
     fn here(&self) -> Place {
         let alert = self.alert_at(self.alert).and_then(|i| self.alerts.all.get(i));
@@ -1648,7 +1490,6 @@ impl Ui {
         }
     }
 
-    /// Does something, and remembers the place if that led to another one.
     fn jump(&mut self, what: impl FnOnce(&mut Self)) {
         let from = self.here();
         what(self);
@@ -1660,7 +1501,6 @@ impl Ui {
         }
     }
 
-    /// Goes to the place before this one, or after it.
     fn travel(&mut self, back: bool) {
         let here = self.here();
         let (from, to) = if back { (&mut self.before, &mut self.after) } else { (&mut self.after, &mut self.before) };
@@ -1669,8 +1509,6 @@ impl Ui {
         self.restore(p);
     }
 
-    /// Opens a page. If it is open already, goes back to the one before it, as that was left. From
-    /// something that is open over the page, it first goes to the page itself.
     fn flip(&mut self, view: usize) {
         if self.view != VIEWS[view].0 || !self.open.is_empty() {
             return self.show(view);
@@ -1704,7 +1542,6 @@ impl Ui {
         self.only_home_has_swap();
     }
 
-    /// Selects an alert again, wherever it is in the list by now.
     fn find_alert(&mut self, ts: i64, name: &str) {
         let same = |r: &usize| self.alert_at(*r).is_some_and(|i| {
             let a = &self.alerts.all[i];
@@ -1712,8 +1549,6 @@ impl Ui {
         });
         self.alert = (0..self.alert_rows()).find(same).unwrap_or(0);
     }
-
-    // ---------- keys ----------
 
     fn press(&mut self, key: Key) {
         match key {
@@ -1725,7 +1560,6 @@ impl Ui {
 
     fn handle(&mut self, key: Key) {
         if key == Key::Ctrl('c') {
-            // Leaves what is open first, as people press it to get out of things.
             match self.mode {
                 Mode::Page => self.quit = true,
                 _ => self.mode = Mode::Page,
@@ -1749,7 +1583,6 @@ impl Ui {
                 Key::Esc | Key::Char('q') => self.mode = Mode::Page,
                 Key::Char('-') => self.input = "-".into(),
                 Key::Char(c @ '0'..='9') => {
-                    // Another digit adds to those before it if there is such a value.
                     let typed = [format!("{}{c}", self.input), c.to_string()];
                     let find = |t: &String| t.parse().ok().filter(|v| NICE.contains(v));
                     if let Some((t, v)) = typed.iter().find_map(|t| Some((t, find(t)?))) {
@@ -1766,7 +1599,6 @@ impl Ui {
                     Key::Enter if self.mode == Mode::End => self.signal(),
                     Key::Esc | Key::Char('q') => self.mode = Mode::Page,
                     Key::Char(c @ '0'..='9') if self.mode == Mode::End => {
-                        // A second digit adds to the first if there is such a signal.
                         let typed = [format!("{}{c}", self.input), c.to_string()];
                         let find = |t: &String| SIGNALS.iter().position(|s| s.1.to_string() == *t);
                         if let Some((t, i)) = typed.iter().find_map(|t| Some((t, find(t)?))) {
@@ -1783,7 +1615,6 @@ impl Ui {
         }
     }
 
-    /// Sends what was chosen to the processes that the box asked about.
     fn signal(&mut self) {
         self.mode = Mode::Page;
         let Some(&(name, number, _)) = SIGNALS.get(self.pick) else { return };
@@ -1792,7 +1623,6 @@ impl Ui {
             self.each(name, others, |pid, start| tasks::send(pid, start, number));
         }
         if !me.is_empty() {
-            // The terminal has to be left in order first.
             match number {
                 libc::SIGSTOP | libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU => self.pause = true,
                 libc::SIGCONT | libc::SIGCHLD | libc::SIGURG | libc::SIGWINCH => {}
@@ -1801,7 +1631,6 @@ impl Ui {
         }
     }
 
-    /// Gives them the nice value that was chosen.
     fn renice(&mut self) {
         self.mode = Mode::Page;
         let nice = NICE.start + self.pick as i32;
@@ -1809,7 +1638,6 @@ impl Ui {
         self.each(&format!("Nice {nice}"), all, |pid, start| tasks::renice(pid, start, nice));
     }
 
-    /// Does something to each of these processes, and says how that went.
     fn each(&mut self, what: &str, all: Vec<Target>, act: impl Fn(i32, u64) -> io::Result<()>) {
         let (n, mut failed) = (all.len(), Vec::new());
         let one = all.first().map(|(pid, _, name)| format!("{name} {pid}")).unwrap_or_default();
@@ -1826,7 +1654,6 @@ impl Ui {
         });
     }
 
-    /// The nice values that the processes of the box have.
     fn nices(&self) -> impl Iterator<Item = i32> {
         let of = |t: &Target| self.live.tasks.iter().find(|k| (k.pid, k.stat.start) == (t.0, t.1)).map(|k| k.stat.nice);
         self.targets.iter().filter_map(of)
@@ -1882,7 +1709,6 @@ impl Ui {
         }
     }
 
-    /// Everything that the box behind `:` can go to and that fits what was typed, best first.
     fn places(&self) -> Vec<(String, &'static str, Act)> {
         let mut all: Vec<(String, &'static str, Act)> = VIEWS
             .iter()
@@ -1904,12 +1730,10 @@ impl Ui {
         let mut found: Vec<(u8, _)> =
             all.into_iter().filter_map(|p| Some((fits(&p.0.to_lowercase(), &wanted)?, p))).collect();
         found.sort_by_key(|f| f.0);
-        // The number of a process, or what can be read as a time, is one, whatever else matches.
         let pid = wanted.parse().ok().and_then(|pid| Some((pid, self.live.find(pid)?.1)));
         let address = wanted.parse().ok().map(|a: IpAddr| (a.to_string(), "address", Act::Address(a)));
         let process = pid.map(|(pid, name)| (format!("{name} {pid}"), "process", Act::Process(pid)));
         let time = when::parse(&self.input, self.clock).map(|ts| (when::full(ts), "time", Act::At(ts)));
-        // With or without the colon, as `/` wants one.
         let number: Option<u16> = wanted.trim_start_matches(':').parse().ok();
         let held = self.ports().iter().filter(|p| Some(p.port) == number);
         let mut ports: Vec<_> = held.map(|p| (format!("{} {}", p.owner.name, p.port), "port", Act::PortNumber(p.port))).collect();
@@ -1917,13 +1741,10 @@ impl Ui {
         process.into_iter().chain(ports).chain(address).chain(time).chain(found.into_iter().map(|f| f.1)).collect()
     }
 
-    /// Lines on the page with the alerts: those that aren't cleared, a line for the others, and
-    /// those too if it was opened.
     fn alert_rows(&self) -> usize {
         self.alert_list().len()
     }
 
-    /// The alert on each line, and nothing for the line that opens the cleared ones.
     fn alert_list(&self) -> Vec<Option<usize>> {
         let all = &self.alerts.all;
         let fit = self.shown(0, all.len(), |f, i| {
@@ -1939,20 +1760,16 @@ impl Ui {
         self.alert_list().get(row).copied().flatten()
     }
 
-    /// Moves within what has the keys.
     fn step(&mut self, by: i64) {
         let to = |at: usize, len: usize| {
             (at as i64).saturating_add(by).clamp(0, len.saturating_sub(1) as i64) as usize
         };
-        // The same among rows that a filter left.
         let along = |rows: &[usize], at: usize| {
             let place = rows.iter().position(|r| *r == at).unwrap_or(0);
             rows.get(to(place, rows.len())).copied().unwrap_or(0)
         };
-        // All the way up means the top, whatever is there.
         self.held = by > i64::MIN / 4;
         if self.in_map() {
-            // Up and down are days, as on the map of the history.
             self.cell = Some(when::days_from(self.map_hour(), by.clamp(-6, 6)));
         } else if self.in_apps() {
             self.cursor = to(self.cursor, self.list.len());
@@ -1989,7 +1806,6 @@ impl Ui {
         }
     }
 
-    /// Moves in the big chart of the history, sideways or up and down.
     fn step_time(&mut self, x: i64, y: i64) {
         let at = self.at();
         match self.range {
@@ -2016,7 +1832,6 @@ impl Ui {
         }
     }
 
-    /// Opens or closes what is below a process in the tree, or goes to its parent.
     fn fold(&mut self, open: bool) {
         let Some(line) = self.lines.get(self.row) else { return };
         let t = &self.live.tasks[line.task];
@@ -2136,7 +1951,6 @@ impl Ui {
             Key::Char('-') if in_time => self.set_range(1),
             Key::Char('+' | '=') if in_time => self.set_range(-1),
             Key::Char('/') => {
-                // Where there is no list, the one of the page is meant.
                 match self.open.last() {
                     Some(Open::App(_)) if self.focus > LINKS => self.focus = 0,
                     None if self.view == View::Home => self.focus = 0,
@@ -2144,7 +1958,6 @@ impl Ui {
                     _ => {}
                 }
                 let Some((section, _)) = self.sifted() else { return };
-                // The filter of another list is over.
                 if self.sieve.as_ref().is_some_and(|s| s.0 != section) {
                     self.unsift();
                 }
@@ -2158,8 +1971,6 @@ impl Ui {
         }
     }
 
-    /// The processes that a key such as `x` is about: those that were tagged, or the selected one.
-    /// Another one may have the number of the one on the screen.
     fn chosen(&self) -> Vec<Target> {
         if self.in_tasks() && !self.tags.is_empty() {
             return self.tags.iter().map(|(pid, (start, name))| (*pid, *start, name.clone())).collect();
@@ -2173,7 +1984,6 @@ impl Ui {
         found.map(|t| (t.pid, t.stat.start, t.name.clone())).into_iter().collect()
     }
 
-    /// Enter: goes into what is selected.
     fn choose(&mut self) {
         if self.in_apps() {
             if let Some(app) = self.selected.clone() {
@@ -2220,7 +2030,6 @@ impl Ui {
         } else if self.page() == Some(View::Ways) {
             let chosen = Some(self.line).filter(|i| self.port_rows().contains(i));
             let Some(owner) = chosen.map(|i| self.ports()[i].owner.clone()) else { return };
-            // An app may run many programs, and a script is run by one that others use too.
             let running = owner.path.and_then(|p| self.live.running(&p)).and_then(|p| self.live.find(p)).map(|p| p.2);
             let named = || {
                 let apps = self.live.now.iter().flat_map(|r| &r.apps).map(|a| &a.0);
@@ -2255,8 +2064,6 @@ impl Ui {
         }
     }
 
-    /// Goes to the process behind an alert. If that isn't known, to what the alert is about: a
-    /// program that runs, the address, or the file. When that is gone, to the hour, with the app that was behind it.
     fn trace(&mut self, i: usize) {
         let alert = self.alerts.all[i].clone();
         if self.trace_cause(&alert) {
@@ -2288,7 +2095,6 @@ impl Ui {
         }
     }
 
-    /// Esc: undoes the last step into something.
     fn back(&mut self) {
         if !self.filter.is_empty() {
             self.unsift();
@@ -2311,7 +2117,6 @@ impl Ui {
         }
     }
 
-    /// Swap in use, which the history keeps too.
     fn swap_trail(&self) -> impl Iterator<Item = (i64, u32, f64)> + '_ {
         self.live.trail.iter().map(|(ts, secs, sys)| (*ts, *secs, sys[SWAP] as f64))
     }
@@ -2321,7 +2126,6 @@ impl Ui {
     }
 }
 
-/// How well a name fits what was typed: 0 at its start, 1 inside, 2 with gaps.
 fn fits(name: &str, wanted: &str) -> Option<u8> {
     match name.find(wanted) {
         Some(0) => Some(0),
@@ -2342,7 +2146,6 @@ mod tests {
     use crate::net::log;
     use crate::row::*;
 
-    /// A history of the hours up to now, in a folder of its own.
     fn history(name: &str, hours: i64) -> (PathBuf, Store) {
         let dir = std::env::temp_dir().join(format!("rasd-ui-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2360,7 +2163,6 @@ mod tests {
             let ts = now - i * HOUR;
             Row { ts, secs: 3600, sys, peak_ts: ts + 5, peak_app: Some("brave".into()), apps: apps.into() }
         };
-        // With a gap of two days.
         let rows: Vec<Row> = (0..hours).rev().filter(|i| !(60..108).contains(i)).map(row).collect();
         for rows in rows.chunk_by(|a, b| data::file_name(a.ts)[..7] == data::file_name(b.ts)[..7]) {
             let file = dir.join("hours").join(data::file_name(rows[0].ts)[..7].to_string() + ".rasd");
@@ -2381,7 +2183,6 @@ mod tests {
         ui
     }
 
-    /// Readings of a computer with nothing wrong, in place of those of the one that runs the test.
     fn calm(ui: &mut Ui) {
         let m = &mut ui.live.machine;
         (m.mem_total, m.mem_used, m.swap_total, m.swap_used) = (1000, 500, 0, 0);
@@ -2411,7 +2212,6 @@ mod tests {
         let page = text(&mut ui);
         assert_eq!(ui.past, Some(hour_of(ui.clock) - HOUR));
         assert!(page.contains("docker service"), "{page}");
-        // A quarter of one of four threads.
         assert!(page.contains("6.3%") && page.contains("1.0 GB"), "{page}");
         ui.act(Act::Open("service:docker".into()));
         ui.press(Key::Char('-'));
@@ -2424,7 +2224,6 @@ mod tests {
         ui.range = ALL;
         text(&mut ui);
         assert_eq!(ui.usage().apps["brave"].secs, ((24 * 70 - 48) * 3600) as f64);
-        // In the gap there is nothing, and that is said.
         ui.range = DAYS;
         ui.go(hour_of(ui.clock) - 80 * HOUR);
         assert!(text(&mut ui).contains("No data"));
@@ -2442,7 +2241,6 @@ mod tests {
             text(&mut ui);
         }
         assert_eq!(ui.range, ALL);
-        // A month back, into its year, and into its day.
         ui.press(Key::Char('h'));
         let at = ui.at();
         assert!(ui.past.is_some());
@@ -2454,7 +2252,6 @@ mod tests {
         assert_eq!((ui.range, ui.at()), (YEAR, at));
         ui.press(Key::Char('G'));
         assert_eq!(ui.past, None);
-        // Every period starts by the calendar, and holds the present.
         for range in 0..RANGES.len() {
             ui.range = range;
             let s = ui.stretch();
@@ -2480,7 +2277,6 @@ mod tests {
     #[test]
     fn the_same_number_goes_back() {
         let mut ui = ui(Store::open("/nonexistent"));
-        // There is no page before the first one.
         ui.press(Key::Char('1'));
         assert!(ui.view == View::Home && ui.before.is_empty());
         for (key, view) in [('3', View::Ways), ('3', View::Home), ('3', View::Ways), ('4', View::History), ('4', View::Ways)] {
@@ -2488,10 +2284,8 @@ mod tests {
             text(&mut ui);
             assert!(ui.view == view, "{key}");
         }
-        // Ctrl-O takes the same steps back.
         ui.press(Key::Ctrl('o'));
         assert!(ui.view == View::History);
-        // The page is as it was left, with its filter and row.
         ui.press(Key::Char('2'));
         ui.tick().unwrap();
         let me = std::process::id() as i32;
@@ -2502,11 +2296,9 @@ mod tests {
         text(&mut ui);
         ui.press(Key::Char('5'));
         text(&mut ui);
-        // A click on the page's name does the same.
         ui.jump(|ui| ui.act(Act::Press(Key::Char('5'))));
         text(&mut ui);
         assert_eq!((ui.view == View::Processes, ui.lines.len() < 9, ui.task), (true, true, Some(me)));
-        // From a process, first to its page.
         ui.press(Key::Enter);
         text(&mut ui);
         assert_eq!(ui.process(), Some(me));
@@ -2524,7 +2316,6 @@ mod tests {
         ui.prepare();
         let names = |ui: &Ui| ui.list.iter().map(|r| r.0.clone()).collect::<Vec<_>>();
         let (first, third) = (names(&ui)[0].clone(), names(&ui)[2].clone());
-        // As if another app had been on top before.
         ui.selected = Some(third.clone());
         ui.prepare();
         assert_eq!((ui.cursor, ui.selected.as_ref()), (0, Some(&first)));
@@ -2561,7 +2352,6 @@ mod tests {
         ui.press(Key::Enter);
         let page = text(&mut ui);
         assert!(page.contains("command") && page.contains("cached"), "{page}");
-        // Other tests may run programs that name this one.
         assert_eq!((ui.lines.len() < 20, ui.task), (true, Some(me)));
         ui.press(Key::Enter);
         assert_eq!(ui.process(), Some(me));
@@ -2569,7 +2359,6 @@ mod tests {
         ui.tick().unwrap();
         let page = text(&mut ui);
         assert!(page.contains("Threads") && page.contains("Started") && page.contains(&me.to_string()), "{page}");
-        // Asks first, and Esc does nothing to the process.
         ui.press(Key::Char('x'));
         assert!(ui.mode == Mode::End && text(&mut ui).contains("SIGCONT"));
         assert_eq!(SIGNALS[ui.pick].0, "SIGTERM");
@@ -2581,7 +2370,6 @@ mod tests {
         assert!(ui.mode == Mode::Page && ui.toast.is_none());
         ui.press(Key::Char('x'));
         ui.press(Key::Enter);
-        // To itself, that means to leave in order.
         assert!(std::mem::take(&mut ui.quit));
         ui.press(Key::Esc);
         assert_eq!((ui.process(), ui.task), (None, Some(me)));
@@ -2601,7 +2389,6 @@ mod tests {
         ui.tick().unwrap();
         ui.act(Act::Process(me));
         text(&mut ui);
-        // From itself down to the child, in and back.
         assert_eq!(ui.kin(), Some(me));
         ui.act(Act::Kin(kid));
         assert_eq!((ui.kin(), ui.chosen()[0].0), (Some(kid), kid));
@@ -2609,13 +2396,10 @@ mod tests {
         let page = text(&mut ui);
         assert_eq!(ui.process(), Some(kid));
         assert!(page.contains("Tree") && page.contains("Environment") && page.contains(&me.to_string()), "{page}");
-        // The child runs in the same cgroup, whose unit is at the end of the path, cut or not.
         let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap();
         let unit: String = cgroup.trim_end().chars().rev().take(20).collect();
         let unit: String = unit.chars().rev().collect();
         assert!(page.lines().any(|l| l.contains("cgroup ") && l.trim_end().ends_with(&unit)), "{page}");
-        // Values stay hidden until someone asks, and again as soon as the line changes.
-        // Tab goes to the other half and back, and h and l go around within it.
         ui.press(Key::Tab);
         let from = ui.focus;
         let around: Vec<usize> = (0..4).map(|_| { ui.press(Key::Char('l')); ui.focus }).collect();
@@ -2639,7 +2423,6 @@ mod tests {
         ui.press(Key::Enter);
         ui.press(Key::Char('h'));
         assert!(ui.focus == FILES && !text(&mut ui).contains("hush"));
-        // The folder it is in opens, and closing that comes back to its line.
         ui.press(Key::Enter);
         assert!(matches!(ui.open.last(), Some(Open::File(_))));
         text(&mut ui);
@@ -2668,14 +2451,12 @@ mod tests {
         text(&mut ui);
         ui.tick().unwrap();
         text(&mut ui);
-        // Others may end while this runs.
         for pid in [std::process::id() as i32, 1] {
             (ui.task, ui.held) = (Some(pid), true);
             text(&mut ui);
             ui.press(Key::Char(' '));
         }
         assert!(ui.tags.len() == 2 && text(&mut ui).contains("2 tagged"));
-        // Both keys are about all of them, and leaving the box does nothing.
         for (key, mode) in [('x', Mode::End), ('n', Mode::Nice)] {
             ui.press(Key::Char(key));
             assert!(ui.mode == mode && ui.targets.len() == 2 && text(&mut ui).contains("2 processes"));
@@ -2688,7 +2469,6 @@ mod tests {
         }
         let page = text(&mut ui);
         assert!(page.contains("▲") && page.contains("Runs before others"), "{page}");
-        // The arrows can be clicked, and stop at the ends.
         ui.act(Act::Press(Key::Down));
         assert_eq!((NICE.start + ui.pick as i32, ui.mode == Mode::Nice), (-5, true));
         for _ in 0..50 {
@@ -2697,14 +2477,12 @@ mod tests {
         assert_eq!(NICE.start + ui.pick as i32, 19);
         assert!(text(&mut ui).contains("Gives way to others"));
         ui.press(Key::Esc);
-        // What has the number of a tagged one by now isn't tagged.
         let pid = *ui.tags.keys().next().unwrap();
         ui.tags.get_mut(&pid).unwrap().0 += 1;
         text(&mut ui);
         assert_eq!(ui.tags.len(), 1);
         ui.press(Key::Esc);
         assert!(ui.tags.is_empty());
-        // One that ended stays in a paused list, but nothing can be opened or done there.
         let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
         let kid = child.id() as i32;
         ui.tick().unwrap();
@@ -2718,7 +2496,6 @@ mod tests {
         assert_eq!((ui.process(), ui.toast.as_ref().map(|t| &*t.0)), (None, Some("Ended")));
         ui.press(Key::Char('p'));
         assert!(!text(&mut ui).contains("Paused") && !ui.live.tasks.iter().any(|t| t.pid == kid));
-        // Another page goes on.
         ui.press(Key::Char('p'));
         ui.press(Key::Char('1'));
         text(&mut ui);
@@ -2742,12 +2519,10 @@ mod tests {
             ui.sift(0, Has::Ports, text);
             assert_eq!(ui.port_rows(), rows, "{text}");
         }
-        // Nothing happens without a row.
         ui.choose();
         assert!(ui.open.is_empty() && ui.toast.is_none());
         ui.outside.ways = None;
 
-        // Variables are found by name, never by value.
         let mut child = std::process::Command::new("sleep").arg("60").env_clear().env("AA", "hush").env("BB", "1").spawn().unwrap();
         ui.press(Key::Char('2'));
         text(&mut ui);
@@ -2767,7 +2542,6 @@ mod tests {
         ui.press(Key::Enter);
         text(&mut ui);
         assert_eq!((ui.mode == Mode::Page, ui.var), (true, 1));
-        // The filter stays with its list, and goes when another one gets one.
         ui.press(Key::Char('h'));
         text(&mut ui);
         assert!(ui.focus == FILES && ui.sieve(ENVIRONMENT).is_some() && ui.sieve(FILES).is_none());
@@ -2803,7 +2577,6 @@ mod tests {
     fn keeps_to_the_process_it_shows() {
         let mut ui = ui(Store::open("/nonexistent"));
         let me = std::process::id() as i32;
-        // From a page without processes and back.
         for view in ['1', '4', '3', '5'] {
             ui.press(Key::Char(view));
             ui.prepare();
@@ -2815,12 +2588,10 @@ mod tests {
             ui.press(Key::Esc);
             assert!(ui.open.is_empty() && ui.lines.is_empty());
         }
-        // Another one that has the number of one that ended.
         ui.open.push(Open::Process(me, 1, "old".into()));
         ui.prepare();
         ui.press(Key::Char('x'));
         assert!(ui.mode == Mode::Page && ui.targets.is_empty());
-        // What someone chose stays, even at the top.
         ui.press(Key::Char('2'));
         ui.prepare();
         ui.press(Key::Char('j'));
@@ -2846,7 +2617,6 @@ mod tests {
         ui.prepare();
         assert_eq!((ui.meter, ui.level(Meter::Memory)), (Meter::Memory, Level::Warn));
         assert!(text(&mut ui).contains("Memory !"));
-        // Another one was chosen, so it stays, even when it gets worse.
         ui.act(Act::Meter(Meter::Network));
         ui.live.machine.mem_used = 990;
         ui.prepare();
@@ -2857,11 +2627,9 @@ mod tests {
         ui.live.machine.mem_used = 500;
         ui.prepare();
         assert_eq!(ui.meter, Meter::Cpu);
-        // The same trouble again, a moment later.
         ui.live.machine.mem_used = 930;
         ui.prepare();
         assert_eq!((ui.meter, ui.level(Meter::Memory)), (Meter::Cpu, Level::Warn));
-        // A small disk in trouble comes before large ones that are fuller, and rows follow theirs.
         let space = |place: &str, used: u64, free: u64| Space { place: place.into(), used: used << 30, free: free << 30 };
         ui.live.spaces = vec![space("/", 57, 3), space("/b", 980, 20), space("/c", 980, 20), space("/d", 980, 20)];
         ui.prepare();
@@ -2869,7 +2637,6 @@ mod tests {
         ui.live.spaces.insert(0, space("", 1, 90));
         ui.prepare();
         assert_eq!(ui.meter, Meter::Space(1));
-        // Swap is only known now.
         ui.sort = BY_SWAP;
         ui.press(Key::Char('4'));
         assert_eq!(ui.sort, 1);
@@ -2917,7 +2684,6 @@ mod tests {
         for part in ["50% measured", "14.2 MB", "203.0.113.7", "tcp 443", "5.1 MB in", "1.0 MB out"] {
             assert!(page.contains(part), "{part} is not in:\n{page}");
         }
-        // The connections are the next section, and an address opens with what is known about it.
         ui.press(Key::Tab);
         assert!(ui.in_links() && ui.focus == LINKS);
         ui.press(Key::Enter);
@@ -2931,7 +2697,6 @@ mod tests {
         assert!(matches!(ui.open.last(), Some(Open::Address(_))));
         ui.press(Key::Esc);
         assert!(ui.app().is_some() && ui.in_links());
-        // Too low for connections, so they can't have the keys.
         ui.size.1 = 18;
         ui.prepare();
         assert_eq!(ui.focus, 0);
@@ -2959,14 +2724,12 @@ mod tests {
             ui.press(Key::Esc);
             assert!(ui.focus == 0);
         }
-        // The rows at the top choose the graph, and Enter sorts by them.
         ui.act(Act::View(0));
         ui.press(Key::Tab);
         ui.press(Key::Char('j'));
         assert_eq!(ui.meter, Meter::Memory);
         ui.press(Key::Enter);
         assert_eq!((ui.sort, ui.focus), (1, 0));
-        // The heat map opens an app at an hour, and Esc comes back to the same place.
         ui.press(Key::BackTab);
         ui.prepare();
         assert!(ui.in_map());
@@ -2986,7 +2749,6 @@ mod tests {
         assert_eq!((ui.range, ui.past), (MONTH, None));
         ui.press(Key::Esc);
         assert_eq!((ui.range, ui.past, ui.focus), (YEAR, None, 1));
-        // Back through the places that led here, and forth again.
         ui.before.clear();
         ui.press(Key::Char('1'));
         ui.prepare();
@@ -3009,7 +2771,6 @@ mod tests {
         go('o', View::History, false, 0);
         go('i', View::Home, false, 1);
         assert_eq!((ui.cursor, &ui.selected), (2, &app));
-        // Tab only changes the section. A new way drops the places ahead.
         ui.press(Key::Tab);
         assert_eq!((ui.view, ui.after.len()), (View::Home, 2));
         ui.press(Key::Char('2'));
@@ -3059,7 +2820,6 @@ mod tests {
         ui.press(Key::Char('x'));
         let page = text(&mut ui);
         assert!(page.contains("1 cleared") && !page.contains("new one"), "{page}");
-        // The line opens, and the alert can be brought back there.
         ui.press(Key::Char('j'));
         ui.press(Key::Enter);
         assert!(text(&mut ui).contains("new one"));
@@ -3069,19 +2829,15 @@ mod tests {
         ui.press(Key::Char('G'));
         ui.press(Key::Enter);
         assert!(ui.view == View::History && ui.past == Some(ts - HOUR));
-        // Back to the same one.
         ui.press(Key::Esc);
         assert_eq!((ui.view, ui.alert), (View::Alerts, 1));
-        // A program that still runs is shown itself.
         let me = std::env::current_exe().unwrap();
         ui.alerts.all[1].facts = vec![("Program", me.display().to_string())];
         ui.press(Key::Enter);
-        // The newest one, which is another run of these tests if there are several.
         assert!(ui.process().is_some());
         ui.press(Key::Esc);
         assert_eq!((ui.page(), ui.alert), (Some(View::Alerts), 1));
         ui.press(Key::Char('1'));
-        // Seen by now.
         assert_eq!(ui.alerts.news().0, 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3106,7 +2862,6 @@ mod tests {
         assert_eq!(ui.process(), Some(pid));
         ui.press(Key::Esc);
 
-        // Another process with its id isn't it.
         let other = Cause { start: cause.start - 1, ..cause.clone() };
         std::fs::write(dir.join("guard/causes"), other.line(&finding) + &other.end_line(ui.clock)).unwrap();
         ui.alerts.changed_for_test();
@@ -3116,7 +2871,6 @@ mod tests {
         let page = text(&mut ui);
         assert!(ui.process().is_none() && page.contains("Ended") && page.contains("Related"), "{page}");
         assert!(page.contains(&format!("{} {pid}", cause.name)) && page.contains(&me.to_string()), "{page}");
-        // A parent that still runs opens, and going back comes to its line.
         let at = ui.leads.iter().position(|l| l.text.ends_with(&format!(" {me}"))).unwrap();
         ui.act(Act::Line(at));
         ui.press(Key::Enter);
@@ -3124,14 +2878,12 @@ mod tests {
         ui.press(Key::Esc);
         text(&mut ui);
         assert_eq!((ui.leads.is_empty(), ui.line), (false, at));
-        // The way on that is selected first is the moment, and from there it goes back to the list.
         ui.press(Key::Esc);
         ui.press(Key::Enter);
         ui.press(Key::Enter);
         assert!(ui.view == View::History);
         ui.press(Key::Esc);
         assert_eq!(ui.page(), Some(View::Alerts));
-        // Nothing to filter there, and nothing to break.
         ui.press(Key::Enter);
         for key in [Key::Char('/'), Key::Char('G'), Key::Tab, Key::Char('x'), Key::Char('k')] {
             ui.press(key);
@@ -3164,8 +2916,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Presses keys and clicks at random, in windows of any size. Nothing may panic, and the
-    /// moment has to stay within the record.
     #[test]
     fn survives_anything() {
         let (dir, store) = history("anything", 24 * 100);

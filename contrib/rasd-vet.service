@@ -1,4 +1,3 @@
-# Reads what curl or wget feeds to a shell, before the shell runs it. Install as the README describes.
 [Unit]
 Description=Rasd's check of downloaded scripts
 
@@ -7,7 +6,6 @@ ExecStart=/usr/local/bin/rasd-vet run
 Restart=on-failure
 RestartSec=2
 RuntimeDirectory=rasd-vet
-# Holding starts takes SYS_ADMIN, and looking into the processes of others takes most of the rest.
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_OVERRIDE CAP_CHOWN CAP_KILL CAP_SYS_RESOURCE
 NoNewPrivileges=yes
 PrivateNetwork=yes

@@ -63,7 +63,7 @@ See what every app uses, now and at any hour in the past. Every item on screen o
 | CPU cores of a process | 🕒 | ☑️ | |
 | macOS and BSD | 🕒 | ☑️ | ☑️ |
 
-- **Themes:** your terminal's colors (default), rasd, paper, gruvbox, catppuccin, nord and tokyo-night. Press `,` to change.
+- **Themes:** your terminal's colors (default), paper, gruvbox, catppuccin, nord and tokyo-night. Press `,` to change.
 - **History:** every second for a day, every minute for a month, every hour for good. 20 years take about 70 MB.
 - **Cost:** recording takes about 5 MB of memory and 1% of one CPU thread.
 
@@ -88,15 +88,15 @@ with `rasd alerts continue` or `rasd alerts restore`. Open the session with `ras
 
 | Detects | Tests with an alert | Known gaps |
 |---|:---:|---|
-| New autostart: services, timers, shell files, login keys | ☑️ 46 of 46 | files overwritten in place in folders closed to users: quiet list |
-| New rights: administrators, `sudo` rules, SUID | ☑️ 20 of 20 | files overwritten in place in `/etc/sudoers.d`: quiet list |
+| New autostart: services, timers, shell files, login keys | ☑️ 50 of 50 | shell files changed and put back at once: quiet list |
+| New rights: administrators, `sudo` rules, SUID | ☑️ 23 of 23 | rights given for a moment: quiet list |
 | Network attacks: false routers and DNS servers, port scans | ☑️ 12 of 12 | attacks already under way on the first visit |
-| Unknown programs online, remote shells, open ports | 🟡 9 of 10 | renamed tunnels, misused system tools |
-| Theft of keys, browser logins and passwords | 🟡 12 of 13 | renamed key files |
+| Unknown programs online, remote shells, open ports | ☑️ 11 of 11 | `nc \| bash`, renamed tunnels, misused system tools |
+| Theft of keys, browser logins and passwords | 🟡 13 of 14 | renamed key files |
 | Malicious packages and extensions | 🟡 21 of 22 | look-alike names, disguised scripts |
-| Hidden and disguised programs | 🟡 5 of 8 | programs only in a temporary or hidden folder |
-| Tampering with logs, firewall and system programs | 🟡 3 of 6 | changed system programs |
-| Attacks on the guard | 🟡 5 of 6 | malware with root |
+| Hidden and disguised programs | 🟡 6 of 9 | programs only in a temporary or hidden folder |
+| Tampering with logs, firewall and system programs | 🟡 10 of 13 | new programs in system folders, emptied history and logs: quiet list |
+| Attacks on the guard | 🟡 5 of 7 | malware with root |
 | Wi-Fi that lost its encryption | 🟡 unit tests | copied access points |
 | New Bluetooth and USB devices | 🟡 unit tests | copied USB devices |
 | Mass deletion or encryption of files | ☑️ 3 of 3 | fewer than 100 files a minute, network drives |
@@ -124,10 +124,10 @@ with `rasd alerts continue` or `rasd alerts restore`. Open the session with `ras
 
 | Set | Source | Attacks | Ordinary use | Environment |
 |---|---|---|---|---|
-| Laptop | this project | 131, covering 49 [MITRE ATT&CK](https://attack.mitre.org) techniques | 72 activities, such as updates, builds and backups | Arch |
+| Laptop | this project | 152, covering 51 [MITRE ATT&CK](https://attack.mitre.org) techniques | 79 activities, such as updates, builds and backups | Arch |
 | Network | this project | 12, such as false routers, address spoofing and port scans | 11 events, such as a VPN and a router restart | simulated router, laptop and attacker |
 | [Atomic Red Team](https://github.com/redcanaryco/atomic-red-team) | Red Canary | 125 | | Arch |
-| Independent | run by OpenCode, unseen by the guard's developers | 🕒 | 🕒 | Arch |
+| Independent | run by OpenCode, unseen by the guard's developers | 63, of which 23 look like ordinary use and aren't scored | 63 activities, of which 18 may raise an alert | Arch |
 
 - **Machines:** QEMU/KVM virtual machines without internet, with a release build set up by `rasd setup`. The network set runs the guard
   alone.
@@ -142,17 +142,20 @@ with `rasd alerts continue` or `rasd alerts restore`. Open the session with `ras
 
 | Set | Attacks | Alert | Quiet list | Missed | Not run | False alarms | Median time | Slowest |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| Laptop | 131 | 121 | 8 | 2 | 0 | 2 of 72 | 1 s | 157 s |
+| Laptop | 152 | 142 | 9 | 1 | 0 | 2 of 79 | 1 s | 153 s |
 | Network | 12 | 12 | 0 | 0 | 0 | 0 of 11 | 4 s | 8.5 s |
 | Atomic Red Team, older version of Rasd | 125 | 30 | 6 | 68 | 21 | | | |
 | Atomic Red Team, current version | 🕒 | | | | | | | |
-| Independent | 🕒 | | | | | | | |
+| Independent, first run, the version of 2026-12-26 15:04 UTC | 40 | 4 | 5 | 31 | 0 | 0 of 45 | | |
 
-- **Bias:** the rules were tuned on this project's tests, so those score far higher than the public ones.
-- **False alarms:** both were new services made by the user.
+- **Bias:** the rules were tuned on this project's tests, so those score far higher than the public and independent ones.
+- **Independent set:** 57 of the 63 attacks took under a second, many undid themselves, and network attacks stayed inside the machine. Of the
+  18 activities that may raise an alert, 5 did.
+- **False alarms:** both in the laptop set were new services made by the user.
 - **Date:** 26 December 2026. Debian, Fedora, openSUSE and Alpine were tested only with an older version.
 
-This project's tests are in [`bench/guest`](bench/guest) and [`tests/network.rs`](tests/network.rs). To repeat them, with QEMU:
+This project's tests are in [`bench/guest`](bench/guest) and [`tests/network.rs`](tests/network.rs). The independent attacks and those from
+Atomic Red Team will be added after their next runs. [How to run and add tests](CONTRIBUTING.md#test-the-guard):
 
 ```sh
 sh contrib/release.sh && bench/run arch network

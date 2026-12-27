@@ -1,6 +1,3 @@
-//! Programs that give whoever starts them more rights than they have: those with the SUID or SGID
-//! bit, and those with capabilities.
-
 use super::progress;
 use std::sync::atomic::Ordering;
 use super::packages::{Origin, Packages};
@@ -15,10 +12,8 @@ use std::sync::{Condvar, Mutex};
 
 const SUID: u32 = 0o4000;
 const SGID: u32 = 0o2000;
-/// Groups up to this number belong to the system.
 const LAST_SYSTEM: u32 = 999;
 
-/// Capabilities that amount to root, with what they allow. The number is the kernel's.
 const STRONG: &[(u32, &str)] = &[
     (0, "take over any file"), (1, "write any file"), (2, "read any file"), (3, "change any file's rights"),
     (6, "join any group"), (7, "become root"), (8, "take more rights"), (16, "load kernel modules"), (17, "write to memory and disks directly"),
@@ -28,7 +23,6 @@ const WEAKER: &[(u32, &str)] = &[
     (5, "end any program"), (10, "open low ports"), (12, "change network settings"), (13, "read network traffic"),
 ];
 
-/// Programs that run whatever they are told to, so that extra rights for them are rights for all.
 const RUNNERS: &[&str] = &[
     "ash", "awk", "bash", "busybox", "chmod", "chown", "cp", "csh", "dash", "dd", "docker", "ed", "emacs", "env", "expect",
     "find", "fish", "gawk", "gdb", "install", "ksh", "less", "lua", "make", "mawk", "more", "mv", "nano", "nice", "nmap",
@@ -36,8 +30,6 @@ const RUNNERS: &[&str] = &[
     "stdbuf", "tar", "taskset", "tclsh", "tcsh", "tee", "time", "timeout", "vi", "view", "vim", "watch", "xargs", "zip", "zsh",
 ];
 
-/// Programs that distributions are known to give such rights. This only serves where the package
-/// manager doesn't tell how a file should be, as with dpkg.
 const USUAL: &[&str] = &[
     "Xorg.wrap", "arping", "at", "bsd-write", "btop", "bwrap", "camel-lock-helper", "chage", "chfn", "chrome-sandbox", "chsh", "clockdiff",
     "cockpit-session", "crontab", "dbus-daemon-launch-helper", "dotlockfile", "dumpcap", "exim4", "expiry", "firejail", "fusermount", "fusermount3",
@@ -48,13 +40,10 @@ const USUAL: &[&str] = &[
     "unix_chkpwd", "userhelper", "usernetctl", "utempter", "wall", "write", "write.ul",
 ];
 
-/// Where containers, snaps and build tools keep whole systems of their own. Their files can only be reached by root, or
-/// belong to users that have no rights outside of the container.
 const STORES: &[&str] = &[
     "/var/lib/docker", "/var/lib/containerd", "/var/lib/containers", "/var/lib/machines", "/var/lib/lxc", "/var/lib/lxd",
     "/var/lib/incus", "/var/lib/flatpak", "/var/lib/snapd", "/snap", "/var/lib/archbuild", "/var/lib/schroot", "/var/cache/pbuilder", "/timeshift",
 ];
-/// Folders of this name hold earlier states of the disk.
 const SNAPSHOTS: &str = ".snapshots";
 const HOME_STORES: &[&str] = &[".local/share/docker", ".local/share/containers", ".local/share/flatpak"];
 
@@ -66,19 +55,15 @@ pub struct Special {
     gid: u32,
     caps: u64,
     size: u64,
-    /// When its rights or content last changed. No program can set that time.
     changed: i64,
 }
 
-/// What a file's capabilities allow, one bit each.
 pub fn caps(path: &Path) -> u64 {
     let Ok(path) = CString::new(path.as_os_str().as_bytes()) else { return 0 };
     let mut b = [0u8; 24];
-    // SAFETY: both names are NUL-terminated, and the length is that of the buffer.
     let n = unsafe { libc::lgetxattr(path.as_ptr(), c"security.capability".as_ptr(), b.as_mut_ptr().cast(), b.len()) };
     let word = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as u64;
     match n {
-        // The first form had room for 32 of them.
         12 => word(4),
         20 | 24 => word(4) | word(12) << 32,
         _ => 0,
@@ -86,12 +71,10 @@ pub fn caps(path: &Path) -> u64 {
 }
 
 impl Special {
-    /// Nothing for a file that gives no extra rights.
     pub fn read(path: &Path, m: &Metadata) -> Option<Self> {
         if !m.is_file() || m.mode() & 0o111 == 0 {
             return None;
         }
-        // Becoming someone who isn't root is only of use against that user, as in rootless containers.
         let suid = m.mode() & SUID != 0 && m.uid() == 0;
         let sgid = m.mode() & SGID != 0 && m.mode() & 0o010 != 0 && m.gid() <= LAST_SYSTEM;
         let mode = m.mode() & 0o777 | if suid { SUID } else { 0 } | if sgid { SGID } else { 0 };
@@ -100,7 +83,6 @@ impl Special {
         (suid || sgid || caps != 0).then_some(s)
     }
 
-    /// How it looks, to tell when that changes.
     pub fn print(&self) -> String {
         format!("{:o} {} {} {:x} {} {}", self.mode, self.uid, self.gid, self.caps, self.size, self.changed)
     }
@@ -118,19 +100,16 @@ impl Special {
         (all.join(", "), is_strong)
     }
 
-    /// Tells what is wrong with it, if something is.
     pub fn judge(&self, packages: &Packages) -> Option<Weak> {
         if !packages.cover(&self.path) {
             return self.judge(&Packages::of_file(&self.path));
         }
         let shown = self.path.display();
         let name = self.path.file_name()?.to_string_lossy().into_owned();
-        // `python3.14` is still Python.
         let plain = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-');
         let (powers, strong) = self.powers();
         let suid = self.mode & SUID != 0;
         let runner = RUNNERS.contains(&plain) && (suid || self.caps != 0 && strong);
-        // Weaker capabilities are common, and there is no telling who gave them.
         let usual = USUAL.contains(&&*name) || !suid && self.mode & SGID == 0 && !strong;
         let does = match (suid, self.mode & SGID != 0) {
             (true, _) => "runs as root for whoever starts it".to_string(),
@@ -162,7 +141,6 @@ impl Special {
                 let level = if odd && (suid || strong) { Level::Serious } else { Level::Weak };
                 (level, "and no package installed it".into())
             }
-            // Without packages to ask, only odd places tell.
             Origin::Unknown if self.path.starts_with("/usr") && !self.path.starts_with("/usr/local") => {
                 if usual {
                     return None;
@@ -189,13 +167,11 @@ impl Special {
     }
 }
 
-/// Which folders not to look into.
 pub struct Skip {
     folders: HashSet<PathBuf>,
 }
 
 impl Skip {
-    /// `homes` are the home folders whose container stores are left out.
     pub fn new(home: &Path) -> Self {
         let mut folders: HashSet<PathBuf> = STORES.iter().map(PathBuf::from).collect();
         folders.extend(HOME_STORES.iter().map(|s| home.join(s)));
@@ -208,13 +184,11 @@ impl Skip {
         self.folders.contains(dir) || dir.file_name().is_some_and(|n| n == SNAPSHOTS)
     }
 
-    /// Whether a file lies in one of them.
     pub fn covers(&self, path: &Path) -> bool {
         path.ancestors().skip(1).any(|d| self.is(d))
     }
 }
 
-/// A place where the kernel ignores extra rights, or that is another computer's.
 fn harmless_mount(line: &str) -> Option<PathBuf> {
     let (at, kind) = line.split_once(" - ")?;
     let mut at = at.split(' ').skip(4);
@@ -224,7 +198,6 @@ fn harmless_mount(line: &str) -> Option<PathBuf> {
     (path != "/" && (far || options.split(',').any(|o| o == "nosuid"))).then(|| path.replace("\\040", " ").into())
 }
 
-/// Looks at the files of one folder. Returns the folders in it, or nothing if it is closed.
 fn look_in(dir: &Path, skip: &Skip, found: &mut Vec<Special>) -> Option<Vec<PathBuf>> {
     let mut inside = Vec::new();
     for e in fs::read_dir(dir).ok()?.flatten() {
@@ -244,10 +217,8 @@ fn look_in(dir: &Path, skip: &Skip, found: &mut Vec<Special>) -> Option<Vec<Path
     Some(inside)
 }
 
-/// Looks through folders on several threads. Returns what it found, and which folders are closed.
 pub fn find(start: Vec<PathBuf>, skip: &Skip) -> (Vec<Special>, Vec<PathBuf>) {
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)).min(6);
-    // Folders to look into, and how many are being looked into.
     let work = Mutex::new((start, 0));
     let news = Condvar::new();
     let done = Mutex::new((Vec::new(), Vec::new()));
@@ -296,16 +267,12 @@ pub fn find(start: Vec<PathBuf>, skip: &Skip) -> (Vec<Special>, Vec<PathBuf>) {
     (found, closed)
 }
 
-/// The same in small steps, for the guard. It leaves out what lies deep in home folders, where
-/// most files are.
 pub struct Round {
     todo: Vec<PathBuf>,
     skip: Skip,
-    /// Where to begin. It differs each time, so that rounds that are cut short still get everywhere.
     turn: Option<usize>,
 }
 
-/// How deep the guard looks into `/home`: the folders in a home folder, and those in them.
 const HOME_DEPTH: usize = 5;
 
 impl Round {
@@ -313,7 +280,6 @@ impl Round {
         Round { todo: vec![root.to_path_buf()], skip: Skip::new(home), turn: Some(crate::time::now() as usize) }
     }
 
-    /// Works for about this long. Returns whether the round is complete.
     pub fn step(&mut self, time: std::time::Duration, found: &mut Vec<Special>) -> bool {
         let start = std::time::Instant::now();
         while let Some(dir) = self.todo.pop() {
@@ -373,7 +339,6 @@ mod tests {
 
     #[test]
     fn finds_files_on_all_threads() {
-        // Only root can make one that counts, so this looks at what the system has.
         let dir = std::env::temp_dir().join(format!("rasd-special-{}", std::process::id()));
         fs::create_dir_all(dir.join("a/b/c")).unwrap();
         fs::write(dir.join("a/b/c/x"), "").unwrap();

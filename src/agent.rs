@@ -1,11 +1,3 @@
-//! The AI agent that looks at new alerts, if one is chosen: which ones are known, how each is run,
-//! and how it is kept from doing anything but answer.
-//!
-//! An alert holds names and text that an attacker may have chosen, and what an agent reads goes to
-//! the company behind its model. So each is started with no tools: it can open no file and run
-//! nothing, and gets what it needs from Rasd (see `evidence`). Only agents that can be started like
-//! that are here.
-
 use crate::guard::defend;
 use std::env;
 use std::ffi::OsString;
@@ -15,22 +7,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
-/// Where the choice is kept. Only what root wrote counts, or malware could point it elsewhere.
 pub const SETTINGS: &str = "/etc/rasd/guard.conf";
-/// The file among what Rasd keeps that holds what setup last wrote there.
 pub const WRITTEN: &str = "wrote-settings";
 
 pub struct Agent {
-    /// What people type, and the name of its program.
     pub id: &'static str,
     pub name: &'static str,
     pub question: &'static str,
     pub what: &'static str,
-    /// Files in the home folder that change as it is used, to tell which one is someone's own.
     traces: &'static [&'static str],
 }
 
-/// What every one of them may do.
 pub const MAY: &str = "Rasd reads what it asks for, keeping keys and passwords back. It can open and run nothing itself.";
 
 macro_rules! agent {
@@ -64,7 +51,6 @@ pub fn find(program: &str) -> Option<PathBuf> {
     env::split_paths(&env::var_os("PATH")?).map(|d| d.join(program)).find(|p| p.is_absolute() && p.is_file())
 }
 
-/// The agents that are installed, the one that was used last first.
 pub fn found(home: &Path) -> Vec<(&'static Agent, PathBuf)> {
     let used = |a: &Agent| {
         let changed = |t: &&str| fs::metadata(home.join(t)).and_then(|m| m.modified()).ok();
@@ -75,7 +61,6 @@ pub fn found(home: &Path) -> Vec<(&'static Agent, PathBuf)> {
     all
 }
 
-/// A session of an agent to add to, and the folder that it belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
     pub id: String,
@@ -87,12 +72,10 @@ pub enum Choice {
     #[default]
     Nothing,
     Agent { agent: &'static Agent, program: PathBuf, session: Option<Session> },
-    /// A program of your own, with its arguments.
     Command(Vec<String>),
 }
 
 impl Choice {
-    /// Reads the line `agent <name> <program> [<session> <folder>]` or `on-alert <command>`.
     pub fn parse(settings: &str, home: &str) -> Choice {
         let full = |w: &str| w.strip_prefix("~/").map_or_else(|| w.to_string(), |rest| format!("{home}/{rest}"));
         let mut choice = Choice::Nothing;
@@ -115,8 +98,6 @@ impl Choice {
         choice
     }
 
-    /// A command of your own, from a program and its arguments. It is kept as words, and no shell
-    /// runs it.
     pub fn own(words: &[&str], home: &str) -> Result<Choice, String> {
         let Some((program, args)) = words.split_first() else { return Err("Type a program".into()) };
         if words.iter().any(|w| w.chars().any(|c| c.is_whitespace() || "\"'".contains(c)) || ["|", "||", "&&", ";", ">", "<"].contains(w)) {
@@ -138,20 +119,16 @@ impl Choice {
         Ok(Choice::Command(command))
     }
 
-    /// The files that a command of your own is made of: its program, and arguments that name a file,
-    /// such as the script that an interpreter gets.
     pub fn files(&self) -> Vec<PathBuf> {
         let Choice::Command(words) = self else { return Vec::new() };
         let file = |(i, w): (usize, &String)| (w.starts_with('/') && (i == 0 || Path::new(w).is_file())).then(|| PathBuf::from(w));
         words.iter().enumerate().filter_map(file).take(4).collect()
     }
 
-    /// Whether someone other than root could change what a command of your own does.
     pub fn changeable(&self) -> bool {
         self.files().iter().any(|f| !crate::guard::programs::only_root_writes(f))
     }
 
-    /// What answers, in a word: an agent's id, or the name of your program.
     pub fn name(&self) -> String {
         match self {
             Choice::Nothing => String::new(),
@@ -160,14 +137,11 @@ impl Choice {
         }
     }
 
-    /// What is set on this computer.
     pub fn current() -> Choice {
         Choice::parse(&read_settings(), &env::var("HOME").unwrap_or_default())
     }
 
-    /// The settings with this choice, and everything else as it was.
     pub fn written_into(&self, settings: &str) -> String {
-        // Only an agent can be let act.
         let agent = matches!(self, Choice::Agent { .. });
         let other = |l: &&str| {
             !l.trim_start().starts_with("on-alert ") && !l.trim_start().starts_with("agent ") && (agent || l.trim() != defend::SWITCH)
@@ -187,7 +161,6 @@ impl Choice {
         text
     }
 
-    /// In a few words.
     pub fn text(&self) -> String {
         match self {
             Choice::Nothing => "nothing".into(),
@@ -197,15 +170,10 @@ impl Choice {
         }
     }
 
-    /// Whether the prompt has to stand before the input. Codex doesn't read its input when it goes
-    /// on in a session and is given a prompt as an argument.
     pub fn reads_prompt_from_input(&self) -> bool {
         matches!(self, Choice::Agent { agent, session: Some(_), .. } if agent.id == "codex")
     }
 
-    /// The command that passes on the alerts with these numbers, without its input, and the id of
-    /// the session that it works in. That is empty where the agent chooses it: see [`said_session`].
-    /// `state` is a folder of Rasd's own.
     pub fn command(&self, numbers: &[u64], state: &Path, may_ask: bool) -> Option<(Command, String)> {
         let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into());
         match self {
@@ -218,16 +186,13 @@ impl Choice {
             Choice::Agent { agent, program, session } => {
                 let mut command = Command::new(program);
                 let session_id = session.as_ref().map(|s| s.id.as_str());
-                // The id of a new session is chosen here, so that it can be opened again.
                 let new = match (session_id, agent.id) {
                     (None, "claude" | "pi") => new_id(),
                     (None, "opencode") => new_id().map(|id| format!("ses_{}", id.replace('-', ""))),
                     _ => None,
                 };
-                // A new session belongs to an empty folder, so that nothing of a project comes with it.
                 let desk = desk(state);
                 command.current_dir(session.as_ref().map_or(&desk, |s| &s.folder));
-                // A service gets a short PATH, and some agents start others through it.
                 let path = env::var_os("PATH").unwrap_or_default();
                 let dirs = program.parent().map(Path::to_path_buf).into_iter().chain(env::split_paths(&path));
                 command.env("PATH", env::join_paths(dirs).unwrap_or_else(|_: env::JoinPathsError| OsString::new()));
@@ -272,7 +237,6 @@ fn list(numbers: &[u64]) -> String {
     numbers.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")
 }
 
-/// What an agent is told to do with what it gets about these alerts.
 pub fn prompt(numbers: &[u64], may_ask: bool) -> String {
     let list = list(numbers);
     let asking = match may_ask {
@@ -298,20 +262,15 @@ pub fn prompt(numbers: &[u64], may_ask: bool) -> String {
     )
 }
 
-/// Nothing is allowed, neither to an agent of our own nor to those that opencode comes with, which
-/// one can switch to when the session is open.
 const OPENCODE_RULES: &str = r#"{"default_agent":"rasd","agents":{"rasd":{"mode":"primary","permissions":[{"action":"*","resource":"*","effect":"deny"}]},"build":{"permissions":[{"action":"*","resource":"*","effect":"deny"}]},"plan":{"permissions":[{"action":"*","resource":"*","effect":"deny"}]}}}"#;
 
-/// Parts of Codex that give it tools.
 const CODEX_OFF: [&str; 12] = [
     "shell_tool", "unified_exec", "view_image", "apps", "plugins", "multi_agent", "hooks", "goals", "sleep_tool",
     "code_mode_host", "browser_use", "computer_use",
 ];
 
-/// Takes every tool from an agent.
 fn limit(command: &mut Command, agent: &Agent) {
     match agent.id {
-        // Safe mode leaves out your own instructions, hooks and plugins.
         "claude" => drop(command.args(["--safe-mode", "--restricted", "--strict-mcp-config", "--tools", ""])),
         "codex" => {
             command.args(["-c", "sandbox_mode=\"read-only\"", "-c", "web_search=\"disabled\""]);
@@ -322,7 +281,6 @@ fn limit(command: &mut Command, agent: &Agent) {
     }
 }
 
-/// The empty folder that new sessions belong to.
 pub fn desk(state: &Path) -> PathBuf {
     let desk = state.join("desk");
     let _ = fs::create_dir_all(&desk);
@@ -334,14 +292,11 @@ fn new_id() -> Option<String> {
     Some(id.trim().to_string())
 }
 
-/// The id that Codex says on its standard error.
 pub fn said_session(said: &str) -> Option<String> {
     let id = said.lines().find_map(|l| l.strip_prefix("session id: "))?.trim();
     is_session(id).then(|| id.to_string())
 }
 
-/// Opens a session again, to talk about what was found there. It has no tools, as before, since text
-/// that an attacker chose is part of it.
 pub fn talk(agent: &Agent, program: &Path, id: &str) -> Command {
     let mut command = Command::new(program);
     match agent.id {
@@ -354,20 +309,16 @@ pub fn talk(agent: &Agent, program: &Path, id: &str) -> Command {
     command
 }
 
-/// The settings file, if only root can have written it.
 pub fn read_settings() -> String {
     let path = Path::new(SETTINGS);
     let trusted = crate::guard::programs::only_root_writes(path);
     trusted.then(|| fs::read_to_string(path).ok()).flatten().unwrap_or_default()
 }
 
-/// Whether this can be the id of a session, which ends up as an argument.
 fn is_session(id: &str) -> bool {
     !id.is_empty() && !id.starts_with('-') && id.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
 }
 
-/// The session with this id, and the folder that it belongs to. Agents that keep a file per session
-/// say which folder that was. For the others it is `here`.
 pub fn session(agent: &Agent, id: &str, home: &Path, here: &Path) -> Result<Session, String> {
     if !is_session(id) {
         return Err(format!("{id:?} isn't the id of a session"));
@@ -418,12 +369,10 @@ mod tests {
         for bad in ["agent claude claude", "agent other /x", "on-alert ask", "# agent pi /pi"] {
             assert!(matches!(Choice::parse(bad, "/h"), Choice::Nothing), "{bad}");
         }
-        // An id that would be read as an option is left out.
         let dash = Choice::parse("agent claude /c --yolo /h", "/h");
         assert!(matches!(dash, Choice::Agent { session: None, .. }));
     }
 
-    /// Every agent is started with no tools, also in a session and when it is opened again.
     #[test]
     fn agents_get_no_tools() {
         let limits = [("claude", "--tools"), ("codex", "shell_tool"), ("opencode", "deny"), ("pi", "--no-tools")];
@@ -438,7 +387,6 @@ mod tests {
                 let choice = Choice::parse(&format!("agent {name} /x/{name}{session}"), "/h");
                 let (command, id) = choice.command(&[4, 5], &std::env::temp_dir(), true).unwrap();
                 let got = all(&command);
-                // What it works in is known, except where the agent chooses it.
                 assert_eq!(id.is_empty(), session.is_empty() && name == "codex", "{got:?}");
                 assert!(got.iter().any(|w| w.contains(limit)), "{name}: {got:?}");
                 assert_eq!(got.iter().any(|w| w == "s1" || w == "--resume=s1"), !session.is_empty(), "{name}");
@@ -454,7 +402,6 @@ mod tests {
         let own = |line: &str| Choice::own(&line.split_whitespace().collect::<Vec<_>>(), "/h");
         assert!(matches!(own("/bin/sh -e"), Ok(Choice::Command(c)) if c == ["/bin/sh", "-e"]));
         assert!(matches!(own("sh"), Ok(Choice::Command(c)) if c[0].starts_with('/')));
-        // A script that an interpreter gets is part of it, and what only root writes is safe.
         let script = own("/bin/sh /etc/hostname -x /tmp").unwrap();
         assert_eq!(script.files(), [Path::new("/bin/sh"), Path::new("/etc/hostname")]);
         assert!(!own("/bin/sh").unwrap().changeable());

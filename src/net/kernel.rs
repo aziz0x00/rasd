@@ -1,9 +1,3 @@
-//! Counts network use inside the kernel.
-//!
-//! The programs run when a system call has just sent or received data, while the process
-//! that made it is still the current one. They count what programs send and receive, so packet
-//! headers and repeated packets are left out. They see addresses and sizes, never contents.
-
 use super::{APP_KEY, APP_VALUE, APPS, PEER_KEY, PEER_VALUE, app_pin, peer_pin};
 use crate::kernel::asm::*;
 use crate::kernel::bpf::{self, When};
@@ -17,7 +11,6 @@ use std::path::Path;
 enum Way {
     Received,
     Sent,
-    /// A connection from outside was accepted.
     Accepted,
 }
 use Way::*;
@@ -26,7 +19,6 @@ struct Hook {
     func: &'static str,
     way: Way,
     udp: bool,
-    /// Whether some kernels do without it.
     optional: bool,
 }
 
@@ -38,19 +30,16 @@ const fn hook(func: &'static str, way: Way, udp: bool, optional: bool) -> Hook {
 /// into their callers, where they couldn't be hooked.
 const HOOKS: [Hook; 9] = [
     hook("tcp_sendmsg", Sent, false, false),
-    // What `sendfile` used before Linux 6.5.
     hook("tcp_sendpage", Sent, false, true),
     hook("tcp_recvmsg", Received, false, false),
     hook("tcp_splice_read", Received, false, false),
     hook("inet_csk_accept", Accepted, false, false),
     hook("udp_sendmsg", Sent, true, false),
     hook("udp_recvmsg", Received, true, false),
-    // Missing if the kernel was built without IPv6.
     hook("udpv6_sendmsg", Sent, true, true),
     hook("udpv6_recvmsg", Received, true, true),
 ];
 
-/// Where this kernel keeps what the programs read.
 struct Offsets {
     socket_sk: i16,
     family: i16,
@@ -92,10 +81,8 @@ impl Offsets {
 
 const AF_INET: u32 = libc::AF_INET as u32;
 const AF_INET6: u32 = libc::AF_INET6 as u32;
-/// The middle of an IPv4 address written as an IPv6 one, `::ffff:1.2.3.4`.
 const MAPPED: u32 = u32::from_ne_bytes([0, 0, 0xff, 0xff]);
 
-// The stack. The layouts of keys and values are read again in `counters.rs`.
 const PEER: i16 = -(PEER_KEY as i16);
 const ADDR: i16 = PEER + 16;
 const APP: i16 = PEER - APP_KEY as i16;
@@ -113,8 +100,6 @@ fn program(hook: &Hook, f: Func, o: &Offsets, apps: &OwnedFd, peers: &OwnedFd, a
         a.load(U64, R7, R6, result);
         a.if_zero(R7, out);
         a.set(R8, 0);
-        // Notes the listening port with the socket, so that its traffic counts as incoming from
-        // now on. The socket itself forgets the port when it closes.
         a.load(U64, R1, R6, 0);
         a.load(U16, R1, R1, o.local_port);
         a.store(U32, FP, NAME, R1);
@@ -133,18 +118,15 @@ fn program(hook: &Hook, f: Func, o: &Offsets, apps: &OwnedFd, peers: &OwnedFd, a
             a.load(U64, R7, R7, o.socket_sk);
             a.if_zero(R7, out);
         } else if hook.way == Received {
-            // Looking without taking would count the same bytes twice, and errors aren't data.
             a.load(U64, R1, R6, 24);
             a.if_any_bit(R1, libc::MSG_PEEK | libc::MSG_ERRQUEUE, out);
         }
     }
 
-    // Who is at the other end.
     a.store_value(U64, FP, ADDR, 0);
     a.store_value(U64, FP, ADDR + 8, 0);
     let known = a.label();
     if hook.udp {
-        // Sockets without a fixed other end have it in the message.
         let fixed = a.label();
         let six = a.label();
         a.store_value(U64, FP, NAME, 0);
@@ -184,11 +166,9 @@ fn program(hook: &Hook, f: Func, o: &Offsets, apps: &OwnedFd, peers: &OwnedFd, a
     a.store(U32, FP, ADDR + 12, R1);
     let unset = a.label();
     a.if_zero(R1, unset);
-    // The same address at both ends is this computer talking to itself.
     a.if_same(R1, R2, out);
     a.jump(known);
     a.place(unset);
-    // The program didn't ask who sent this, but only this computer can reach such a socket.
     a.load(U8, R1, R7, o.local4);
     a.if_u32_is(R1, 127, out);
     a.jump(known);
@@ -206,12 +186,10 @@ fn program(hook: &Hook, f: Func, o: &Offsets, apps: &OwnedFd, peers: &OwnedFd, a
         a.load(U64, R2, FP, NAME + i);
         a.if_different(R1, R2, known);
     }
-    // Two unset addresses are equal as well, but say nothing.
     a.load(U32, R1, FP, ADDR + 12);
     a.if_not_zero(R1, out);
     a.place(known);
 
-    // Leave out `127.0.0.0/8` and `::1`.
     let remote = a.label();
     let not4 = a.label();
     a.load(U64, R1, FP, ADDR);
@@ -219,7 +197,6 @@ fn program(hook: &Hook, f: Func, o: &Offsets, apps: &OwnedFd, peers: &OwnedFd, a
     a.load(U32, R1, FP, ADDR + 8);
     a.if_u32_is_not(R1, MAPPED, not4);
     if hook.func == "udpv6_sendmsg" {
-        // It hands these to `udp_sendmsg`, which counts them.
         a.jump(out);
     } else {
         a.load(U8, R1, FP, ADDR + 12);
@@ -232,7 +209,6 @@ fn program(hook: &Hook, f: Func, o: &Offsets, apps: &OwnedFd, peers: &OwnedFd, a
     a.if_u32_is(R1, u32::from_ne_bytes([0, 0, 0, 1]), out);
     a.place(remote);
 
-    // The service's port: ours for incoming connections, and theirs for others.
     a.swap_network_u16(R9);
     a.store_value(U8, FP, PEER + 6, hook.udp as i32);
     a.store_value(U8, FP, PEER + 7, 0);
@@ -250,7 +226,6 @@ fn program(hook: &Hook, f: Func, o: &Offsets, apps: &OwnedFd, peers: &OwnedFd, a
     }
     a.store(U16, FP, PEER + 4, R9);
 
-    // Which process. R6 is its main thread from here on.
     a.call(Helper::CurrentTask);
     a.load(U64, R6, R0, o.leader);
     a.load(U64, R9, R6, o.start);
@@ -271,7 +246,6 @@ fn program(hook: &Hook, f: Func, o: &Offsets, apps: &OwnedFd, peers: &OwnedFd, a
     count(&mut a, apps, APP, column, |a| {
         a.store_value(U64, FP, VALUE, 0);
         a.store_value(U64, FP, VALUE + 8, 0);
-        // A process may end before anyone looks at it, so note where it came from.
         a.copy(R1, R6);
         for i in 0..4 {
             a.load(U64, R1, R1, o.parent);
@@ -291,7 +265,6 @@ fn program(hook: &Hook, f: Func, o: &Offsets, apps: &OwnedFd, peers: &OwnedFd, a
     a.finish()
 }
 
-/// Adds the bytes in `R8` to a table's entry. `fill` prepares a new one at `VALUE`.
 fn count(a: &mut Asm, map: &OwnedFd, key: i16, column: i16, fill: impl FnOnce(&mut Asm)) {
     let (found, done) = (a.label(), a.label());
     let lookup = |a: &mut Asm| {
@@ -306,7 +279,6 @@ fn count(a: &mut Asm, map: &OwnedFd, key: i16, column: i16, fill: impl FnOnce(&m
     lookup(a);
     a.copy(R3, FP);
     a.add(R3, VALUE as i32);
-    // Only if another thread hasn't just added it.
     a.set(R4, 1);
     a.call(Helper::MapUpdate);
     lookup(a);
@@ -317,7 +289,6 @@ fn count(a: &mut Asm, map: &OwnedFd, key: i16, column: i16, fill: impl FnOnce(&m
     a.place(done);
 }
 
-/// Starts counting.
 pub fn load(btf: &Btf) -> Result<Part, Error> {
     let offsets = Offsets::find(btf)?;
     let funcs = btf.funcs(&HOOKS.map(|h| h.func));
@@ -344,10 +315,8 @@ pub fn load(btf: &Btf) -> Result<Part, Error> {
     Ok(Part { links, maps: vec![(name(peer_pin(at)), peers), (name(app_pin(at)), apps)] })
 }
 
-/// How many processors there can be, including ones that aren't plugged in.
 fn processors() -> usize {
     let text = fs::read_to_string("/sys/devices/system/cpu/possible").unwrap_or_default();
-    // Such as `0-11`.
     let last = text.trim().rsplit(['-', ',']).next().and_then(|n| n.parse::<usize>().ok());
     last.map_or(1, |n| n + 1).min(1 << 16)
 }

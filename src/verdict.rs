@@ -1,24 +1,14 @@
-//! What the agent that looked at an alert decided, and the session in which it did.
-//!
-//! It is an opinion, from text that an attacker may have chosen. So it clears nothing and hides
-//! nothing.
-
 use crate::guard;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::Path;
 
-/// Next to the findings.
 pub const FILE: &str = "verdicts";
-/// Characters of an agent's paragraph that are kept.
 const NOTE: usize = 500;
-/// The same with what was done, which stands before it.
 const KEPT: usize = 900;
-/// Lines that are kept.
 const LINES: usize = 500;
 
-/// One value for whether there was a risk and whether it is dealt with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Verdict {
     Harmless,
@@ -45,27 +35,19 @@ impl Verdict {
     }
 }
 
-/// One alert that an agent looked at.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Looked {
-    /// Nothing if the answer didn't say.
     pub verdict: Option<Verdict>,
-    /// The agent's id.
     pub agent: String,
-    /// The session, if that is known, and the folder that it belongs to.
     pub session: String,
     pub folder: String,
-    /// What the risk is and what to do, if it said.
     pub note: String,
 }
 
-/// Takes the verdict and the paragraph on each of these alerts out of an answer.
 pub fn read_answer(answer: &str, numbers: &[u64]) -> HashMap<u64, (Verdict, String)> {
     let mut all: HashMap<u64, (Verdict, String)> = HashMap::new();
-    // The alert that the lines are about.
     let mut at = None;
     for line in answer.lines() {
-        // Some put marks around such a line.
         let line = line.trim().trim_start_matches(['*', '#', '-', '>', ' ']);
         let head = line.strip_prefix("Alert ").and_then(|rest| {
             let (n, rest) = rest.split_once(':')?;
@@ -74,14 +56,12 @@ pub fn read_answer(answer: &str, numbers: &[u64]) -> HashMap<u64, (Verdict, Stri
         match head {
             Some((n, verdict)) if numbers.contains(&n) => {
                 let entry = all.entry(n).or_insert((verdict, String::new()));
-                // Two answers for one alert, as when it repeats what a file says.
                 if entry.0 != verdict {
                     entry.0 = Verdict::Unsure;
                 }
                 at = Some(n);
             }
             Some(_) => at = None,
-            // What it asks and does is no part of what it says.
             None if ["ASK ", "FREEZE ", "ASIDE "].iter().any(|w| line.starts_with(w)) => {}
             None => {
                 if let Some(note) = at.and_then(|n| all.get_mut(&n)).map(|e| &mut e.1)
@@ -93,14 +73,11 @@ pub fn read_answer(answer: &str, numbers: &[u64]) -> HashMap<u64, (Verdict, Stri
         }
     }
     for (verdict, note) in all.values_mut() {
-        // Nothing to add where all is well.
         *note = if *verdict == Verdict::Harmless { String::new() } else { guard::short(&guard::plain(note), NOTE) };
     }
     all
 }
 
-/// Keeps what was decided. `alerts` are numbers with the times of their findings, as numbers are
-/// given out again when the list is emptied.
 pub fn save(dir: &Path, alerts: &[(u64, i64, Looked)]) -> io::Result<()> {
     let path = dir.join("guard").join(FILE);
     let mut text = fs::read_to_string(&path).unwrap_or_default();
@@ -114,7 +91,6 @@ pub fn save(dir: &Path, alerts: &[(u64, i64, Looked)]) -> io::Result<()> {
     guard::write_private(&path, &kept)
 }
 
-/// What was decided last about each alert, by its number and time.
 pub fn all(dir: &Path) -> HashMap<(u64, i64), Looked> {
     let text = fs::read_to_string(dir.join("guard").join(FILE)).unwrap_or_default();
     let read = |line: &str| {
@@ -140,7 +116,6 @@ mod tests {
         assert_eq!(got[&3], (Verdict::Harmless, String::new()));
         assert_eq!(got[&4], (Verdict::Remains, "It runs. Stop it.".into()));
         assert_eq!(read_answer("Alert 3: unsure\nLook.\nFREEZE 3\nASIDE /x\n", &[3])[&3].1, "Look.");
-        // Text that an alert carried can't turn a verdict around unnoticed.
         let got = read_answer("Alert 3: risk remains\nx\nAlert 3: harmless\n", &[3]);
         assert_eq!(got[&3].0, Verdict::Unsure);
     }

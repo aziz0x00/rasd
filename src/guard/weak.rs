@@ -1,7 +1,3 @@
-//! Tells when a weak spot is added to those that were there: a program that gives root's rights, a
-//! user who can become root, or a file of root's that others can change. `rasd audit` shows what
-//! was there before.
-
 use super::Guard;
 use super::startup::packages_busy;
 use crate::audit::packages::Packages;
@@ -17,38 +13,28 @@ use std::time::{Duration, SystemTime};
 pub const SPOTS: &str = "Weak spots";
 pub const RIGHTS: &str = "Root programs";
 
-/// Seconds between looks at accounts, settings, keys and what root runs.
 const EVERY: f64 = 300.0;
-/// Seconds between rounds through all folders. Each takes a while, as it works in small steps.
 const ROUND_EVERY: i64 = 24 * 3600;
-/// Time that a round takes of each second.
 const STEP: Duration = Duration::from_millis(4);
-/// The same for the first one, as anything added before it ends counts as known.
 const FIRST_STEP: Duration = Duration::from_millis(20);
 
 pub struct Spots {
     system: System,
-    /// The directory of the history.
     dir: PathBuf,
     next: f64,
     round: Option<Round>,
-    /// When the last scan was written down, as far as it was heard of.
     scanned: Option<SystemTime>,
-    /// Files to judge once the package manager is done.
     waiting: Vec<PathBuf>,
-    /// What counts as known, in words.
     since: String,
 }
 
 impl Spots {
     pub fn new(root: &Path, home: &Path, dir: &Path) -> Self {
-        // SAFETY: reads who runs this.
         let uid = unsafe { libc::geteuid() };
         let system = System { root: root.into(), home: home.into(), uid };
         Spots { system, dir: dir.into(), next: 0.0, round: None, scanned: None, waiting: Vec::new(), since: String::new() }
     }
 
-    /// Called each second. Returns whether this was one of the longer looks.
     pub fn look(&mut self, g: &mut Guard) -> bool {
         self.hear_of_scan(g);
         self.go_on(g);
@@ -61,7 +47,6 @@ impl Spots {
             return false;
         }
         self.next = time::awake() + EVERY;
-        // Where programs get dropped by hand doesn't wait for the daily round.
         for dir in ["usr/local/bin", "usr/local/sbin"] {
             for e in fs::read_dir(self.system.root.join(dir)).into_iter().flatten().flatten().take(2000) {
                 self.check(g, &e.path());
@@ -73,15 +58,12 @@ impl Spots {
         true
     }
 
-    /// Looks again right away if one of the files with accounts changed.
     pub fn heard(&mut self, dir: &Path, name: &str) {
         if matches!(name, "passwd" | "group") && dir == self.system.root.join("etc") {
-            // Not at once, because more than one of them changes at a time.
             self.next = self.next.min(time::awake() + 1.0);
         }
     }
 
-    /// Takes over what a scan saw, so that what comes after it is new.
     fn hear_of_scan(&mut self, g: &mut Guard) {
         let changed = fs::metadata(self.dir.join("guard").join(audit::FILE)).and_then(|m| m.modified()).ok();
         if changed == self.scanned && self.next > 0.0 {
@@ -91,7 +73,6 @@ impl Spots {
         let scan = Baseline::read(&self.dir).unwrap_or_default();
         if let Some(ts) = scan.ts {
             let ts = ts.to_string();
-            // It is written again when something is accepted, which is no new scan.
             if g.log.memory.get("state", "scanned") != Some(&ts) {
                 for (path, print) in &scan.special {
                     g.log.memory.set("special", path, print);
@@ -115,11 +96,9 @@ impl Spots {
         g.log.status(RIGHTS, format!("SUID, SGID, capabilities; daily, in home folders only the upper ones; {state}"));
     }
 
-    /// Goes through the folders a little further, if a round is due.
     fn go_on(&mut self, g: &mut Guard) {
         if self.round.is_none() {
             let last = g.log.memory.get("state", "round").and_then(|t| t.parse::<i64>().ok());
-            // A clock that was set back must not put it off for long.
             if last.is_some_and(|t| (0..ROUND_EVERY).contains(&(time::now() - t))) {
                 return;
             }
@@ -132,7 +111,6 @@ impl Spots {
         found.iter().for_each(|s| self.compare_special(g, s));
         if done {
             self.round = None;
-            // Forget what is gone or lost its rights, so that it counts as new if it comes back.
             for name in g.log.memory.names("special") {
                 let gone = match fs::symlink_metadata(&name) {
                     Ok(m) => Special::read(Path::new(&name), &m).is_none(),
@@ -148,12 +126,9 @@ impl Spots {
         }
     }
 
-    /// Looks at one program, such as one that was just started.
     pub fn check(&mut self, g: &mut Guard, path: &Path) {
-        // A program can be reached over a link, such as `/usr/sbin` where it is `/usr/bin`.
         let path = &fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if let Some(s) = fs::symlink_metadata(path).ok().and_then(|m| Special::read(path, &m))
-            // This is only read for the few programs with extra rights.
             && !Skip::new(&self.system.home).covers(path)
         {
             self.compare_special(g, &s);
@@ -166,7 +141,6 @@ impl Spots {
         if g.log.memory.get("special", &name) == Some(&print) {
             return;
         }
-        // Until the first round is over, all of it was there before.
         if g.log.memory.get("watched", "special").is_some() {
             if packages_busy() {
                 if !self.waiting.contains(&s.path) {
@@ -184,7 +158,6 @@ impl Spots {
     }
 }
 
-/// Tells of a new account that someone can log in to. Services get accounts without a shell.
 fn accounts(g: &mut Guard, root: &Path) {
     let first = g.first_look("accounts");
     let Ok(passwd) = fs::read_to_string(root.join("etc/passwd")) else { return };
@@ -200,7 +173,6 @@ fn accounts(g: &mut Guard, root: &Path) {
     }
 }
 
-/// Tells of a user who is new among those that may become root.
 fn administrators(g: &mut Guard, root: &Path) {
     let first = g.first_look("administrators");
     let Ok(groups) = fs::read_to_string(root.join("etc/group")) else { return };
@@ -248,7 +220,6 @@ mod tests {
         compare(&mut g, vec![weak("a"), weak("b")]);
         compare(&mut g, vec![weak("b")]);
         assert_eq!(g.found(), ["b is odd"]);
-        // One that went away and came back is news.
         compare(&mut g, vec![weak("a"), weak("b")]);
         assert_eq!(g.found(), ["b is odd", "a is odd"]);
         let _ = fs::remove_dir_all(g.log.dir().parent().unwrap());

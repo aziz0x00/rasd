@@ -1,7 +1,3 @@
-//! Where a program came from, as far as something on this computer says so. It is shown with an
-//! alert to help judge it, and never decides anything: whatever put the file there can say what it
-//! likes about it.
-
 use super::json::walk;
 use std::ffi::CString;
 use std::fs;
@@ -12,7 +8,6 @@ use std::path::Path;
 const MAX_FILE: u64 = 1 << 20;
 const MAX_NAME: usize = 80;
 
-/// What an alert about a file in `text` or about `files` should end with, if anything is known.
 pub fn note<'a>(files: impl IntoIterator<Item = &'a str>, text: &'a str) -> Option<String> {
     let named = text.split_whitespace().map(|w| w.trim_end_matches([',', ':', ';', '.', ')'])).filter(|w| w.starts_with('/'));
     let mut all = files.into_iter().chain(named.take(3)).filter(|f| !f.starts_with("/usr/"));
@@ -40,7 +35,6 @@ fn of(path: &Path) -> Option<String> {
         let name = rest.split('/').next()?.trim_end_matches(".py");
         return Some(format!("lies in the folder of the Python package {}", clean(name)));
     }
-    // Only the nearest, and not one that holds a whole home, which says nothing about a file.
     let home = |d: &Path| d == Path::new("/root") || d.parent() == Some(Path::new("/home"));
     let dir = path.ancestors().skip(1).take(12).take_while(|d| !home(d)).find(|d| d.join(".git").exists())?;
     let config = read(&dir.join(".git/config"))?;
@@ -49,7 +43,6 @@ fn of(path: &Path) -> Option<String> {
     Some(format!("lies in a copy of {}", repository(url)))
 }
 
-/// The crate that cargo put a program there from.
 fn crate_of(list: &str, program: &str) -> Option<String> {
     let mut found = None;
     walk(list, &mut |way, value| {
@@ -61,7 +54,6 @@ fn crate_of(list: &str, program: &str) -> Option<String> {
             found = Some(one.clone());
         }
     });
-    // `name version (source)`.
     let found = found?;
     let mut words = found.splitn(3, ' ');
     let (name, _, source) = (words.next()?, words.next()?, words.next()?);
@@ -73,17 +65,14 @@ fn crate_of(list: &str, program: &str) -> Option<String> {
     Some(format!("has the name of a program that cargo installed from {from}"))
 }
 
-/// The server of an address, without names, keys or what was asked of it.
 fn host(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |u| u.1);
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
     clean(host.rsplit('@').next().unwrap_or_default())
 }
 
-/// The server and path of a repository.
 fn repository(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |u| u.1).split(['?', '#']).next().unwrap_or_default();
-    // Also as `user@server:path`.
     let rest = rest.rsplit('@').next().unwrap_or_default().replacen(':', "/", 1);
     clean(rest.trim_end_matches('/').trim_end_matches(".git"))
 }
@@ -93,7 +82,6 @@ fn clean(text: &str) -> String {
 }
 
 fn read(path: &Path) -> Option<String> {
-    // A pipe in place of the file would otherwise hold the guard up for good.
     let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path);
     let file = file.ok().filter(|f| f.metadata().is_ok_and(|m| m.is_file()))?;
     let mut text = String::new();
@@ -104,7 +92,6 @@ fn read(path: &Path) -> Option<String> {
 fn attribute(path: &Path, name: &std::ffi::CStr) -> Option<String> {
     let path = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
     let mut value = [0u8; 1024];
-    // SAFETY: both names end with a zero, and the length is that of the buffer.
     let length = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
     let value = value.get(..usize::try_from(length).ok().filter(|l| *l > 0)?)?;
     Some(String::from_utf8_lossy(value).into_owned())

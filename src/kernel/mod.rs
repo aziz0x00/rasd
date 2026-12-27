@@ -1,7 +1,3 @@
-//! Rasd's part inside the kernel, and its setup. Setting it up takes root once. After that no
-//! privileged program keeps running: the kernel does the work, and the chosen user can read the
-//! results but not change them.
-
 pub(crate) mod asm;
 pub(crate) mod bpf;
 pub(crate) mod btf;
@@ -17,22 +13,17 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 use std::path::Path;
 
-/// Where the results are found once `rasd-setup` has run.
 pub const DIR: &str = "/run/rasd/kernel";
 
-/// Programs that run in the kernel, and the tables they fill for the user.
 pub(crate) struct Part {
     pub links: Vec<(&'static str, OwnedFd)>,
     pub maps: Vec<(OsString, OwnedFd)>,
 }
 
-/// Where this kernel keeps a member of a structure.
 pub(crate) fn offset(btf: &Btf, structure: &str, member: &str) -> Result<i16, Error> {
     btf.offset(structure, member).ok_or_else(|| Error::Unsupported(format!("it has no {structure}.{member}")))
 }
 
-/// Notes which file the entry `dentry` of a folder leads to, at `inode` and `device` in the entry that
-/// `entry` points to. Uses R1.
 pub(crate) fn note_file(a: &mut asm::Asm, btf: &Btf, dentry: asm::Reg, entry: asm::Reg, [inode, device]: [i16; 2]) -> Result<(), Error> {
     use asm::*;
     let at = |structure: &str, member: &str| offset(btf, structure, member);
@@ -45,11 +36,9 @@ pub(crate) fn note_file(a: &mut asm::Asm, btf: &Btf, dentry: asm::Reg, entry: as
     Ok(())
 }
 
-/// Why the setup, or a part of it, failed.
 #[derive(Debug)]
 pub enum Error {
     NotRoot,
-    /// This kernel lacks something, described here.
     Unsupported(String),
     Io(io::Error),
 }
@@ -72,10 +61,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Sets everything up for `uid` to read, replacing whatever was set up at `dir` before. The parts
-/// don't need each other, so one that fails is only returned, unless all of them do.
 pub fn start(dir: &Path, uid: u32) -> Result<Vec<String>, Error> {
-    // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
         return Err(Error::NotRoot);
     }
@@ -90,6 +76,9 @@ pub fn start(dir: &Path, uid: u32) -> Result<Vec<String>, Error> {
         ("Seeing keys and passwords being read", crate::guard::opens::load(&btf)),
         ("Seeing who changes startup files", crate::guard::opens::load_writes(&btf)),
         ("Seeing files that lend root's rights", crate::guard::opens::load_rights(&btf)),
+        ("Seeing what linkers write", crate::guard::opens::load_linked(&btf)),
+        ("Seeing who changes programs of the system", crate::guard::opens::load_commands(&btf)),
+        ("Seeing kernel modules being loaded", crate::guard::opens::load_modules(&btf)),
         ("Seeing files lost in masses", crate::guard::opens::load_lost(&btf)),
     ] {
         match part {
@@ -107,7 +96,6 @@ pub fn start(dir: &Path, uid: u32) -> Result<Vec<String>, Error> {
     stop(dir)?;
     if let Some(parent) = dir.parent().filter(|p| !p.exists()) {
         fs::create_dir_all(parent)?;
-        // Whatever the umask says, the user has to get through.
         fs::set_permissions(parent, fs::Permissions::from_mode(0o755))?;
     }
     fs::create_dir_all(dir)?;
@@ -131,12 +119,9 @@ pub fn start(dir: &Path, uid: u32) -> Result<Vec<String>, Error> {
     Ok(failed)
 }
 
-/// Undoes the setup. The kernel frees everything once its names are gone.
 pub fn stop(dir: &Path) -> Result<(), Error> {
-    // Only ever unmount what `start` mounted.
     while is_mounted(dir) {
         let at = CString::new(dir.as_os_str().as_bytes()).map_err(io::Error::from)?;
-        // SAFETY: the path is NUL-terminated.
         if unsafe { libc::umount2(at.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW) } != 0 {
             return Err(io::Error::last_os_error().into());
         }
@@ -147,7 +132,6 @@ pub fn stop(dir: &Path) -> Result<(), Error> {
 fn is_mounted(dir: &Path) -> bool {
     const BPF_FS: u64 = 0xcafe_4a11;
     let Ok(at) = CString::new(dir.as_os_str().as_bytes()) else { return false };
-    // SAFETY: the path is NUL-terminated, and an all-zero `statfs` is valid to be filled in.
     let kind = unsafe {
         let mut s: libc::statfs = std::mem::zeroed();
         if libc::statfs(at.as_ptr(), &mut s) != 0 {
@@ -159,11 +143,9 @@ fn is_mounted(dir: &Path) -> bool {
     kind == BPF_FS && device(dir) != dir.parent().and_then(device)
 }
 
-/// Mounts a bpf file system of our own, because the usual one is closed to everyone but root.
 fn mount(dir: &Path) -> io::Result<()> {
     let at = CString::new(dir.as_os_str().as_bytes())?;
     let flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
-    // SAFETY: all strings are NUL-terminated.
     let r = unsafe {
         libc::mount(c"rasd".as_ptr(), at.as_ptr(), c"bpf".as_ptr(), flags, c"mode=0711".as_ptr().cast())
     };

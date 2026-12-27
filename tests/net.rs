@@ -1,8 +1,3 @@
-//! Real traffic, compared with what the kernel counted. It takes root and its own network, so
-//! it does nothing without `RASD_TEST_NET=1`:
-//!
-//! `sudo RASD_TEST_NET=1 cargo test --test net -- --nocapture`
-
 use rasd::kernel;
 use rasd::net::counters::{Counters, Peer};
 use rasd::row::{App, NET_RX, NET_SECS, NET_TX};
@@ -22,11 +17,9 @@ fn sh(script: &str) {
     assert!(Command::new("sh").args(["-ec", script]).status().unwrap().success(), "{script}");
 }
 
-/// Runs something as if on another computer, reached through a virtual cable.
 fn elsewhere<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> std::thread::JoinHandle<T> {
     spawn(|| {
         let ns = std::fs::File::open("/run/netns/rasd-far").unwrap();
-        // SAFETY: the descriptor is open, and only this thread moves.
         assert_eq!(unsafe { libc::setns(std::os::fd::AsRawFd::as_raw_fd(&ns), libc::CLONE_NEWNET) }, 0);
         f()
     })
@@ -63,9 +56,7 @@ fn counts_real_traffic() {
         ip -n rasd-far link set rasd1 up; ip link set lo up; ip -n rasd-far link set lo up");
     let setup = Setup(std::env::temp_dir().join(format!("rasd-net-{}", std::process::id())));
     kernel::start(&setup.0, NOBODY).unwrap();
-    // Starting over replaces what is there.
     kernel::start(&setup.0, NOBODY).unwrap();
-    // A call that is waiting while programs are swapped isn't counted, so let that finish.
     sleep(Duration::from_secs(1));
 
     let mut sampler = Sampler::with_net(&setup.0).unwrap();
@@ -76,7 +67,6 @@ fn counts_real_traffic() {
     let far6: IpAddr = "fd99::2".parse().unwrap();
     let peer = |addr, port, udp, incoming| ("me".to_string(), Peer { addr, port, udp, incoming });
 
-    // Outgoing TCP: 3 MB out, 1 MB back, over both kinds of address.
     let server = elsewhere(|| {
         let l = TcpListener::bind("[::]:7001").unwrap();
         for _ in 0..3 {
@@ -90,13 +80,11 @@ fn counts_real_traffic() {
     for to in ["10.99.0.2:7001", "[fd99::2]:7001", "[::ffff:10.99.0.2]:7001"] {
         let mut s = TcpStream::connect(to).unwrap();
         s.write_all(&vec![1; 3_000_000]).unwrap();
-        // Looking first must not count.
         s.peek(&mut [0; 1000]).unwrap();
         s.read_exact(&mut vec![0; 1_000_000]).unwrap();
     }
     server.join().unwrap();
 
-    // Incoming TCP, and a connection over which nothing is sent.
     let l = TcpListener::bind("[::]:7002").unwrap();
     let client = elsewhere(|| {
         TcpStream::connect("10.99.0.1:7002").unwrap().write_all(&[1; 5000]).unwrap();
@@ -107,7 +95,6 @@ fn counts_real_traffic() {
     drop(l.accept().unwrap());
     client.join().unwrap();
 
-    // Read after both sides closed, when the socket no longer knows its port.
     let l = TcpListener::bind("10.99.0.1:7005").unwrap();
     let client = elsewhere(|| TcpStream::connect("10.99.0.1:7005").unwrap().write_all(&[1; 4000]).unwrap());
     let mut s = l.accept().unwrap().0;
@@ -116,7 +103,6 @@ fn counts_real_traffic() {
     sleep(Duration::from_millis(300));
     s.read_to_end(&mut Vec::new()).unwrap();
 
-    // A file sent without passing through the program.
     let sink = elsewhere(|| {
         let mut s = TcpListener::bind("10.99.0.2:7006").unwrap().accept().unwrap().0;
         s.read_to_end(&mut Vec::new()).unwrap()
@@ -129,13 +115,11 @@ fn counts_real_traffic() {
     let mut at = 0;
     while at < 300_000 {
         use std::os::fd::AsRawFd;
-        // SAFETY: both descriptors are open, and `at` is valid.
         assert!(unsafe { libc::sendfile(s.as_raw_fd(), file.as_raw_fd(), &mut at, 300_000) } > 0);
     }
     drop(s);
     assert_eq!(sink.join().unwrap(), 300_000);
 
-    // UDP, with and without a fixed other end.
     let echo = elsewhere(|| {
         let s = UdpSocket::bind("[::]:7003").unwrap();
         for _ in 0..4 {
@@ -158,7 +142,6 @@ fn counts_real_traffic() {
     s.recv(&mut b).unwrap();
     echo.join().unwrap();
 
-    // This computer talking to itself is not network use.
     for at in ["127.0.0.1:0", "[::1]:0", "10.99.0.1:0", "[fd99::1]:0"] {
         let l = TcpListener::bind(at).unwrap();
         let mut s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
@@ -171,7 +154,6 @@ fn counts_real_traffic() {
         }
     }
 
-    // Nor is it when the receiver doesn't ask for the sender.
     let s = UdpSocket::bind("127.0.0.1:0").unwrap();
     s.send_to(&[0; 700], s.local_addr().unwrap()).unwrap();
     assert_eq!(s.recv(&mut b).unwrap(), 700);
@@ -179,7 +161,6 @@ fn counts_real_traffic() {
     elsewhere(|| UdpSocket::bind("10.99.0.2:0").unwrap().send_to(&[0; 800], "10.99.0.1:7007").unwrap());
     assert_eq!(s.recv(&mut b).unwrap(), 800);
 
-    // A program that is gone before anyone looks, started by a shell that is gone too.
     let sink = elsewhere(|| {
         let mut got = Vec::new();
         TcpListener::bind("10.99.0.2:7004").unwrap().accept().unwrap().0.read_to_end(&mut got).unwrap();
@@ -206,7 +187,6 @@ fn counts_real_traffic() {
     assert_eq!(find(&peer(far6, 7003, true, false)), [500, 1000]);
     let nc = got.iter().find(|((_, p), _)| p.port == 7004 && !p.incoming).unwrap();
     assert_eq!((nc.0.0.contains("nc") || nc.0.0.contains("busybox"), nc.1[1]), (true, 70_000));
-    // The other side, which runs in this same process, sees the matching half.
     let (near4, near6) = ("10.99.0.1".parse().unwrap(), "fd99::1".parse().unwrap());
     assert_eq!(find(&peer(near4, 7001, false, true)), [6_000_000, 2_000_000]);
     assert_eq!(find(&peer(near6, 7001, false, true)), [3_000_000, 1_000_000]);
@@ -214,7 +194,6 @@ fn counts_real_traffic() {
     let tcp = got.keys().filter(|(app, p)| app == "me" && !p.udp && p.port < 7000 || p.port > 7100 && !p.udp);
     assert_eq!(tcp.count(), 0, "traffic with this computer itself was counted");
 
-    // The sampler gives all of it to apps, including that of the program that ended.
     let row = sampler.sample(time::now()).unwrap();
     assert!(row.sys[NET_SECS] > 0);
     let me = std::process::id() as i32;
@@ -223,11 +202,9 @@ fn counts_real_traffic() {
     let sum = |way: usize| got.values().map(|b| b[way]).sum::<u64>();
     assert_eq!([used[NET_RX], used[NET_TX]], [sum(0), sum(1)]);
 
-    // The chosen user can read the counts but not change them, and no one else can read them.
     let as_user = |uid: u32| {
         let dir = setup.0.clone();
         spawn(move || {
-            // SAFETY: the raw call changes only this thread, which ends right after.
             assert_eq!(unsafe { libc::syscall(libc::SYS_setresuid, uid, uid, uid) }, 0);
             let mut c = Counters::new(dir);
             c.apps(|_, _, _| "x".into(), |_, _| {});
@@ -239,7 +216,6 @@ fn counts_real_traffic() {
     assert!(as_user(NOBODY));
     assert!(!as_user(12345));
 
-    // Even when the kernel forgets a process but not its peers, nothing counts twice.
     let far = elsewhere(|| {
         let mut s = TcpListener::bind("10.99.0.2:7008").unwrap().accept().unwrap().0;
         s.read_to_end(&mut Vec::new()).unwrap()
@@ -252,7 +228,6 @@ fn counts_real_traffic() {
     let udp = UdpSocket::bind("0.0.0.0:0").unwrap();
     udp.connect("10.99.0.2:9").unwrap();
     for i in 0..3000 {
-        // SAFETY: the child only makes system calls, and exits.
         unsafe {
             let pid = libc::fork();
             if pid == 0 {
@@ -270,7 +245,6 @@ fn counts_real_traffic() {
     drop(s);
     far.join().unwrap();
 
-    // What it costs.
     let from = Instant::now();
     for _ in 0..200 {
         c.apps(|_, _, _| "x".into(), |_, _| {});
@@ -280,7 +254,6 @@ fn counts_real_traffic() {
     c.talks();
     println!("reading peers takes {:?}", from.elapsed());
 
-    // It says so when counting stops, and picks it up when it starts again.
     kernel::stop(&setup.0).unwrap();
     assert!(!c.apps(name, |_, _| {}));
     kernel::start(&setup.0, NOBODY).unwrap();

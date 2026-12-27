@@ -1,9 +1,3 @@
-//! Watches the folders in which a person's own commands lie, as whoever types a command gets what
-//! is found there first.
-//!
-//! A new program there that goes by the name of one of the system's is told. Any other is only
-//! noted, as people and their tools put programs there all the time.
-
 use super::{Guard, built, programs};
 use std::collections::HashMap;
 use std::fs;
@@ -12,35 +6,26 @@ use std::path::{Path, PathBuf};
 
 pub const CHECK: &str = "Commands";
 const HOME: &[&str] = &[".local/bin", "bin", ".cargo/bin", ".bun/bin", "go/bin", ".npm-global/bin"];
-/// Variables that name a folder of programs, or one that has them in `bin`. A person can have moved
-/// them, and only what they run knows where to.
 const MOVED: &[(&str, &str)] = &[
     ("GOBIN", ""), ("GOPATH", "bin"), ("CARGO_HOME", "bin"), ("BUN_INSTALL", "bin"), ("PNPM_HOME", ""), ("NPM_CONFIG_PREFIX", "bin"),
 ];
-/// Folders that are watched at most.
 const MOST: usize = 32;
-/// Seconds between two looks for such variables.
 const EVERY: f64 = 300.0;
 const SYSTEM: &[&str] = &["usr/local/bin", "usr/local/sbin"];
-/// Seconds that a new file is left alone, as it may still be written.
 const SETTLE: i64 = 2;
 
 pub struct Folders {
     dirs: Vec<PathBuf>,
-    /// Where the system's own programs are.
     usr: PathBuf,
     home: PathBuf,
-    /// When to look for moved folders again.
     next: f64,
 }
 
-/// The folders under `home` that the variables of a process name.
 fn moved(variables: &[u8], home: &Path) -> Vec<PathBuf> {
     let mut all = Vec::new();
     for one in variables.split(|b| *b == 0) {
         let Some((name, value)) = std::str::from_utf8(one).ok().and_then(|v| v.split_once('=')) else { continue };
         let Some((_, inside)) = MOVED.iter().find(|m| m.0 == name) else { continue };
-        // Go takes several.
         let folders = value.split(':').map(|f| Path::new(f).join(inside).components().collect::<PathBuf>());
         all.extend(folders.filter(|f| f.starts_with(home) && f != home && !f.components().any(|c| c.as_os_str() == "..")));
     }
@@ -53,14 +38,11 @@ impl Folders {
         Folders { dirs, usr: root.join("usr"), home: home.into(), next: 0.0 }
     }
 
-    /// Whether this goes by the name of a command of the system, and is another program.
     fn stands_in(&self, path: &Path, name: &str) -> bool {
         let real = self.usr.join("bin").join(name);
-        // A link to one of the system's own hides nothing.
         real.exists() && !fs::canonicalize(path).is_ok_and(|to| fs::canonicalize(&self.usr).is_ok_and(|usr| to.starts_with(usr)))
     }
 
-    /// Adds the folders that somebody moved. Once known, they stay watched.
     fn add_moved(&mut self, g: &Guard) {
         let known = g.log.memory.names("watched");
         let mut new: Vec<PathBuf> = known.iter().filter_map(|k| k.strip_prefix("commands ")).map(PathBuf::from).collect();
@@ -81,7 +63,6 @@ impl Folders {
             self.add_moved(g);
         }
         for dir in &self.dirs {
-            // Also when the folder isn't there, so that one that turns up later is news.
             let first = g.first_look(&format!("commands {}", dir.display()));
             let mut now = HashMap::new();
             let mut unsettled = false;
@@ -106,7 +87,6 @@ impl Folders {
                 if was.as_deref() == Some(is) {
                     continue;
                 }
-                // Those that passwords are typed into are told of by the watch over weak spots.
                 if !first && *hides && !crate::audit::system::TRUSTED.contains(&name.as_str()) && !g.allowed(&key) {
                     let text = format!("{key} is new, and has the name of the system's {name}. Typing {name} may run it instead");
                     if !g.report_again(CHECK, text) {
@@ -122,7 +102,6 @@ impl Folders {
                 let text = format!("New in {}: {}", dir.display(), super::short(&plain.join(", "), 200));
                 g.note(CHECK, &format!("{} {}", dir.display(), crate::time::now()), text);
             }
-            // What is gone counts as new if it comes back.
             for key in before {
                 if !Path::new(&key).file_name().is_some_and(|n| now.contains_key(&*n.to_string_lossy())) {
                     g.log.memory.remove("command", &key);
@@ -160,7 +139,6 @@ mod tests {
             program(root.join("usr/bin").join(name));
         }
         let mut folders = Folders::new(&root, &home);
-        // The folder isn't there at first.
         folders.look(&mut g);
         fs::create_dir_all(&bin).unwrap();
         for name in ["git", "todo"] {

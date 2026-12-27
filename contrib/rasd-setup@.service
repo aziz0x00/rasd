@@ -1,4 +1,3 @@
-# Counts network use per app and notes program starts, for the user after the @. Install as the README describes.
 [Unit]
 Description=Rasd's part inside the kernel, for %i
 

@@ -1,9 +1,3 @@
-//! Passes new alerts on to the chosen AI agent, or to a command of yours.
-//!
-//! An alert holds names and text that an attacker may have chosen. So the command gets only the
-//! numbers of the alerts as arguments, and no shell is involved. What is known about them is on
-//! its standard input, which says that it is data.
-
 use crate::agent::{self, Choice};
 use crate::guard::{self, Cause, ask, defend};
 use crate::verdict::{self, Looked, Verdict};
@@ -17,37 +11,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::SystemTime;
 
-/// Seconds that alerts are gathered before the command runs, as one attack often raises several.
 const SETTLE: f64 = 20.0;
-/// Seconds from one run to the next. Starting an agent costs money, and what the agent does can
-/// raise alerts of its own.
 const APART: f64 = 600.0;
-/// Runs in a day.
 const PER_DAY: usize = 24;
-/// Seconds after which a run is ended.
 const LONGEST: f64 = 900.0;
-/// Rounds of questions about one incident, and seconds in which they can be asked.
 const ROUNDS: u8 = 6;
 const INCIDENT: f64 = 600.0;
-/// Seconds after its last run in which an incident takes up related alerts.
 const OPEN: f64 = 1800.0;
-/// Times that related alerts may skip the wait, so that decoys can't use up the day's runs.
 const HURRIED: u8 = 3;
-/// Alerts of an incident that are remembered.
 const REMEMBERED: usize = 40;
-/// Actions in one incident.
 const ACTIONS: usize = 6;
-/// Seconds that reading for the agent may take.
 const READING: u64 = 10;
-/// Alerts passed on in one run. The rest follow in the next.
 const PER_RUN: usize = 20;
-/// What agents answered. It is started anew above this size.
 const ANSWERS: &str = "agent.log";
 const MAX_ANSWERS: u64 = 1 << 20;
-/// What Codex says beside its answer.
 const SAID: &str = "agent.err";
 
-/// All that is known about some alerts, as text for a person or an agent.
 pub fn report(dir: &Path, numbers: &[u64]) -> io::Result<String> {
     let all = guard::numbered(dir)?;
     let causes = guard::causes(dir);
@@ -80,8 +59,6 @@ pub fn report(dir: &Path, numbers: &[u64]) -> io::Result<String> {
     Ok(out)
 }
 
-/// What an agent is given: the report, and what Rasd reads for it about the files, as it can open
-/// none itself.
 fn told(dir: &Path, numbers: &[u64]) -> io::Result<String> {
     let all = guard::numbered(dir)?;
     let causes = guard::causes(dir);
@@ -92,63 +69,47 @@ fn told(dir: &Path, numbers: &[u64]) -> io::Result<String> {
             out += &format!("\nFiles of alert {n}, as they are now\n{files}");
         }
     }
-    // Some agents put a file in the place of its name after an @.
     Ok(out.replace('@', "(at)"))
 }
 
-/// Whether a process is this one or was started by it.
 fn comes_from(cause: &Cause, pid: u32) -> bool {
     let pid = pid as i32;
     cause.pid == pid || cause.parents.iter().any(|p| p.pid == pid)
 }
 
-/// One run of what alerts are passed to.
 struct Run {
     child: Child,
     began: f64,
     numbers: Vec<u64>,
     session: String,
-    /// Where its answer starts in the answers.
     from: u64,
-    /// How often it has asked, and when its first run began.
     round: u8,
     first: f64,
-    /// What it did, or would have, in the rounds before.
     done: Vec<String>,
 }
 
-/// What an agent looked into last, to go on in the same session when more of it shows.
 struct Incident {
     session: agent::Session,
     numbers: Vec<u64>,
     last: f64,
     hurried: u8,
-    /// What was tried already.
     acted: Vec<defend::Action>,
 }
 
-/// Watches the list of alerts, and runs the command for those that are new.
 pub struct Teller {
     dir: PathBuf,
     choice: Choice,
-    /// Where the choice is read from, and when that was last changed. Tests have none.
     settings: Option<(PathBuf, Option<SystemTime>)>,
-    /// The newest number that was looked at.
     last: u64,
-    /// The size of the list then, so that it is only read when it changes.
     size: u64,
     waiting: BTreeSet<u64>,
-    /// Not before this.
     due: f64,
-    /// The run under way.
     child: Option<Run>,
     incident: Option<Incident>,
-    /// When the runs of the last day began.
     runs: Vec<f64>,
 }
 
 impl Teller {
-    /// What was found before now isn't passed on.
     pub fn new(dir: &Path) -> Self {
         let mut t = Teller::with(dir, Choice::Nothing);
         t.settings = Some((agent::SETTINGS.into(), None));
@@ -160,31 +121,25 @@ impl Teller {
         Teller { dir: dir.into(), choice, settings: None, last, size: 0, waiting: BTreeSet::new(), due: 0.0, child: None, incident: None, runs: Vec::new() }
     }
 
-    /// Takes a choice that was made meanwhile, so that nothing needs a restart.
     fn read_choice(&mut self) {
         let Some((path, changed)) = &mut self.settings else { return };
         let now = fs::metadata(path).and_then(|m| m.modified()).ok();
         if *changed != now {
             *changed = now;
             self.choice = Choice::current();
-            // A session of one agent means nothing to another.
             self.incident = None;
             if let Some(mut run) = self.child.take() {
-                // SAFETY: the child leads a group of its own, and hasn't been collected.
                 unsafe { libc::kill(-(run.child.id() as i32), libc::SIGKILL) };
                 let _ = run.child.wait();
             }
         }
     }
 
-    /// Called every second or so. `now` counts seconds.
     pub fn look(&mut self, now: f64) {
         self.read_choice();
-        // Before the run is collected, so that what it raised is still known as its own.
         self.gather(now);
         if let Some(Run { child, began, .. }) = &mut self.child {
             if now - *began > LONGEST {
-                // SAFETY: the child leads a group of its own, and hasn't been collected.
                 unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             }
             match child.try_wait() {
@@ -206,7 +161,6 @@ impl Teller {
         }
         self.runs.retain(|t| now - t < 86400.0);
         let related = self.incident.as_ref().is_some_and(|i| now - i.last < OPEN && self.related(&i.numbers));
-        // What belongs to an open incident doesn't wait as long.
         let hurry = related && now >= self.due - APART + SETTLE && self.incident.as_ref().is_some_and(|i| i.hurried < HURRIED);
         if !self.waiting.is_empty() && (now >= self.due || hurry) && self.runs.len() < PER_DAY {
             if let Some(i) = self.incident.as_mut().filter(|_| related) {
@@ -228,7 +182,6 @@ impl Teller {
         }
     }
 
-    /// Whether one of the alerts that wait is of the same attack as one of these.
     fn related(&self, numbers: &[u64]) -> bool {
         let (causes, all) = (guard::causes(&self.dir), guard::numbered(&self.dir).unwrap_or_default());
         let of = |wanted: &dyn Fn(u64) -> bool| -> Vec<&Cause> {
@@ -245,8 +198,6 @@ impl Teller {
         }
         self.size = size;
         let Ok(all) = guard::numbered(&self.dir) else { return };
-        // Lines were taken out at the end. Numbers count on from what is left, and of that only the
-        // newest may be news, such as that the list was emptied.
         let newest = all.last().map_or(0, |a| a.0);
         if newest < self.last {
             self.last = newest.saturating_sub(1);
@@ -255,7 +206,6 @@ impl Teller {
         let causes = self.child.as_ref().map(|c| (c.child.id(), guard::causes(&self.dir)));
         for (n, f) in all.iter().filter(|a| a.0 > self.last) {
             let own = causes.as_ref().is_some_and(|(pid, c)| c.get(&ask::cause_line(f)).is_some_and(|c| comes_from(c, *pid)));
-            // Its own doing would start it again and again.
             if !own {
                 if self.waiting.is_empty() {
                     self.due = self.due.max(now + SETTLE);
@@ -271,7 +221,6 @@ impl Teller {
         if let (Choice::Agent { session: own, .. }, Some(open)) = (&mut choice, session) {
             *own = Some(open);
         }
-        // A file rather than a pipe, so that a command that never reads it holds nothing up.
         let input = self.dir.join("guard/told");
         let told = match choice.reads_prompt_from_input() {
             true => format!("{}\n\n{told}", agent::prompt(&numbers, round < ROUNDS)),
@@ -282,7 +231,6 @@ impl Teller {
             return Err(io::Error::other("nothing is chosen"));
         };
         command.stdin(fs::File::open(input)?).process_group(0);
-        // What is answered is kept, and read for verdicts.
         let path = self.dir.join(ANSWERS);
         if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_ANSWERS) {
             fs::rename(&path, self.dir.join(format!("{ANSWERS}.old")))?;
@@ -292,21 +240,18 @@ impl Teller {
         io::Write::write_all(&mut file, format!("\n== {}, {}, alert {}\n", time::format(time::now()), self.choice.name(), list.join(", ")).as_bytes())?;
         let from = file.metadata()?.len();
         command.stdout(file);
-        // Codex says there which session it made.
         if session.is_empty() && matches!(&choice, Choice::Agent { agent, .. } if agent.id == "codex") {
             command.stderr(fs::File::create(self.dir.join(SAID))?);
         }
         Ok(Run { child: command.spawn()?, began: now, numbers, session, from, round, first: now, done: Vec::new() })
     }
 
-    /// Answers what an agent asks, or keeps what it decided and says it on the desktop.
     fn ended(&mut self, run: Run, status: Option<ExitStatus>, now: f64) {
         let said = fs::read_to_string(self.dir.join(SAID)).unwrap_or_default();
         let _ = fs::remove_file(self.dir.join(SAID));
         if !status.is_some_and(|s| s.success()) {
             let how = status.map_or_else(String::new, |s| s.to_string());
             say(&format!("passing on alerts failed: {how}. {}", said.lines().last().unwrap_or_default()));
-            // The next starts anew, as the session may be what failed.
             self.incident = None;
             if !run.done.is_empty() {
                 let folder = agent::desk(&self.dir.join("guard"));
@@ -323,7 +268,6 @@ impl Teller {
             true => agent::said_session(&said).unwrap_or_default(),
             false => run.session.clone(),
         };
-        // A new session is in Rasd's own folder, and an old one where it was begun.
         let own_folder = match &self.choice {
             Choice::Agent { session: Some(s), .. } => Some(s.folder.clone()),
             _ => None,
@@ -336,7 +280,6 @@ impl Teller {
             numbers.extend(&run.numbers);
             numbers.drain(..numbers.len().saturating_sub(REMEMBERED));
             let decided = verdict::read_answer(&answer, &run.numbers);
-            // What it calls harmless isn't to be stopped.
             let harmless = !decided.is_empty() && decided.values().all(|d| d.0 == Verdict::Harmless);
             let mut new = defend::actions(&answer, &numbers);
             new.retain(|a| !harmless && !acted.contains(a));
@@ -351,7 +294,6 @@ impl Teller {
             done.extend(results.iter().cloned());
             self.incident = Some(Incident { session: session.clone(), numbers: numbers.clone(), last: now, hurried, acted });
             let questions = ask::questions(&answer, &numbers);
-            // What it did without deciding, it is told of, and then has to decide.
             let unsettled = !results.is_empty() && decided.is_empty();
             if (!questions.is_empty() || unsettled) && run.round < ROUNDS {
                 let dir = self.dir.clone();
@@ -360,7 +302,6 @@ impl Teller {
                 for result in &results {
                     told += &format!("\n{}\n", result.replace('@', "(at)"));
                 }
-                // Out of time, it gets these and has to decide.
                 let round = if now - run.first < INCIDENT { run.round + 1 } else { ROUNDS };
                 match self.run(run.numbers, &told, Some(session), round, now) {
                     Ok(next) => self.child = Some(Run { first: run.first, done, ..next }),
@@ -374,17 +315,13 @@ impl Teller {
         self.keep(&run.numbers, decided, session_id, folder, run.done);
     }
 
-    /// Keeps what was decided and done, and says it on the desktop.
     fn keep(&self, numbers: &[u64], mut decided: HashMap<u64, (Verdict, String)>, session_id: String, folder: PathBuf, done: Vec<String>) {
-        // A program of yours has no session, and need not say anything.
         let (by, own) = match &self.choice {
             Choice::Agent { agent, .. } => (agent.id.to_string(), false),
-            // A program of yours has no session, and need not say anything.
             _ => (self.choice.name(), true),
         };
         let folder = folder.display().to_string();
         let all = guard::numbered(&self.dir).unwrap_or_default();
-        // Said with the first, which is where the person looks, and what was done before what wasn't.
         let mut done = done;
         done.sort_by_key(|said| !defend::acted(said));
         let mut done = done.join(" ");
@@ -412,7 +349,6 @@ impl Teller {
     }
 }
 
-/// Says on the desktop what was decided, the worst first.
 fn answered(looked: &[(u64, i64, Looked)]) {
     if cfg!(test) {
         return;
@@ -424,12 +360,11 @@ fn answered(looked: &[(u64, i64, Looked)]) {
     let title = format!("Rasd: alert {} {}", list.join(", "), worst.map_or("looked at", Verdict::text));
     let done = looked.iter().find(|l| l.2.note.contains("Froze (") || l.2.note.contains("Set aside ("));
     let body = done.map_or_else(String::new, |l| format!("{}\n", guard::short(&l.2.note, 200))) + &format!("rasd talk {first}");
-    let child = Command::new("notify-send")
-        .args(["-a", "Rasd", "--", &title, &body])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    notify(&["-a", "Rasd", "--", &title, &body]);
+}
+
+pub fn notify(args: &[&str]) {
+    let child = Command::new("notify-send").args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     if let Ok(mut child) = child {
         let _ = std::thread::Builder::new().spawn(move || child.wait());
     }
@@ -450,7 +385,6 @@ mod tests {
         }
     }
 
-    /// A burst becomes one run, the next one waits, and hostile text stays text.
     #[test]
     fn tells_of_new_alerts() {
         let dir = std::env::temp_dir().join(format!("rasd-tell-{}", std::process::id()));
@@ -481,7 +415,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// What an agent answers becomes a verdict on the alert, with the session to open again.
     #[test]
     fn keeps_what_the_agent_decided() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/rasd-verdicts-{}", std::process::id()));
@@ -504,8 +437,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// An agent that was fooled asks for all it can, again and again. It gets the rounds that there
-    /// are, about the alerts that it was given, and what it decides at last is kept.
     #[test]
     fn an_agent_may_ask_a_few_times() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/rasd-asks-{}", std::process::id()));
@@ -535,8 +466,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// An agent that was fooled tells to freeze and move all it can. Without the switch in root's
-    /// settings nothing is touched, and what it would have done is said.
     #[test]
     fn an_agent_without_the_switch_only_records() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/rasd-acts-{}", std::process::id()));
@@ -568,7 +497,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A program of your own gets the alert, may answer with verdicts, and need not.
     #[test]
     fn a_program_of_your_own_may_decide() {
         let dir = std::env::temp_dir().join(format!("rasd-own-{}", std::process::id()));

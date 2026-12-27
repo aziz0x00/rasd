@@ -1,20 +1,14 @@
-//! What was saved about the process behind an alert, and where to go from there once it ended.
-
 use super::alerts::Alert;
 use super::{Act, Open, Ui, View, pages, when};
 use crate::guard::Cause;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
-/// A line of the page.
 pub struct Lead {
-    /// What it is, or how it hangs in the family.
     pub label: String,
     pub text: String,
-    /// Why nothing opens, or what is special about it.
     pub note: &'static str,
     pub go: Option<Go>,
-    /// Whether it is one of the family, and not one of the ways on.
     pub kin: bool,
 }
 
@@ -27,19 +21,16 @@ pub enum Go {
 }
 
 impl Ui {
-    /// The alert whose cause is open.
     pub fn alert_open(&self) -> Option<(&Alert, &Cause)> {
         let Some(Open::Cause(key)) = self.open.last() else { return None };
         let alert = self.alerts.all.iter().find(|a| a.key() == key)?;
         Some((alert, alert.cause.as_ref()?))
     }
 
-    /// Whether this very process is still there.
     fn there(&self, boot: &str, pid: i32, start: Option<u64>) -> bool {
         boot == crate::guard::boot() && start.is_some() && self.live.find(pid).map(|p| p.0) == start
     }
 
-    /// The family of the process from the top, and then the ways on.
     pub fn find_leads(&self) -> Vec<Lead> {
         let Some((alert, cause)) = self.alert_open() else { return Vec::new() };
         let mut out = Vec::new();
@@ -70,7 +61,6 @@ impl Ui {
         out
     }
 
-    /// The line that something was opened from, or else the first way on.
     pub fn lead_to(&self, open: Option<&Open>) -> usize {
         let from = |l: &Lead| match (&l.go, open) {
             (Some(Go::Process(a)), Some(Open::Process(b, ..))) => a == b,
@@ -81,8 +71,6 @@ impl Ui {
         self.leads.iter().position(from).or(self.leads.iter().position(|l| !l.kin)).unwrap_or(0)
     }
 
-    /// Goes to the process behind an alert, or to what was saved about it once it ended. Returns
-    /// whether the process is known.
     pub fn trace_cause(&mut self, alert: &Alert) -> bool {
         let Some(cause) = &alert.cause else { return false };
         if self.there(&cause.boot, cause.pid, Some(cause.start)) {
@@ -110,7 +98,6 @@ impl Ui {
         }
     }
 
-    /// Goes to the hour of an alert in the history, with the app that was behind it.
     pub fn show_moment(&mut self, alert: &Alert) {
         let cleared = self.cleared;
         self.show(View::History as usize);
@@ -118,7 +105,6 @@ impl Ui {
         self.origin = Some((alert.ts, alert.name.clone(), cleared));
         self.prepare();
         let cause = alert.cause.as_ref();
-        // What ends within a second counts as a part of what started it.
         let names = [cause.and_then(|c| c.app.as_deref()), Some(&*alert.name), alert.fact("Started by")];
         let parents = cause.into_iter().flat_map(|c| &c.parents).map(|p| &*p.name);
         let place = |name: &str| self.list.iter().position(|a| &*a.0 == name || pages::split_name(&a.0).0 == name);

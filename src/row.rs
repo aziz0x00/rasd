@@ -1,46 +1,31 @@
-//! One stretch of time, from a second to an hour, and how stretches combine into longer ones.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// How a column combines when rows are merged.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Merge {
-    /// Averaged over the time covered.
     Mean,
     Max,
     Sum,
 }
 use Merge::*;
 
-// The column order is part of the file format: only ever add at the end.
-
-/// Processor time in 1/10000 of one thread, so 10000 is one thread fully busy.
 pub const CPU: usize = 0;
 pub const CPU_PEAK: usize = 1;
-/// KiB.
 pub const MEM: usize = 2;
 pub const MEM_PEAK: usize = 3;
-/// Bytes over the whole row.
 pub const READ: usize = 4;
 pub const WRITE: usize = 5;
-/// Bytes over the whole row. An app's leave out packet headers, and traffic that stays on this
-/// computer.
 pub const NET_RX: usize = 6;
 pub const NET_TX: usize = 7;
 pub const APP_COLS: usize = 8;
 const APP_MERGE: [Merge; APP_COLS] = [Mean, Max, Mean, Max, Sum, Sum, Sum, Sum];
 
-// The first eight system columns are the same as an app's.
-/// Bytes per second in the busiest second.
 pub const NET_RX_PEAK: usize = 8;
 pub const NET_TX_PEAK: usize = 9;
 pub const SWAP: usize = 10;
-/// Processor time that no app could be given, such as programs too short to be seen.
 pub const CPU_UNKNOWN: usize = 11;
 pub const CPUS: usize = 12;
 pub const MEM_TOTAL: usize = 13;
-/// Seconds in which network use was counted per app. Without it, zero would look like no use.
 pub const NET_SECS: usize = 14;
 pub const SYS_COLS: usize = 15;
 const SYS_MERGE: [Merge; SYS_COLS] =
@@ -50,20 +35,15 @@ pub type App = Arc<str>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
-    /// Unix time at which the row starts.
     pub ts: i64,
-    /// How many seconds were really recorded. Less than the row's length means there is a gap.
     pub secs: u32,
     pub sys: [u64; SYS_COLS],
-    /// When the busiest second was, and the app using the most processor time in it.
     pub peak_ts: i64,
     pub peak_app: Option<App>,
     pub apps: Vec<(App, [u64; APP_COLS])>,
 }
 
 impl Row {
-    /// Keeps the `n` most relevant apps. Two fifths of the places go to processor use, and one
-    /// each to memory, disk and network, so a quiet app that holds a lot of memory isn't lost.
     pub fn keep_top(&mut self, n: usize) {
         if self.apps.len() > n {
             let mut keep = vec![false; self.apps.len()];
@@ -75,7 +55,6 @@ impl Row {
                 _ => c[CPU_PEAK],
             };
             let mut order: Vec<usize> = (0..self.apps.len()).collect();
-            // Places left over by one measure go to the next, and finally to the highest peaks.
             let mut places = 0;
             for (by, share) in [(0, n * 2 / 5), (1, n / 5), (2, n / 5), (3, n / 5), (4, n)] {
                 places = (places + share).min(n);
@@ -95,7 +74,6 @@ impl Row {
     }
 }
 
-/// Merges rows into one longer row.
 #[derive(Default)]
 pub struct Rollup {
     secs: u64,
@@ -113,7 +91,6 @@ impl Rollup {
         self.secs += row.secs as u64;
         merge(&mut self.sys, &row.sys, &SYS_MERGE, row.secs);
         for (app, cols) in &row.apps {
-            // Looked up first, because an entry would copy the name every time.
             match self.apps.get_mut(app) {
                 Some(acc) => merge(acc, cols, &APP_MERGE, row.secs),
                 None => {
@@ -128,7 +105,6 @@ impl Rollup {
         }
     }
 
-    /// Returns the merged row and starts over.
     pub fn take(&mut self, ts: i64) -> Option<Row> {
         let done = std::mem::take(self);
         let (_, peak_ts, peak_app) = done.peak?;
@@ -187,7 +163,6 @@ mod tests {
         assert_eq!(out.sys[READ], 200);
         assert_eq!((out.peak_ts, out.peak_app.as_deref()), (0, Some("a")));
         let b = &out.apps.iter().find(|a| &*a.0 == "b").unwrap().1;
-        // Present for three of the four seconds.
         assert_eq!(b, &[300, 400, 60, 80, 0, 7, 0, 3]);
         assert!(r.take(0).is_none());
     }

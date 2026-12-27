@@ -1,5 +1,3 @@
-//! What can get into this computer, and who it talks to.
-
 use super::*;
 use crate::row::NET_SECS;
 use crate::ui::LINKS;
@@ -8,7 +6,6 @@ use crate::ways::network::Lock;
 use crate::ways::firewall::Access;
 use crate::ways::ports::Reach;
 
-/// Windows from this width on have the devices on the right.
 const SIDE: i32 = 92;
 
 pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
@@ -29,7 +26,6 @@ pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
         side(c, Area { y: a.end - tall, ..a }, &lines);
         a.end -= tall + 1;
     }
-    // Both lists get their half, and what the other one doesn't need.
     let (open, talks) = (ways.ports.len().max(1) as i32 + 2, ui.all_links.len().max(1) as i32 + 1);
     let room = a.tall() - 1;
     let first = open.min((room - talks).max((room + 1) / 2));
@@ -37,7 +33,6 @@ pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
     traffic(ui, c, a.down(first + 1));
 }
 
-/// The open ports, with those that others can reach first.
 fn list(ui: &Ui, c: &mut Canvas, a: Area, ways: &Ways) {
     let t = ui.theme;
     let count = |reach| ways.ports.iter().filter(|p| p.reach == reach).count();
@@ -92,7 +87,6 @@ fn list(ui: &Ui, c: &mut Canvas, a: Area, ways: &Ways) {
     edges(c, a, rows.len(), from, at);
 }
 
-/// Who the apps talked to today.
 fn traffic(ui: &Ui, c: &mut Canvas, a: Area) {
     let t = ui.theme;
     if a.tall() < 2 {
@@ -113,7 +107,6 @@ fn traffic(ui: &Ui, c: &mut Canvas, a: Area) {
     }
     let sent = a.x + a.w;
     let app = (a.w / 5).clamp(12, 24);
-    // The kind of connection is the first to go without room.
     let kind = if a.w >= 72 { 12 } else { 0 };
     process::links(ui, c, a.down(1), |c, l, y, on| {
         let (address, what) = process::parts(&l.peer);
@@ -127,7 +120,6 @@ fn traffic(ui: &Ui, c: &mut Canvas, a: Area) {
     });
 }
 
-/// A heading, or a name with what is known about it.
 enum Line {
     Head(&'static str),
     Row(String, String, Rgb),

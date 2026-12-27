@@ -1,27 +1,19 @@
-//! Tells the parts of a command apart, so that it is easy to read.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
     Plain,
-    /// The folder of a program, and its name.
     Folder,
     Program,
     Flag,
     Path,
     Url,
     Quoted,
-    /// What connects commands, or sends output elsewhere.
     Joint,
 }
 
 const SHELLS: [&str; 8] = ["sh", "bash", "zsh", "dash", "fish", "ksh", "ash", "su"];
-/// These run the command that follows them.
 const RUNNERS: [&str; 8] = ["sudo", "doas", "env", "exec", "nohup", "setsid", "xargs", "command"];
 const WORDS: [&str; 13] = ["if", "then", "else", "elif", "fi", "do", "done", "while", "until", "esac", "!", "{", "}"];
 
-/// The part that each character belongs to. In a `script`, signs such as `|` have a meaning, which
-/// they don't have between the arguments of a running process. Those start with its program unless
-/// that is left out.
 pub fn parts(text: &str, script: bool, program: bool) -> Vec<Part> {
     let all: Vec<char> = text.chars().collect();
     let mut out = vec![Part::Plain; all.len()];
@@ -51,7 +43,6 @@ pub fn parts(text: &str, script: bool, program: bool) -> Vec<Part> {
                 if let Some(at) = equals {
                     out[at + 1..end].fill(kind(&all[at + 1..end]));
                 }
-                // What a shell is told to run is a command again.
                 if shell && !word.starts_with("--") && word.ends_with('c') {
                     (script, program, shell) = (true, true, false);
                 }
@@ -61,7 +52,6 @@ pub fn parts(text: &str, script: bool, program: bool) -> Vec<Part> {
                 out[i..end].fill(Part::Joint);
             } else if program {
                 let name = all[i..end].iter().rposition(|c| *c == '/').map_or(i, |at| i + at + 1);
-                // A folder on its own isn't a program.
                 let name = if name == end { i } else { name };
                 out[i..name].fill(Part::Folder);
                 out[name..end].fill(Part::Program);
@@ -77,7 +67,6 @@ pub fn parts(text: &str, script: bool, program: bool) -> Vec<Part> {
     out
 }
 
-/// Where a quoted text ends that starts at `from`. Without an end, it is only an apostrophe.
 fn quote_end(all: &[char], from: usize) -> Option<usize> {
     let quote = Some(all[from]).filter(|c| matches!(c, '\'' | '"'))?;
     if from > 0 && all[from - 1].is_alphanumeric() {
@@ -99,7 +88,6 @@ fn kind(word: &[char]) -> Part {
 mod tests {
     use super::*;
 
-    /// One letter for each character.
     fn show(text: &str, script: bool, program: bool) -> String {
         let letter = |p: Part| match p {
             Part::Plain => '.',
@@ -120,7 +108,6 @@ mod tests {
             ("/usr/bin/node --dir=/tmp -v a.js", false, true, "dddddddddPPPP.fffff.pppp.ff....."),
             ("sh -c curl -s https://a.b | sudo sh", false, true, "PP.ff.PPPP.ff.uuuuuuuuuuu.|.PPPP.PP"),
             ("A=/b x 'y z' >/dev/null && ./run", true, true, "..pp.P.qqqqq.|ppppppppp.||.ddPPP"),
-            // Between arguments, signs are only text. Neither is an apostrophe a quote.
             ("a | b & it's", false, false, "............"),
             ("-c x", false, false, "ff.."),
             ("if true; then ls; fi", true, true, "||.PPPP|.||||.PP|.||"),

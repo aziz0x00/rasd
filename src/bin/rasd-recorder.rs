@@ -1,6 +1,3 @@
-//! The background half of Rasd: looks at the system once a second, keeps the history, and runs
-//! the guard.
-
 use rasd::disks;
 use rasd::memory;
 use rasd::guard::{self, Roots};
@@ -25,21 +22,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("Records system use until stopped. Set RASD_DIR to choose where.");
         return Ok(());
     }
-    // Or another program of the same user could read its memory, or change what it does.
-    // SAFETY: only sets a flag of this process.
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) };
-    // Where systemd wants to hear that it is still running.
     let watchdog = std::env::var_os("NOTIFY_SOCKET").and_then(|at| Some((UnixDatagram::unbound().ok()?, at)));
     let handler = stop as extern "C" fn(libc::c_int);
-    // SAFETY: the handler only stores to an atomic, and `action` is fully initialized.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = handler as libc::sighandler_t;
         libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
         libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
-        // Sent when the terminal closes, where nothing else runs the recorder.
         libc::sigaction(libc::SIGHUP, &action, std::ptr::null_mut());
-        // Let the kernel group this wake-up with others, which saves battery.
         libc::prctl(libc::PR_SET_TIMERSLACK, 50_000_000 as libc::c_ulong);
     }
 
@@ -48,8 +39,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut recorder = loop {
         match Recorder::open(Store::open(&dir), time::now()) {
             Ok(recorder) => break recorder,
-            // As a system service it waits, and says so: whoever holds the history keeps the
-            // guard from running.
             Err(e) if watchdog.is_some() && !STOP.load(Ordering::Relaxed) => {
                 if let Some((socket, at)) = &watchdog {
                     let _ = socket.send_to(b"WATCHDOG=1", at);
@@ -65,9 +54,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     };
     let mut sampler = Sampler::new()?;
-    // Before the guard, so that nothing it finds counts as told already.
     let mut teller = Teller::new(&dir);
-    // The history matters even where the guard can't run.
     let guard = match Roots::of_user().ok_or("no home directory".to_string()).and_then(|roots| {
         guard::start(&dir, roots, &STOP).map_err(|e| e.to_string())
     }) {
@@ -84,21 +71,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     while !STOP.load(Ordering::Relaxed) {
         let wait = next - time::awake();
         if wait > 0.0 {
-            // std's sleep resumes after a signal, so wait in a call that doesn't.
             let ms = (wait * 1000.0) as libc::c_int + 1;
-            // SAFETY: no descriptors are passed.
             unsafe { libc::poll(std::ptr::null_mut(), 0, ms) };
             continue;
         }
         next = time::awake() + time::to_next_second();
-        // A guard that hangs is as good as none, so it counts for the watchdog too.
         if let Some((socket, at)) = &watchdog
             && guard::beating()
         {
             let _ = socket.send_to(b"WATCHDOG=1", at);
         }
-        // A failed look is made up for by the next one, and rows that can't be written wait in
-        // memory. Say so once per problem.
         let now = time::now();
         let mut result = sampler.sample(now).and_then(|row| recorder.push(row));
         result = result.and(recorder.answer());

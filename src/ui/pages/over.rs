@@ -1,6 +1,3 @@
-//! What opens over a page: the keys, the box that goes anywhere, the settings, and the question
-//! before a process is ended.
-
 use super::*;
 use crate::ui::config;
 use crate::ui::tasks::SIGNALS;
@@ -40,10 +37,8 @@ const KEYS: [(&str, &[(&str, &str)]); 7] = [
     ("Process", &[("tab", "tree, or the rest"), ("h l", "switch the rest")]),
     ("Alerts", &[("x", "clear"), ("X", "clear all"), ("c", "let a paused one go on"), ("E", "end a paused one")]),
 ];
-/// How many of them go into the first of two columns.
 const FIRST: usize = 3;
 
-/// Breaks text into lines of at most `w` columns, between words where that is possible.
 pub fn wrap(text: &str, w: i32) -> Vec<String> {
     let w = w.max(2);
     let mut lines = vec![String::new()];
@@ -69,7 +64,6 @@ pub fn wrap(text: &str, w: i32) -> Vec<String> {
     lines
 }
 
-/// Opens a box in the middle, and returns what is inside its border.
 fn window(c: &mut Canvas, w: i32, h: i32) -> Area {
     let (w, h) = (w.min(c.w - 4), h.min(c.h - 2));
     let (x, y) = ((c.w - w) / 2, (c.h - h) / 2);
@@ -79,19 +73,16 @@ fn window(c: &mut Canvas, w: i32, h: i32) -> Area {
     Area { x: x + 3, y: y + 1, w: w - 6, end: y + h - 1 }
 }
 
-/// Whether the help fits in two columns, and its height.
 fn help_size((w, _): (i32, i32)) -> (bool, i32) {
     let two = w >= 76;
     let rows = |some: &[(&str, &[(&str, &str)])]| some.iter().map(|k| k.1.len() as i32 + 2).sum::<i32>() - 1;
     (two, if two { rows(&KEYS[..FIRST]).max(rows(&KEYS[FIRST..])) } else { rows(&KEYS) })
 }
 
-/// How many lines of the help don't fit, and can be scrolled to.
 pub fn help_hidden(size: (i32, i32)) -> usize {
     (help_size(size).1 - (size.1 - 2 - 4)).max(0) as usize
 }
 
-/// Which processes a box is about. The names of several get a line of their own.
 fn about(ui: &Ui, c: &mut Canvas, a: Area) {
     let t = c.t;
     if let [(pid, _, name)] = &ui.targets[..] {
@@ -111,7 +102,6 @@ fn about(ui: &Ui, c: &mut Canvas, a: Area) {
     c.put(a.x, a.y + 1, &cut(&names.join(", "), a.w), t.name);
 }
 
-/// A row in a box that something can be chosen from.
 fn choice(ui: &Ui, c: &mut Canvas, a: Area, i: usize, name: &str) {
     let (t, y) = (c.t, a.y + 2 + i as i32);
     if i == ui.pick {
@@ -126,7 +116,6 @@ pub fn draw(ui: &Ui, c: &mut Canvas) {
     let t = ui.theme;
     match ui.mode {
         Mode::Page | Mode::Filter => return,
-        // Settings change the page behind them, so it stays visible.
         Mode::Settings => {}
         _ => c.fade(),
     }
@@ -191,7 +180,6 @@ pub fn draw(ui: &Ui, c: &mut Canvas) {
                 let row = Area { y: a.y - from as i32, ..a };
                 let y = row.y + 2 + i as i32;
                 choice(ui, c, row, i, &format!("{number:>2}  {name}"));
-                // A program can't clean up after these, as it never hears of them.
                 let uncatchable = matches!(*number, libc::SIGKILL | libc::SIGSTOP);
                 if uncatchable {
                     c.bold(a.x + 4, y, name, t.warn);
@@ -209,7 +197,6 @@ pub fn draw(ui: &Ui, c: &mut Canvas) {
             let nice = NICE.start + ui.pick as i32;
             let now: Vec<i32> = ui.nices().collect();
             let (least, most) = (now.iter().copied().min().unwrap_or(0), now.iter().copied().max().unwrap_or(0));
-            // A lower value is a higher priority, so it is up.
             let (x, y) = (a.x + a.w / 2 - 4, a.y + 4);
             for (y, arrow, what, key, end) in [(y - 1, "▲", "higher", Key::Up, NICE.start), (y + 1, "▼", "lower", Key::Down, NICE.end - 1)] {
                 let (color, dim) = if nice == end { (t.faint, t.faint) } else { (t.res[0], t.dim) };

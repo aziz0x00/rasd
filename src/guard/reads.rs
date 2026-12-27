@@ -1,5 +1,3 @@
-//! Judges who read a file with keys or passwords, and follows what a program does after that.
-
 use crate::kernel::ring::Ring;
 use super::Guard;
 use super::built::{Builds, Family};
@@ -19,33 +17,25 @@ use std::path::{Path, PathBuf};
 
 pub const CHECK: &str = "Secrets";
 
-/// Seconds of watching during which the programs that read keys are only remembered.
 const LEARNING: i64 = 8 * 3600;
 const NOTE_EVERY: i64 = 600;
-/// Seconds until the bait files are looked for again.
 const BAITS_EVERY: f64 = 60.0;
-/// Terminals, shells' parents and the like. What is started from them is a program of its own.
 const APART: &[&str] = &[
     "systemd", "init", "login", "ghostty", ".ghostty-wrappe", "kitty", "alacritty", "foot", "wezterm-gui", "konsole",
     "gnome-terminal-", "xterm", "ptyxis", "tmux: server", "screen", "zellij", "sshd", "sshd-session", "Hyprland",
     "gnome-shell", "plasmashell", "sway", "i3", "niri", "rofi", "wofi", "fuzzel", "walker", "uwsm",
 ];
 pub(super) const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "fish", "ksh", "nu"];
-/// They look around as a part of their work.
 const BUSY: &[&str] = &["pacman", "apt", "apt-get", "dpkg", "dnf", "zypper", "makepkg"];
 
-/// How many programs with somebody's own code in them are remembered.
 const LOADED: usize = 1024;
 
-/// Programs that started lately, as the kernel noted them.
 pub type Recent = VecDeque<(u64, Suspect)>;
 
 pub(super) fn noted(recent: &Recent, pid: i32) -> Option<&Suspect> {
     recent.iter().rev().find(|r| r.1.pid == pid).map(|r| &r.1)
 }
 
-/// A process and those above it, the closest first. `known` are parents that were noted while it
-/// ran, which is all there is once it has ended.
 pub(super) fn chain(pid: i32, known: &[i32], recent: &Recent) -> Vec<i32> {
     let mut all = vec![pid];
     all.extend(known.iter().copied().take_while(|p| *p > 1));
@@ -65,11 +55,9 @@ fn terminal(pid: i32) -> bool {
     stat.rsplit_once(')').and_then(|s| s.1.split_whitespace().nth(4)).is_some_and(|tty| tty != "0")
 }
 
-/// Whether this is a shell that somebody types into.
 pub(super) fn typed_into(pid: i32, name: &str) -> bool {
     let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     let mut args = line.split(|b| *b == 0).skip(1).filter(|a| !a.is_empty());
-    // What it does before anybody types, as editors have it for their terminals.
     const FIRST: [&[u8]; 4] = [b"--rcfile", b"--init-file", b"--init-command", b"-C"];
     let mut only_options = true;
     while let Some(a) = args.next() {
@@ -85,11 +73,9 @@ fn over_ssh(chain: &[i32]) -> bool {
     chain.iter().any(|p| programs::name(*p).starts_with("sshd"))
 }
 
-/// The process that stands for the program that a chain belongs to.
 pub(super) fn root_of(chain: &[i32], whole_login: bool) -> i32 {
     let apart = |(i, pid): (usize, &i32)| {
         let name = programs::name(*pid);
-        // Who comes in over SSH and looks around is one, with all that they type.
         APART.contains(&name.as_str()) || typed_into(*pid, &name) && !(whole_login && over_ssh(&chain[i + 1..]))
     };
     let at = chain.iter().enumerate().position(apart);
@@ -99,13 +85,10 @@ pub(super) fn root_of(chain: &[i32], whole_login: bool) -> i32 {
     }
 }
 
-/// Whether a package manager is among these.
 fn is_packaging(chain: &[i32]) -> bool {
     chain.iter().any(|p| BUSY.contains(&programs::name(*p).as_str()))
 }
 
-/// The program that opened a file. A process can start another one right after, to pass as that,
-/// so only the file that the kernel saw it run counts.
 pub(super) fn opener(o: &Open, recent: &Recent) -> Option<String> {
     let is_it = |s: &Suspect| s.file == Some(o.exe);
     let exact = recent.iter().rev().find(|r| (r.1.pid, r.0) == (o.pid, o.start) && is_it(&r.1));
@@ -116,23 +99,17 @@ pub(super) fn opener(o: &Open, recent: &Recent) -> Option<String> {
     if programs::is_same(o.pid, o.start) && runs_it(o.pid) {
         return programs::exe(o.pid).map(|path| script_or(path, o, recent));
     }
-    // A copy that a program made of itself, and that has ended, is that program.
     let above = || o.parents.iter().copied().take_while(|p| *p > 1);
     let copied = above().find(|p| runs_it(*p)).and_then(programs::exe);
     let copied = copied.or_else(|| above().find_map(|p| noted(recent, p).filter(|s| is_it(s))?.path.clone()));
-    // Or the same program was started by somebody else lately.
     let other = || recent.iter().rev().filter(|r| is_it(&r.1)).find_map(|r| r.1.path.clone().filter(|p| Id::of(Path::new(p)) == Some(o.exe)));
     copied.or_else(other).or_else(|| (!o.comm.is_empty()).then(|| format!("…/{}", o.comm)))
 }
 
-/// The script that a program runs, if it is one that runs scripts. Unless it is certain, it is not
-/// believed to be one that comes from a package. But a script of a package that went on as another
-/// of the same is.
 fn script_or(path: String, o: &Open, recent: &Recent) -> String {
     if !connect::runs_scripts(&path) {
         return path;
     }
-    // As the kernel noted it, which the process can't change.
     let given = recent.iter().rev().find(|r| (r.1.pid, r.0) == (o.pid, o.start)).and_then(|r| r.1.script.clone());
     let Some((script, sure)) = given.or_else(|| Some((connect::script_of(o.pid)?, false))) else { return path };
     let same = |r: &(u64, Suspect)| {
@@ -143,7 +120,6 @@ fn script_or(path: String, o: &Open, recent: &Recent) -> String {
     if sure || !is_packaged(&script) || recent.iter().any(same) { script } else { path }
 }
 
-/// What a process is: its program, or the script that it runs.
 fn identity(pid: i32, recent: &Recent) -> Option<String> {
     let path = noted(recent, pid).and_then(|s| s.path.clone()).or_else(|| programs::exe(pid))?;
     let runs_others = connect::runs_scripts(&path);
@@ -157,12 +133,19 @@ pub struct Reads {
     home: PathBuf,
     baits: HashSet<u64>,
     baits_due: f64,
-    /// What was opened, and is to be judged.
     new: Option<Vec<Open>>,
-    /// Programs of root's that loaded somebody's own code.
     loaded: VecDeque<Open>,
-    /// Seconds watched since that was last written down.
+    copied: Vec<Copied>,
+    others: VecDeque<(i32, u64)>,
     watched: i64,
+}
+
+struct Copied {
+    since: f64,
+    pid: i32,
+    key: String,
+    text: String,
+    by: Suspect,
 }
 
 impl Reads {
@@ -176,18 +159,16 @@ impl Reads {
             baits_due: 0.0,
             new: None,
             loaded: VecDeque::new(),
+            copied: Vec::new(),
+            others: VecDeque::new(),
             watched: 0,
         }
     }
 
-    /// Reads what was opened. Meant to be called before what started is read, so that whoever opened
-    /// something is known when it is judged.
     pub fn take(&mut self) {
         self.new = self.opens.read();
     }
 
-    /// Judges what was opened before the last `take`. `space` is the group of processes that the guard
-    /// sees, and `passed` the seconds since the last call.
     pub fn look(&mut self, g: &mut Guard, space: Option<u64>, recent: &Recent, builds: &Builds, passed: i64) {
         if time::awake() >= self.baits_due {
             self.baits = bait::inodes(&self.home);
@@ -203,7 +184,6 @@ impl Reads {
             g.log.memory.set("state", "reading", &(before + self.watched).to_string());
             self.watched = 0;
         }
-        // SAFETY: this can't fail.
         let user = unsafe { libc::getuid() };
         for o in all {
             if o.load {
@@ -211,13 +191,12 @@ impl Reads {
                 self.loaded.drain(..self.loaded.len().saturating_sub(LOADED));
                 continue;
             }
-            // A container's files are its own. But one can be made without root that sees the
-            // real ones.
             let here = space.is_none_or(|own| own == o.space) || !is_container(o.root);
             if here || o.uid == user && self.is_at_home(&o) {
                 self.judge(g, &o, recent, builds, learning);
             }
         }
+        self.settle(g, 2.0);
         let mut text = "keys and passwords read by programs that don't usually".to_string();
         if !self.baits.is_empty() {
             text += "; bait files in place";
@@ -231,7 +210,14 @@ impl Reads {
         g.log.status(CHECK, text);
     }
 
-    /// Whether what was opened is the file of that name in the home folder.
+    pub fn settle(&mut self, g: &mut Guard, after: f64) {
+        let (done, rest) = std::mem::take(&mut self.copied).into_iter().partition(|c| time::awake() - c.since >= after);
+        self.copied = rest;
+        for c in done {
+            g.blaming(c.by, |g| g.report(CHECK, &format!("copied {}", c.key), c.text));
+        }
+    }
+
     fn is_at_home(&self, o: &Open) -> bool {
         let mut at = PathBuf::from(&o.names[0]);
         o.names[1..].iter().any(|folder| {
@@ -240,10 +226,7 @@ impl Reads {
         })
     }
 
-    /// The code of somebody's own that is in the program that opened a file, if there is any.
     fn foreign(&self, o: &Open, kind: Option<Kind>) -> Option<String> {
-        // A copy of a process has what was loaded before. Browsers make theirs from one that loads
-        // what plays protected films, which lies in the user's profile.
         let above = |l: &Open| kind != Some(Kind::Browser) && o.parents.contains(&l.pid);
         let is_in = |l: &&Open| l.exe == o.exe && ((l.pid, l.start) == (o.pid, o.start) || above(l));
         self.loaded.iter().rev().find(is_in).map(|l| format!("{}/{}", l.names[1], l.names[0]))
@@ -252,6 +235,11 @@ impl Reads {
     fn judge(&mut self, g: &mut Guard, o: &Open, recent: &Recent, builds: &Builds, learning: bool) {
         let baited = self.baits.contains(&o.inode) && bait::is_place(&o.names[1], &o.names[0]);
         let kind = classify(&o.names);
+        if !baited {
+            self.copied.retain(|c| c.pid != o.pid && !o.parents.contains(&c.pid));
+            self.others.push_back((o.pid, o.start));
+            self.others.drain(..self.others.len().saturating_sub(LOADED));
+        }
         if kind.is_none() && !baited {
             return;
         }
@@ -266,7 +254,6 @@ impl Reads {
         }
         let file = format!("{}/{}", o.names[1], o.names[0]);
         let suspect = noted(recent, o.pid).cloned().unwrap_or_else(|| Suspect::of(o.pid));
-        // As noted when it started, as a script that ends at once leaves nobody to ask.
         let above = noted(recent, o.pid).and_then(|s| s.parent.clone()).or_else(|| parents.get(1).map(|p| (*p, programs::name(*p))));
         let family = Family::of(above, recent);
         let installer = family.stranger().map(String::from);
@@ -274,12 +261,13 @@ impl Reads {
         let started = installer.as_ref().map(|i| format!(", started by {i},")).unwrap_or_default();
 
         if baited {
-            // An agent that loads keys reads them all, and so does what copies or searches everything.
             let usual = secrets::reads_all(&path) || matches!(file_name(&path), "ssh-add" | "gnome-keyring-daemon");
             if !usual || foreign.is_some() {
                 let text = format!("{path}{started} read {file}, a fake key. If that wasn't you searching your files, stop it");
-                // Somebody's backup or search reads it too, so for those it takes a second sign.
                 if secrets::is_copier(&path) && installer.is_none() {
+                    if names_it(&suspect, &o.names[0]) && !self.others.contains(&(o.pid, o.start)) {
+                        self.copied.push(Copied { since: time::awake(), pid: o.pid, key: format!("bait {key}"), text: text.clone(), by: suspect });
+                    }
                     g.note(CHECK, &format!("bait {key}"), text);
                     self.join(g, &parents, &path, Kind::Ssh, &file, recent);
                 } else {
@@ -292,7 +280,6 @@ impl Reads {
             return;
         }
         let Some(kind) = kind else { return };
-        // Package managers, and what they run to build the boot image, read the password hashes.
         let packaging = || is_packaging(&parents);
         if secrets::is_usual(kind, &path, &o.comm) || kind == Kind::Hashes && packaging() {
             let Some(code) = foreign else { return };
@@ -305,7 +292,6 @@ impl Reads {
         }
         let disguised = is_elsewhere(&path) && !is_container(o.root);
         let odd = disguised || oddity(&path).is_some() && !suspect.built && !builds.is_own(&path, || Family::of(None, recent));
-        // Scripts of packages load `.env` files as anything else does.
         if odd || installer.is_some() && kind != Kind::Env {
             let why = if disguised { Some("only passes itself off as that") } else { oddity(&path) };
             let why = why.filter(|_| odd).map(|w| format!(", which {w},")).unwrap_or_default();
@@ -325,7 +311,6 @@ impl Reads {
         if g.log.memory.get("reads", &known).is_some() {
             return;
         }
-        // What runs any script says nothing by its own name.
         if learning && !secrets::GENERIC.contains(&file_name(&path)) && !connect::is_interpreter(&path) {
             g.log.memory.set("reads", &known, "before");
             return;
@@ -334,16 +319,13 @@ impl Reads {
         self.join(g, &parents, &path, kind, &file, recent);
     }
 
-    /// Adds a read to the story of the program that the reader belongs to.
     fn join(&mut self, g: &mut Guard, parents: &[i32], path: &str, kind: Kind, file: &str, recent: &Recent) {
-        // What is typed one command at a time isn't one program, over SSH neither.
         let root = root_of(parents, false);
         let name = identity(root, recent).unwrap_or_else(|| path.into());
         let tale = self.stories.read(root, &name, over_ssh(parents), kind, file, secrets::is_copier(path), time::awake());
         tell(g, root, tale);
     }
 
-    /// Notes that a program looked around, if it did.
     pub fn saw_start(&mut self, g: &mut Guard, pid: i32, parent: i32, path: &str, recent: &Recent) {
         if !story::is_looker(path) {
             return;
@@ -367,17 +349,14 @@ impl Reads {
         self.opens.ring()
     }
 
-    /// How many reads were overwritten before they could be looked at.
     pub fn missed(&self) -> u64 {
         self.opens.missed()
     }
 
-    /// Adds to the stories that logs or history were just emptied.
     pub fn saw_wiped(&mut self) {
         self.stories.wiped = Some(time::awake());
     }
 
-    /// Adds who talks to the internet to the stories.
     pub fn look_at_talkers(&mut self, g: &mut Guard, recent: &Recent) {
         let quiet = self.stories.quiet_ones();
         if quiet.is_empty() {
@@ -391,6 +370,12 @@ impl Reads {
             }
         }
     }
+}
+
+fn names_it(who: &Suspect, name: &str) -> bool {
+    let whole = fs::read(format!("/proc/{}/cmdline", who.pid)).unwrap_or_default();
+    let whole = String::from_utf8_lossy(&whole);
+    whole.split('\0').chain(who.args.iter().map(String::as_str)).any(|a| file_name(a) == name)
 }
 
 fn tell(g: &mut Guard, root: i32, tale: Option<Tale>) {

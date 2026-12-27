@@ -1,6 +1,4 @@
 #!/bin/sh
-# Installs what the other scripts use, and gets what they install or update later. This is the only
-# one that runs with the internet in reach.
 set -eu
 system=$1
 cloud-init status --wait >/dev/null 2>&1 || true
@@ -8,7 +6,6 @@ cloud-init status --wait >/dev/null 2>&1 || true
 case $system in
 arch)
     sudo pacman-key --init && sudo pacman-key --populate
-    # An older state first, so that there is something to update later.
     sudo pacman -Sy --noconfirm --needed archlinux-keyring
     sudo pacman -S --noconfirm --needed base-devel git python python-pip python-setuptools nodejs npm ruby go rust cronie at rsync restic podman zsh fish wireguard-tools linux-headers
     sudo pacman -Suw --noconfirm
@@ -41,7 +38,6 @@ esac
 
 if [ -d /run/systemd/system ]; then
     sudo systemctl enable cron crond cronie atd 2>/dev/null || true
-    # The user's own services run as long as they would on a desktop.
     sudo loginctl enable-linger "$(id -un)"
 fi
 sudo rm -rf guest

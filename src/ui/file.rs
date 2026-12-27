@@ -1,5 +1,3 @@
-//! A file or a folder that an alert is about, read without running or changing anything.
-
 use super::when;
 use crate::units::bytes;
 use std::fs;
@@ -8,17 +6,14 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// How much of a file is shown.
 const MOST: u64 = 256 << 10;
 const MOST_NAMES: usize = 5000;
 
 pub struct File {
     pub path: PathBuf,
     pub facts: Vec<(&'static str, String)>,
-    /// What the list below holds: `Content` or `Files`.
     pub title: &'static str,
     pub lines: Vec<String>,
-    /// Said in place of lines, when there are none.
     pub empty: &'static str,
     pub folder: bool,
     stamp: Option<SystemTime>,
@@ -44,7 +39,6 @@ impl File {
         file
     }
 
-    /// Whether it changed since it was read.
     pub fn is_old(&self) -> bool {
         self.stamp != stamp(&self.path)
     }
@@ -76,7 +70,6 @@ impl File {
             self.empty = if kind.is_socket() { "Socket" } else if kind.is_fifo() { "Pipe" } else { "Device" };
             return Ok(());
         }
-        // It may turn into a pipe in between, which must not hold everything up.
         let open = fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&self.path)?;
         let mut data = Vec::new();
         if open.metadata()?.is_file() {
@@ -93,7 +86,6 @@ impl File {
         Ok(())
     }
 
-    /// The first line that a command is on, whole or by its longest word.
     pub fn find(&self, command: &str) -> Option<usize> {
         let word = command.split_whitespace().max_by_key(|w| w.len())?;
         [command, word].iter().find_map(|text| self.lines.iter().position(|l| l.contains(text)))
@@ -104,7 +96,6 @@ pub fn user(id: u32) -> String {
     name("/etc/passwd", id)
 }
 
-/// The name of a user or a group, or its number.
 fn name(list: &str, id: u32) -> String {
     let id = id.to_string();
     let text = fs::read_to_string(list).unwrap_or_default();
@@ -116,7 +107,6 @@ fn name(list: &str, id: u32) -> String {
     found.unwrap_or(id)
 }
 
-/// As `ls -l` writes it.
 fn mode(mode: u32) -> String {
     let kind = match mode & libc::S_IFMT {
         libc::S_IFDIR => 'd',

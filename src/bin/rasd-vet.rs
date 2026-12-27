@@ -1,6 +1,3 @@
-//! Reads scripts that a download feeds to a shell, before the shell runs them. Needs root, and
-//! keeps running.
-
 use rasd::vet::{DIR, run};
 use std::path::Path;
 

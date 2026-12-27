@@ -1,13 +1,8 @@
-//! `rasd sources`: the ways in which other people's code gets onto this computer, how far Rasd
-//! looks at each, and the settings that would keep new code out until others have looked at it.
-
 use crate::guard::json::walk;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// What runs, or could, and how far Rasd follows it: the source, the checks that must be on (by
-/// the names that `rasd alerts` shows), what they catch, and what gets past.
 const SOURCES: [(&str, &[&str], &str, &str); 10] = [
     ("Language packages", &["Packages"], "build and install scripts that download, unpack hidden code or read keys; code that Python runs at each start", "harm in the package's ordinary code; found after the scripts could run"),
     ("AUR", &["Installs"], "new downloads, servers, sudo, ready-made programs and maintainers, before the build", "harm in what the package downloads"),
@@ -21,16 +16,12 @@ const SOURCES: [(&str, &[&str], &str, &str); 10] = [
     ("Firmware and drivers", &["Kernel modules", "Firmware"], "modules that no package installed; changed firmware versions", "firmware that lies about its version"),
 ];
 
-/// A package manager that can wait until a release has been out for some days.
 struct Wait {
     program: &'static str,
-    /// The first version that knows the setting. Older ones ignore it without a word.
     since: (u32, u32),
-    /// The version from which it is written in another way.
     until: (u32, u32),
     files: &'static [&'static str],
     key: &'static str,
-    /// What to write, with the section that it belongs to.
     lines: &'static [&'static str],
 }
 
@@ -46,7 +37,6 @@ const WAITS: &[Wait] = &[
     Wait { program: "cargo", since: (1, 100), until: LATER, files: &[".cargo/config.toml", ".cargo/config"], key: "global-min-publish-age", lines: &["[registry]", "global-min-publish-age = \"7 days\""] },
 ];
 
-/// The first two numbers of what `<program> --version` says.
 fn version(text: &str) -> Option<(u32, u32)> {
     let word = text.split_whitespace().find(|w| w.starts_with(|c: char| c.is_ascii_digit()) && w.contains('.'))?;
     let mut n = word.split('.').map(|p| p.parse().ok());
@@ -55,12 +45,10 @@ fn version(text: &str) -> Option<(u32, u32)> {
 
 fn installed(program: &str) -> Option<(u32, u32)> {
     let mut c = Command::new("timeout");
-    // In a folder without settings of a project.
     c.args(["5", program, "--version"]).current_dir("/").stdin(Stdio::null()).stderr(Stdio::null());
     version(&String::from_utf8_lossy(&c.output().ok().filter(|o| o.status.success())?.stdout))
 }
 
-/// Whether a line of the file sets this to something other than nothing.
 fn sets(file: &Path, key: &str) -> bool {
     let text = fs::read_to_string(file).unwrap_or_default();
     text.lines().filter_map(|l| l.split_once(['=', ':'])).any(|(k, v)| {
@@ -70,24 +58,20 @@ fn sets(file: &Path, key: &str) -> bool {
     })
 }
 
-/// The number that an editor's setting has, if it is there.
 fn number(file: &Path, key: &str) -> Option<f64> {
     let text = fs::read_to_string(file).ok()?;
     let line = text.lines().find(|l| l.trim_start().starts_with(&format!("\"{key}\"")))?;
     line.split_once(':')?.1.trim().trim_end_matches(',').trim().parse().ok()
 }
 
-/// Where a program looks for one of its files, which can be below another folder than `.config`.
 fn place(program: &str, file: &str, home: &Path, config: Option<&Path>) -> PathBuf {
     match (config, file.strip_prefix(".config/")) {
         (Some(c), Some(rest)) => c.join(rest),
-        // It doesn't look in the home folder then.
         (Some(c), None) if program == "bun" => c.join(file),
         _ => home.join(file),
     }
 }
 
-/// `config` is the folder for settings, if the user has set one. `checks` are the names and states of the guard's checks, or none while it doesn't run.
 pub fn show(out: &mut String, checks: &[(String, String)], home: &Path, config: Option<&Path>) {
     let on = |name: &str| checks.iter().any(|(c, s)| c == name && !s.starts_with("off"));
     *out += "Where other people's code comes from, and what Rasd sees of it\n";
@@ -121,7 +105,6 @@ pub fn show(out: &mut String, checks: &[(String, String)], home: &Path, config: 
         };
         *out += &format!("  {:<8}{state}\n", w.program);
     }
-    // An older VS Code ignores the setting.
     let old = ["/opt/visual-studio-code/resources/app", "/usr/lib/code", "/usr/share/code/resources/app"]
         .iter()
         .find_map(|d| {
@@ -198,7 +181,6 @@ mod tests {
 
     #[test]
     fn every_check_has_a_name_that_exists() {
-        // The names that the guard gives its checks, so that none here is forever off.
         let known = ["Installs", "Connections", "Startup", "Kernel modules", "Packages", "Projects", "AI tools", "Extensions", "Containers", "Firmware", "Piped scripts"];
         assert!(SOURCES.iter().flat_map(|s| s.1).all(|n| known.contains(n)));
     }

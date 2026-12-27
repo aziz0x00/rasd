@@ -1,8 +1,3 @@
-//! The process behind a finding, kept so that it can still be told once it has ended.
-//!
-//! This is only kept for findings, never for every process. What a process was started with isn't
-//! part of it, as that can hold passwords.
-
 use super::log::plain;
 use super::identity::{self, Id};
 use super::starts::Start;
@@ -14,33 +9,22 @@ use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// The file that causes are kept in, next to the findings.
 pub const FILE: &str = "causes";
-/// Seconds within which a process that is gone has just ended. What the kernel noted can be read
-/// much later, after a restart.
 const JUST: i64 = 15;
-/// Parents kept per process.
 const PARENTS: usize = 32;
 
-/// Which process is behind what is being looked at. The rest is only read if that leads to a
-/// finding.
 #[derive(Clone, Debug, Default)]
 pub struct Suspect {
     pub pid: i32,
-    /// In clock ticks after boot, if it is known. Another process can get the same id.
     pub start: Option<u64>,
     pub uid: Option<u32>,
     pub path: Option<String>,
-    /// The file that it ran when it was noted, as its path can be one that holds only for itself.
     pub file: Option<Id>,
-    /// The script that it was given to run, and whether it surely runs that one.
     pub script: Option<(String, bool)>,
+    pub args: [String; 2],
     pub parent: Option<(i32, String)>,
-    /// Those above the parent, the closest first, where they were noted while they ran.
     pub above: Vec<(i32, String)>,
-    /// Whether it was compiled here, by whoever started it.
     pub built: bool,
-    /// The program in an odd place that it is, or that started it.
     pub from: Option<String>,
 }
 
@@ -51,39 +35,31 @@ impl Suspect {
 
     pub fn noted(s: &Start, path: Option<String>) -> Self {
         let start = Some(s.start / (1_000_000_000 / ticks_per_second().max(1)));
-        Suspect { pid: s.pid, start, uid: Some(s.uid), path, file: Some(s.file), parent: Some((s.parent, s.parent_name.clone())), ..Default::default() }
+        Suspect { pid: s.pid, start, uid: Some(s.uid), path, file: Some(s.file), parent: Some((s.parent, s.parent_name.clone())), args: s.args.clone(), ..Default::default() }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parent {
     pub pid: i32,
-    /// Missing if it had ended before it could be read.
     pub start: Option<u64>,
     pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cause {
-    /// Which start of the computer it ran in, as ids and clock ticks begin anew with each.
     pub boot: String,
     pub pid: i32,
-    /// In clock ticks after boot.
     pub start: u64,
     pub name: String,
-    /// The program, or the script that it runs.
     pub path: Option<String>,
     pub uid: Option<u32>,
-    /// The app that it counts as in the history.
     pub app: Option<String>,
     pub started: i64,
-    /// Missing while it runs, and if it ended when nobody looked.
     pub ended: Option<i64>,
-    /// The closest one first.
     pub parents: Vec<Parent>,
 }
 
-/// Stands for this start of the computer.
 pub fn boot() -> &'static str {
     static BOOT: OnceLock<String> = OnceLock::new();
     BOOT.get_or_init(|| {
@@ -92,12 +68,10 @@ pub fn boot() -> &'static str {
     })
 }
 
-/// When the process with this id was made, in clock ticks after boot.
 fn made(pid: i32) -> Option<u64> {
     Some(Proc::open().ok()?.stat(pid, &mut None, &mut Vec::new())?.0.start)
 }
 
-/// Reads what the rules for apps need to know about a process, and when it was made.
 fn info(proc: &mut Proc, pid: i32) -> Option<(Info, u64)> {
     let mut comm = Vec::new();
     let stat = proc.stat(pid, &mut None, &mut comm)?.0;
@@ -113,7 +87,6 @@ fn info(proc: &mut Proc, pid: i32) -> Option<(Info, u64)> {
 }
 
 impl Cause {
-    /// Reads what there is to know about a process, or what is left of it.
     pub fn read(s: &Suspect) -> Option<Cause> {
         let mut proc = Proc::open().ok()?;
         let me = info(&mut proc, s.pid).filter(|(_, start)| s.start.is_none_or(|t| t.abs_diff(*start) <= 1));
@@ -121,12 +94,9 @@ impl Cause {
         let mut all = HashMap::new();
         let mut parents: Vec<Parent> = Vec::new();
         let noted = || s.parent.iter().chain(&s.above);
-        // Where the whole line was noted, it holds even after a parent has ended and another process
-        // has taken its children in.
         let line = s.parent.as_ref().filter(|_| !s.above.is_empty()).map(|p| p.0);
         let mut next = line.or(me.as_ref().map(|m| m.0.ppid)).or(s.parent.as_ref().map(|p| p.0)).unwrap_or(0);
         while next > 0 && parents.len() < PARENTS && !all.contains_key(&next) {
-            // A later process can have the id of a parent that ended.
             let Some((info, made)) = info(&mut proc, next).filter(|p| p.1 <= start) else {
                 let Some(at) = noted().position(|p| p.0 == next && !p.1.is_empty()) else { break };
                 parents.extend(noted().nth(at).map(|p| Parent { pid: next, start: None, name: p.1.clone() }));
@@ -136,7 +106,6 @@ impl Cause {
             parents.push(Parent { pid: next, start: Some(made), name: info.name.clone() });
             next = all.entry(next).or_insert(info).ppid;
         }
-        // What ends within a second counts as a part of what started it.
         let counts = if me.is_some() { s.pid } else { parents.first().map_or(0, |p| p.pid) };
         let file = |p: &String| p.trim_end_matches(" (deleted)").rsplit('/').next().unwrap_or(p).to_string();
         let name = me.as_ref().map(|m| m.0.name.clone()).or(s.path.as_ref().map(file)).unwrap_or_else(|| "?".into());
@@ -161,7 +130,6 @@ impl Cause {
         })
     }
 
-    /// Whether this very process still runs.
     pub fn runs(&self) -> bool {
         self.boot == boot() && made(self.pid) == Some(self.start)
     }
@@ -204,18 +172,15 @@ impl Cause {
         })
     }
 
-    /// One line of the file. `finding` is the line of the finding that this belongs to.
     pub fn line(&self, finding: &str) -> String {
         format!("cause\t{finding}\t{}\n", self.write())
     }
 
-    /// The line that tells when a process ended.
     pub fn end_line(&self, ts: i64) -> String {
         format!("end\t{}\t{}\t{}\t{ts}\n", self.boot, self.pid, self.start)
     }
 }
 
-/// Reads the causes back, by the line of their finding.
 pub fn causes(dir: &Path) -> HashMap<String, Cause> {
     let mut all = HashMap::new();
     let mut ends = HashMap::new();
@@ -223,7 +188,6 @@ pub fn causes(dir: &Path) -> HashMap<String, Cause> {
         let text = fs::read(dir.join("guard").join(name)).unwrap_or_default();
         for line in String::from_utf8_lossy(&text).lines() {
             if let Some(line) = line.strip_prefix("cause\t") {
-                // The finding is a time, a check and a text.
                 let Some((at, _)) = line.match_indices('\t').nth(2) else { continue };
                 if let Some(cause) = Cause::parse(&line[at + 1..]) {
                     all.insert(line[..at].to_string(), cause);
@@ -256,23 +220,19 @@ mod tests {
         assert!(!cause.runs());
         assert!(!cause.write().contains("3141"));
 
-        // It is gone, but the kernel noted it.
         let path = Some("/tmp/x/tool".to_string());
         let gone = Suspect { pid, start: Some(cause.start), uid: Some(7), path, parent: Some((me, "me".into())), ..Default::default() };
         let left = Cause::read(&gone).unwrap();
         assert_eq!((&*left.name, left.uid, left.parents[0].pid), ("tool", Some(7), me));
         assert!(left.ended.is_some() && left.app.is_some());
-        // A parent that has ended too doesn't hide what was above it.
         let (shell, above) = (Some((i32::MAX, "zsh".into())), vec![(me, "me".into())]);
         let further = Cause::read(&Suspect { parent: shell, above, ..gone.clone() }).unwrap();
         let names: Vec<(i32, &str)> = further.parents.iter().take(2).map(|p| (p.pid, &*p.name)).collect();
         assert_eq!((names[0], names[1].0), ((i32::MAX, "zsh"), me));
-        // Read long after, nobody can tell when it ended.
         let old = Cause::read(&Suspect { start: Some(1), ..gone }).unwrap();
         assert_eq!((old.ended, old.runs()), (None, false));
-        assert_eq!(Cause::parse(&left.write()), Some(left.clone()));
+        assert_eq!(Cause::parse(&left.write()), Some(left));
 
-        // One that got the id later isn't it.
         let other = Suspect { start: Some(1), ..Suspect::of(me) };
         assert!(!Cause::read(&other).unwrap().runs());
         assert!(Cause::read(&Suspect::of(pid)).is_none());

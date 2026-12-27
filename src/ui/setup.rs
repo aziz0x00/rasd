@@ -1,7 +1,3 @@
-//! The screen of `rasd setup`. One list of switches, one button for what most people want, and next
-//! to them what would really run. Nothing is done before it is asked for. What there is to set up is
-//! in `crate::setup`.
-
 use super::canvas::{Canvas, cut, len};
 use super::config::{self, Config};
 use super::pages::wrap;
@@ -18,19 +14,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-/// From here on, what runs is next to the list, and below it in a narrower window.
 const WIDE: i32 = 72;
-/// The width of the list.
 const LIST: i32 = 33;
-/// Where the word that says how a part is starts.
 const WORD: i32 = 22;
 
-/// The first scan as it goes on by itself, and then what it found.
 struct Scan {
     since: SystemTime,
     view: progress::View,
     found: Option<Vec<audit::Row>>,
-    /// It said nothing for so long that it must have ended early.
     lost: bool,
     pick: usize,
 }
@@ -44,7 +35,6 @@ impl Scan {
         self.found.is_none() && !self.lost
     }
 
-    /// Reads what the scan says. `dir` is that of the history.
     fn read(&mut self, dir: &Path) {
         let file = dir.join(audit::PROGRESS);
         let written = fs::metadata(&file).and_then(|m| m.modified()).ok().filter(|t| *t >= self.since);
@@ -52,7 +42,6 @@ impl Scan {
             self.view = progress::View::parse(&fs::read_to_string(&file).unwrap_or_default());
         }
         let over = written.is_some() && self.view.bar.is_none() && !self.view.lines.is_empty();
-        // The results are kept a moment after the last of the list.
         let ts = self.since.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         if over && let Some((_, rows)) = audit::open(dir).filter(|o| o.0 >= ts) {
             self.found = Some(rows);
@@ -65,21 +54,14 @@ impl Scan {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
     Main,
-    /// Who looks at alerts, with the marked one.
     Agents(usize),
-    /// Whether the agent in this row may act, with yes or no marked.
     Defend(usize, bool),
-    /// All that would run, from this line on.
     All(usize),
-    /// What came of it.
     Results,
-    /// The question whether to be reminded, when nothing was set up.
     Leave,
-    /// The question what to do with what was chosen and not applied, with the marked answer.
     Unapplied(usize),
 }
 
-/// What the button at the top does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Button {
     Apply,
@@ -88,44 +70,31 @@ enum Button {
     Done,
 }
 
-/// The answers to [`Page::Unapplied`].
 const ANSWERS: [&str; 3] = ["Apply", "Leave without applying", "Stay"];
 
 const NO_PROGRAMS: &str = "the programs weren't installed";
 
-/// What became of a part: whether it was to be on, and why it failed if it did.
 type Done = (usize, bool, Result<(), String>);
 
 struct Screen {
     place: Place,
     parts: Vec<Part>,
-    /// Whether each one is to be on, where that was asked for.
     wishes: Vec<Option<bool>>,
     offers: Vec<Offer>,
-    /// Who was chosen to look at alerts, if not who does now.
     offer: Option<usize>,
-    /// The command of your own being typed, and what was wrong with it.
     typing: Option<(String, Option<String>)>,
     page: Page,
-    /// The part that has the keys. Without one, the button does.
     pick: Option<usize>,
-    /// Whether nothing was set up yet, and the recommended parts are still as they were proposed.
     proposed: bool,
-    /// The wishes as they were before the person touched anything.
     preset: Vec<Option<bool>>,
     done: Vec<Done>,
-    /// What is being done right now.
     busy: Option<usize>,
-    /// The first scan, if this screen started it.
     scan: Option<Scan>,
     config: Config,
-    /// Where that is kept.
     path: Option<PathBuf>,
-    /// Whether Rasd was open before, and is behind this.
     inside: bool,
 }
 
-/// Goes through the setup. Returns whether to open Rasd afterwards.
 pub fn alone() -> io::Result<bool> {
     let place = Place::find().map_err(io::Error::other)?;
     let path = config::path();
@@ -136,7 +105,6 @@ pub fn alone() -> io::Result<bool> {
     show(&mut term, place, theme, &mut config, false)
 }
 
-/// The same with a terminal that is in use already. Returns whether it was finished.
 pub fn show(term: &mut Term, place: Place, theme: Theme, config: &mut Config, inside: bool) -> io::Result<bool> {
     let mut s = Screen::new(place, config.clone(), inside);
     let mut before = s.page;
@@ -155,7 +123,6 @@ pub fn show(term: &mut Term, place: Place, theme: Theme, config: &mut Config, in
         }
         let going = s.scan.as_ref().is_some_and(Scan::going);
         let mut canvas = s.draw(term.size(), theme);
-        // Moving within the box of all commands isn't another page.
         if std::mem::discriminant(&before) != std::mem::discriminant(&s.page) {
             before = s.page;
             fade = (s.config.motion && term.true_color).then(|| (Instant::now(), term.shown.clone()));
@@ -190,7 +157,6 @@ pub fn show(term: &mut Term, place: Place, theme: Theme, config: &mut Config, in
                         term.copy(&text)?;
                         continue;
                     }
-                    // After one click, the picture is out of date until it is drawn again.
                     Mouse::Click(x, y, frame) => {
                         canvas = None;
                         match frame.into_hit(x, y) {
@@ -226,7 +192,6 @@ pub fn show(term: &mut Term, place: Place, theme: Theme, config: &mut Config, in
 enum Next {
     Stay,
     Work,
-    /// Leaves the setup, and tells whether it was finished.
     End(bool),
 }
 
@@ -242,7 +207,6 @@ impl Screen {
         let mut s = Screen {
             place, parts, wishes, offers, offer: None, typing: None, page: Page::Main, pick: None, proposed: false, preset: Vec::new(), done: Vec::new(), busy: None, scan: None, config, path, inside,
         };
-        // The first time, what most people want is chosen already.
         if !s.parts.iter().any(|p| matches!(p.state, State::On | State::Old)) && s.config.setup != "done" {
             for i in 0..s.parts.len() {
                 s.wishes[i] = s.recommended(i).then_some(true);
@@ -254,7 +218,6 @@ impl Screen {
         s
     }
 
-    /// Puts the keys where there is something to do.
     fn home(&mut self) {
         self.page = Page::Main;
         self.pick = match self.button() {
@@ -267,7 +230,6 @@ impl Screen {
         self.parts[i].id == "agent"
     }
 
-    /// Why a part can't be chosen.
     fn blocked(&self, i: usize) -> Option<&str> {
         match &self.parts[i].state {
             State::Fixed(why) | State::Missing(why) => Some(why),
@@ -275,12 +237,10 @@ impl Screen {
         }
     }
 
-    /// Whether most people want this part, and it is yet to be turned on.
     fn recommended(&self, i: usize) -> bool {
         self.parts[i].usual && !self.is_agent(i) && self.parts[i].state == State::Off
     }
 
-    /// The parts in the order in which they are shown, each under its heading.
     fn rows(&self) -> Vec<(&'static str, usize)> {
         let heading = |i: usize| match () {
             _ if self.is_agent(i) => 2,
@@ -288,19 +248,16 @@ impl Screen {
             _ => 1,
         };
         let mut all: Vec<usize> = (0..self.parts.len())
-            // Once the programs are there, there is nothing to say about them.
             .filter(|i| !(self.parts[*i].id == "programs" && matches!(self.parts[*i].state, State::Fixed(_))))
             .collect();
         all.sort_by_key(|i| heading(*i));
         all.into_iter().map(|i| (["Recommended", "Optional, your call", "Alerts are read by"][heading(i)], i)).collect()
     }
 
-    /// Who will look at alerts.
     fn chosen(&self) -> Option<&Offer> {
         self.offer.and_then(|n| self.offers.get(n)).or_else(|| self.offers.iter().find(|o| o.current))
     }
 
-    /// What turning a part on or off runs.
     fn work_of(&self, i: usize, on: bool) -> &[Work] {
         match self.chosen().filter(|_| self.is_agent(i)) {
             Some(offer) => &offer.work,
@@ -308,7 +265,6 @@ impl Screen {
         }
     }
 
-    /// What will change.
     fn changes(&self) -> Vec<(usize, bool)> {
         let change = |i: usize| {
             if self.blocked(i).is_some() {
@@ -326,8 +282,6 @@ impl Screen {
         self.with_programs(all.into_iter().filter(|c| !(c.1 && setup::covered(self.parts[c.0].id, ids.iter().copied()))).collect())
     }
 
-    /// Adds the programs where something builds on them and they are missing or old: it is their
-    /// copies that the rest runs, some of them as root.
     fn with_programs(&self, mut changes: Vec<(usize, bool)>) -> Vec<(usize, bool)> {
         let Some(programs) = self.parts.iter().position(|p| p.id == "programs") else { return changes };
         let needed = match self.parts[programs].state {
@@ -341,18 +295,14 @@ impl Screen {
         changes
     }
 
-    /// What is out of date and not spoken of yet.
     fn old(&self) -> Vec<usize> {
         (0..self.parts.len()).filter(|i| self.parts[*i].state == State::Old && self.wishes[*i].is_none()).collect()
     }
 
-    /// What is recommended, off, and not spoken of yet.
     fn missing(&self) -> Vec<usize> {
         (0..self.parts.len()).filter(|i| self.recommended(*i) && self.wishes[*i].is_none()).collect()
     }
 
-    /// What applying does: what was chosen, and with it what is out of date, so that one press is all
-    /// it takes. Nothing while nothing is chosen.
     fn applied(&self) -> Vec<(usize, bool)> {
         let mut all = self.changes();
         if !all.is_empty() {
@@ -380,7 +330,6 @@ impl Screen {
         }
     }
 
-    /// What the button would change.
     fn button_changes(&self) -> Vec<(usize, bool)> {
         match self.button() {
             Button::Apply => self.applied(),
@@ -394,7 +343,6 @@ impl Screen {
         changes.iter().any(|c| self.parts[c.0].root)
     }
 
-    /// Sets whether a part is to be on. Without the programs, nothing that builds on them is.
     fn wish(&mut self, i: usize, on: Option<bool>) {
         self.wishes[i] = on;
         self.proposed = false;
@@ -418,13 +366,11 @@ impl Screen {
             return;
         }
         if self.parts[i].id == "programs" {
-            // There is nothing to turn off: they are installed or brought up to date, or left.
             let coming = self.changes().iter().any(|c| c.0 == i);
             self.wish(i, (!coming).then_some(true));
             return;
         }
         let next = match (&self.parts[i].state, self.wishes[i]) {
-            // Out of date: bring it up to date, turn it off, or leave it.
             (State::Old, None) => Some(true),
             (State::Old, Some(true)) => Some(false),
             (State::Old, _) => None,
@@ -450,10 +396,8 @@ impl Screen {
         Next::End(true)
     }
 
-    /// A click on a row picks it, and a second one switches it.
     fn click(&mut self, i: usize) -> Option<Key> {
         match self.page {
-            // The button, which comes after the rows.
             Page::Main if i == self.parts.len() => {
                 self.pick = None;
                 Some(Key::Enter)
@@ -484,12 +428,10 @@ impl Screen {
         }
     }
 
-    /// Whether Rasd would go on pointing here.
     fn is_open(&self) -> bool {
         self.config.setup.is_empty() && self.parts.iter().any(|p| p.id == "recorder" && p.state == State::Off)
     }
 
-    /// Whether the person chose something that isn't done yet. What was proposed to them isn't.
     fn is_dirty(&self) -> bool {
         !self.changes().is_empty() && (self.wishes != self.preset || self.offer.is_some())
     }
@@ -509,7 +451,6 @@ impl Screen {
     fn remember(&mut self, how: &'static str) {
         self.config.setup = how;
         if let Some(path) = self.path.clone() {
-            // It only means that the hint comes back.
             let _ = self.config.save(&path, "setup");
         }
     }
@@ -520,7 +461,6 @@ impl Screen {
         let side = matches!(key, Key::Char('h' | 'l') | Key::Left | Key::Right | Key::Tab | Key::BackTab);
         let back = matches!(key, Key::Esc | Key::Backspace | Key::Char('q'));
         if key == Key::Ctrl('c') {
-            // Asked once; a second time means it.
             let asks = matches!(self.page, Page::Main | Page::Agents(_) | Page::Defend(..) | Page::All(_)) && self.is_dirty();
             if !asks {
                 return Next::End(false);
@@ -535,7 +475,6 @@ impl Screen {
             }
         match self.page {
             Page::Main => {
-                // The button comes before the rows.
                 let rows: Vec<usize> = self.rows().iter().map(|r| r.1).collect();
                 let at = self.pick.and_then(|p| rows.iter().position(|r| *r == p));
                 match key {
@@ -572,7 +511,6 @@ impl Screen {
                     let offer = &mut self.offers[n];
                     let mut work = offer.work.clone();
                     setup::defending(&mut work, yes);
-                    // The one that is set, with the same answer, is no change.
                     offer.current &= work == offer.work;
                     offer.work = work;
                     self.offer = (!offer.current).then_some(n);
@@ -633,7 +571,6 @@ impl Screen {
         Next::Stay
     }
 
-    /// A key while a command of your own is typed, on the row `n` of those to choose from.
     fn type_command(&mut self, n: usize, key: Key) {
         let Some((line, wrong)) = &mut self.typing else { return };
         match key {
@@ -653,7 +590,6 @@ impl Screen {
                     Err(why) => *wrong = Some(why),
                     Ok(choice) => {
                         let (text, offer) = (choice.text(), &mut self.offers[n]);
-                        // The one that is set already, unchanged, is no change.
                         offer.current &= offer.own.as_deref() == Some(&*text);
                         (offer.work, offer.own) = (setup::keeping(&choice), Some(text));
                         self.offer = (!offer.current).then_some(n);
@@ -665,8 +601,6 @@ impl Screen {
         }
     }
 
-    /// Does what was chosen. The programs come first, as the rest builds on them, and the guard last:
-    /// what is there when it starts counts as known.
     fn work(&mut self, term: &mut Term, theme: Theme) -> io::Result<()> {
         let covered = (0..self.parts.len()).find(|i| self.is_covered(*i));
         let (root, own): (Vec<_>, Vec<_>) = self.changes().into_iter().partition(|c| self.parts[c.0].root);
@@ -687,7 +621,6 @@ impl Screen {
             self.done.extend(root.iter().zip(done).map(|((i, on), done)| (*i, *on, done)));
         }
         let mut last = last;
-        // Without the guard as a service, the recorder that was asked for has to run by itself.
         if self.done.iter().any(|d| self.parts[d.0].id == "steady" && d.2.is_err()) {
             last.extend(covered.map(|i| (i, true)));
         }
@@ -699,19 +632,16 @@ impl Screen {
         (self.offer, self.proposed) = (None, false);
         self.wishes = vec![None; self.parts.len()];
         let on = self.parts.iter().any(|p| p.id == "recorder" && p.is_on());
-        // After a failure, the hint that there is more stays.
         if on || self.done.iter().all(|d| d.2.is_ok()) {
             self.remember(if on { "done" } else { "skipped" });
         }
         Ok(())
     }
 
-    /// Whether a part can't work because the programs weren't installed just now.
     fn lacks(&self, i: usize) -> bool {
         self.parts[i].runs && self.done.iter().any(|d| self.parts[d.0].id == "programs" && d.2.is_err())
     }
 
-    /// Does what needs no root.
     fn work_alone(&mut self, all: Vec<(usize, bool)>, term: &mut Term, theme: Theme) -> io::Result<()> {
         for (i, on) in all {
             self.busy = Some(i);
@@ -726,9 +656,6 @@ impl Screen {
         Ok(())
     }
 
-    // ---------- drawing ----------
-
-    /// Keeps the box of all commands from going past its end.
     fn clamp(&mut self, (w, h): (i32, i32)) {
         if let Page::All(from) = self.page {
             let most = self.all_lines(w - 6).len().saturating_sub((h - 7).max(1) as usize);
@@ -767,17 +694,14 @@ impl Screen {
         c
     }
 
-    /// Whether a part is turned on by another one, and runs nothing of its own.
     fn is_covered(&self, i: usize) -> bool {
         let wished = self.wishes[i] == Some(true) && !self.parts[i].is_on();
         wished && setup::covered(self.parts[i].id, self.changes().iter().map(|c| (self.parts[c.0].id, c.1)))
     }
 
-    /// How a part is, or will be, in a few words.
     fn word(&self, i: usize, t: &Theme) -> (String, Rgb) {
         let p = &self.parts[i];
         let change = self.applied().iter().find(|c| c.0 == i).map(|c| c.1);
-        // The recorder that the guard which is hard to stop makes needless.
         let change = change.or_else(|| self.wishes[i].filter(|on| *on && !p.is_on() && self.blocked(i).is_none()));
         if self.is_agent(i) {
             let name = self.chosen().map_or("nobody", |o| if o.nobody { "nobody" } else { &o.name });
@@ -840,10 +764,8 @@ impl Screen {
         }
         let name = if on { format!("{name}  ⏎") } else { name };
         self::button(c, x, 3, &name, on, Key::Enter);
-        // Enter switches the marked row, so that a click has to say that it means the button.
         c.hit(x, 3, len(&name) + 4, 1, Act::Setting(self.parts.len()));
 
-        // A short window leaves out the gaps, and a shorter one the headings.
         let rows = self.rows();
         let (gaps, headings) = (c.h >= 23, c.h >= 20);
         let mut y = if c.h >= 20 { 5 } else { 4 };
@@ -892,7 +814,6 @@ impl Screen {
         }
     }
 
-    /// What the row with the keys is, and what runs for it, between the rows `y` and `end`.
     fn detail(&self, c: &mut Canvas, x: i32, mut y: i32, w: i32, end: i32) {
         let t = c.t;
         let (title, what, changes) = match self.pick {
@@ -904,7 +825,6 @@ impl Screen {
             Some(i) => {
                 let p = &self.parts[i];
                 let pending = self.applied().into_iter().find(|c| c.0 == i);
-                // What a switch would do, if nothing is chosen yet. The agent is chosen in its own box.
                 let would = (i, p.state == State::Old || !p.is_on());
                 let changes = match () {
                     _ if self.blocked(i).is_some() || self.is_covered(i) => Vec::new(),
@@ -917,7 +837,6 @@ impl Screen {
         c.bold(x, y, &cut(&title, w), t.strong);
         y += if end - y > 10 { 2 } else { 1 };
         let lines = self.command_lines(&changes, w, false);
-        // The commands come first where there is room for only a part of both.
         let text = wrap(&what, w);
         let room = (end - y - (lines.len() as i32).min(6) - 1).max(2) as usize;
         for line in text.iter().take(room.min((end - y).max(0) as usize)) {
@@ -967,8 +886,6 @@ impl Screen {
         }
     }
 
-    /// The commands of these changes, broken into lines of `w`. `full` is for the box that shows
-    /// all of them: it has the names of the parts, and what each file gets.
     fn command_lines(&self, changes: &[(usize, bool)], w: i32, full: bool) -> Vec<Line> {
         let mut out = Vec::new();
         for &(i, on) in changes {
@@ -978,12 +895,10 @@ impl Screen {
             }
             for work in self.work_of(i, on) {
                 let (mut text, inside) = work.lines();
-                // As a shell takes it, and short enough to read beside the list.
                 if !full {
                     text = text.replace(&format!("{}/", self.place.home().display()), "~/");
                 }
                 out.extend(broken(&text, w - 2, 2, Kind::Command));
-                // The settings are a few lines, and they are the change itself.
                 if full || self.is_agent(i) {
                     for line in inside {
                         out.extend(broken(&line, w - 2, 0, Kind::Inside).into_iter().map(|l| Line { indent: 2, ..l }));
@@ -994,7 +909,6 @@ impl Screen {
         out
     }
 
-    /// What `c` shows: everything that the marked row or the button would run.
     fn all_lines(&self, w: i32) -> Vec<Line> {
         let changes = match self.pick {
             Some(i) if self.blocked(i).is_none() && !self.is_covered(i) => {
@@ -1077,14 +991,12 @@ impl Screen {
                 .collect(),
             _ => Vec::new(),
         };
-        // What matters about a command of your own, before it is chosen.
         let own = self.offers.get(marked).is_some_and(|o| o.own.is_some());
         let typed = self.typing.as_ref().map(|(line, wrong)| {
             let tail: String = line.chars().skip(line.chars().count().saturating_sub((inner - 3).max(1) as usize)).collect();
             (tail, wrong.as_deref().map_or_else(Vec::new, |w| wrap(w, inner)))
         });
         let typed_rows = typed.as_ref().map_or(0, |t| 3 + t.1.len() as i32);
-        // What is being typed, or else what is set.
         let line = self.typing.as_ref().map(|t| &t.0).or_else(|| self.offers.get(marked)?.own.as_ref());
         let words: Vec<&str> = line.map_or_else(Vec::new, |l| l.split_whitespace().collect());
         let open = own && Choice::own(&words, &std::env::var("HOME").unwrap_or_default()).is_ok_and(|c| c.changeable());
@@ -1167,7 +1079,6 @@ impl Screen {
         };
         c.bold(2, 4, title, t.strong);
         let mut y = 6;
-        // What failed comes first, as a short window may cut the end.
         let mut order: Vec<usize> = (0..self.parts.len()).collect();
         order.sort_by_key(|i| !self.done.iter().any(|d| d.0 == *i && d.2.is_err()));
         for (i, p) in order.iter().map(|i| (*i, &self.parts[*i])) {
@@ -1203,7 +1114,6 @@ impl Screen {
             y += 1;
         }
         if let Some(scan) = self.scan.as_ref().filter(|_| self.busy.is_none()) {
-            // The last three rows are those of the button, and two more close this screen.
             y = self.scanned(c, scan, y, w, c.h - 6);
         }
         if self.busy.is_some() {
@@ -1221,8 +1131,6 @@ impl Screen {
         button(c, 2, y + 2, if self.inside { "Back to Rasd" } else { "Open Rasd" }, true, Key::Enter);
     }
 
-    /// The list of checks while the scan goes on, then what it found, one line each. The marked one
-    /// says why it matters and how to fix it. Returns the row after it.
     fn scanned(&self, c: &mut Canvas, scan: &Scan, mut y: i32, w: i32, end: i32) -> i32 {
         let t = c.t;
         y += 1;
@@ -1262,7 +1170,6 @@ impl Screen {
             .flat_map(|(label, text)| wrap(text, w - 15).into_iter().enumerate().map(move |(i, line)| (if i == 0 { format!("{label}  {line}") } else { format!("     {line}") }, i == 0)))
             .map(|(line, first)| (line, if first { t.text } else { t.dim }))
             .collect();
-        // As many as fit next to what the marked one says, and the marked one among them.
         let room = (end - y - said.len() as i32 - 1).max(3) as usize;
         let from = scan.pick.saturating_sub(room - 1).min(found.len().saturating_sub(room));
         for (i, r) in found.iter().enumerate().skip(from).take(room) {
@@ -1296,7 +1203,6 @@ impl Screen {
         y + 1
     }
 
-    /// What would change, in a few words each.
     fn summary(&self) -> Vec<String> {
         let line = |(i, on): (usize, bool)| {
             let p = &self.parts[i];
@@ -1320,7 +1226,6 @@ impl Screen {
         let t = c.t;
         c.bold(2, 3, "Not applied yet", t.strong);
         let lines = self.summary();
-        // The answers stay on the screen also where not all of this fits.
         let room = (c.h - 11).max(1) as usize;
         let shown = if lines.len() > room { room - 1 } else { lines.len() };
         let mut y = 5;
@@ -1355,7 +1260,6 @@ impl Screen {
             c.put(2, y, &line, t.text);
             y += 1;
         }
-        // A click on either has to do the same as the keys, so they are drawn as rows.
         for (i, name) in ["Remind me", "Don't remind me"].into_iter().enumerate() {
             y += 1;
             let on = self.pick == Some(i);
@@ -1403,10 +1307,8 @@ impl Screen {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// The name of a part.
     Head,
     Command,
-    /// What a file gets.
     Inside,
 }
 
@@ -1414,11 +1316,9 @@ struct Line {
     indent: i32,
     text: String,
     kind: Kind,
-    /// For the further lines of a broken one: what stood between it and the line above.
     joined: Option<&'static str>,
 }
 
-/// The lines of a text as [`wrap`] broke it, the further ones set in by `indent`.
 fn broken(text: &str, w: i32, indent: i32, kind: Kind) -> Vec<Line> {
     let mut rest = text;
     let mut joined = None;
@@ -1453,7 +1353,6 @@ impl Line {
     }
 }
 
-/// What a part is once it is there.
 fn is_on(p: &Part) -> &'static str {
     match p.id {
         "programs" => "installed",
@@ -1462,7 +1361,6 @@ fn is_on(p: &Part) -> &'static str {
     }
 }
 
-/// Returns where the next one starts.
 fn button(c: &mut Canvas, x: i32, y: i32, name: &str, on: bool, key: Key) -> i32 {
     let (t, w) = (c.t, len(name) + 4);
     c.fill(x, y, w, 1, if on { t.mark() } else { t.panel });
@@ -1502,7 +1400,6 @@ mod tests {
         Offer { name: name.into(), current, nobody: name == "Nobody", own: None, work }
     }
 
-    /// The programs, the recorder, the network part, one that is optional, and the agent.
     fn screen(states: [State; 4], setup: &'static str) -> Screen {
         let [a, b, c, d] = states;
         let parts = vec![
@@ -1608,7 +1505,6 @@ mod tests {
         assert_eq!(s.changes(), vec![(0, true), (2, true)]);
         s.press(Key::Char(' '));
         assert!(s.changes().is_empty());
-        // Old ones are updated with whatever is turned on, and can't be turned off.
         let mut s = screen([Old, On, Old, Off], "done");
         s.pick = Some(3);
         s.press(Key::Char(' '));
@@ -1655,7 +1551,6 @@ mod tests {
         let shown = text(&s, (80, 24));
         assert!(shown.contains("can read your files") && shown.contains("Program and arguments"), "{shown}");
         assert!(!shown.contains("only root writes"), "{shown}");
-        // Keys that move elsewhere are text here, and a mistake is told.
         for c in "/no/jq".chars() {
             s.press(Key::Char(c));
         }
@@ -1680,13 +1575,11 @@ mod tests {
         let shown = text(&s, (80, 24));
         assert!(shown.contains("write /etc/rasd/guard.conf") && shown.contains("agent Two") && !shown.contains("A comment"), "{shown}");
         s.press(Key::Enter);
-        // Whether it may act is asked then, and yes is marked.
         assert_eq!(s.page, Page::Defend(1, true));
         assert!(text(&s, (80, 24)).contains("Yes, defend (suggested)"));
         s.press(Key::Enter);
         assert_eq!((s.page, s.changes()), (Page::Main, vec![(4, true)]));
         assert!(matches!(&s.work_of(4, true)[0], Work::Write(_, t) if t.ends_with("agent Two\nmay-defend\n")));
-        // Choosing who is set already changes nothing.
         s.press(Key::Enter);
         s.press(Key::Char('j'));
         s.press(Key::Enter);
@@ -1711,7 +1604,6 @@ mod tests {
         s.press(Key::Char('q'));
         s.press(Key::Char('j'));
         assert_eq!(s.press(Key::Enter), Next::End(false));
-        // Taken back, or only proposed: there is nothing to ask about.
         s.page = Page::Main;
         s.press(Key::Char(' '));
         assert_eq!(s.press(Key::Char('q')), Next::End(false));

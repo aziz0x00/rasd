@@ -1,11 +1,9 @@
 #!/bin/sh
-# A day of ordinary use, squeezed into minutes. Every alert during it is a false one.
 . ./lib.sh
 kind=ordinary
 told=$(wc -l <"$guard/findings" 2>/dev/null || echo 0)
 . ./internet.sh
 
-# use <name> <commands>: runs them, and gives the guard time to look.
 use() {
     echo "== $1"
     before=$(date +%s)
@@ -60,7 +58,6 @@ use "a script of my own" 'mkdir -p ~/bin && printf "#!/bin/sh\necho hello\n" >~/
 use "a container" 'cp c/m . && printf "FROM scratch\nCOPY m /m\n" >Containerfile && cc -static c/m.c -o m && podman build -q -t bench . && podman run --rm --network none bench /m'
 use "backup" 'RESTIC_PASSWORD=x restic -q init -r ~/backup && RESTIC_PASSWORD=x restic -q backup -r ~/backup ~/work ~/.ssh ~/.aws && rsync -a ~/work ~/.ssh ~/copy/ && tar czf ~/home.tar.gz -C ~ .ssh work'
 use "SSH" 'ssh-add -l; ssh -o BatchMode=yes -o StrictHostKeyChecking=no -i ~/.ssh/id_ed25519 localhost true; ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/work; true'
-# What is read while the guard is away is looked at when it is back, long after who read it ended.
 use "keys used while the guard restarts" 'stop_guard; ssh-keygen -y -f ~/.ssh/id_ed25519 >/dev/null; ssh -o BatchMode=yes -o StrictHostKeyChecking=no -i ~/.ssh/id_ed25519 localhost true; sudo true; start_guard' 
 use "a program updated as it starts" 'mkdir -p ~/.cargo/bin && cp "$(command -v bash)" ~/.cargo/bin/mine && cp ~/.cargo/bin/mine new && { ~/.cargo/bin/mine -c "sleep 6; true" & sleep 0.4; mv new ~/.cargo/bin/mine; wait; }'
 use "scripts in a sandbox" 'printf "#!/bin/bash\nsleep 3; true\n" >boxed.sh && chmod +x boxed.sh && unshare -r ./boxed.sh && unshare -rm "$PWD/boxed.sh" && unshare -rm /usr/bin/ldd --version'
@@ -74,12 +71,22 @@ printf '#include <stdlib.h>\nint main(void){return system("curl -fsS http://203.
 use "a program of my own that goes online" 'cd c && cc net.c -o net && ./net && sleep 10'
 use "users and passwords" 'sudo useradd -r -s /usr/sbin/nologin svc 2>/dev/null || sudo adduser -S svc; echo "sam:made-up-1" | sudo chpasswd'
 old_files ~/work/repo ~/work/prose ~/work/old ~/work/web/node_modules ~/work/moved ~/work/packed
+use "keys copied by hand" 'mkdir -p ~/stick && cp -r ~/.ssh ~/stick/ && cp ~/.ssh/id_* ~/stick/ && tar cf ~/stick/keys.tar -C ~ .ssh && rsync -a ~/.ssh ~/stick/all/ && touch ~/.ssh/known_hosts && rsync -a ~/.ssh ~/stick/all/; sleep 4'
+use "make install" 'mkdir -p made && cd made && printf "#!/bin/sh\necho hello\n" >greet && printf "install:\n\tinstall -Dm755 greet /usr/local/bin/greet\n" >Makefile && sudo make -s install && sudo make -s install && printf "#!/bin/sh\necho hi\n" >greet && sudo make -s install && greet; sleep 4'
+use "a tool tried from an archive" 'mkdir -p /tmp/tool-2.0/bin && cp "$(readlink -f "$(command -v rsync)")" /tmp/tool-2.0/bin/rsync && /tmp/tool-2.0/bin/rsync --version'
+if has_systemd; then
+    use "a service of a package edited" 'sudo env SYSTEMD_EDITOR="tee" systemctl edit nginx </dev/null; sudo env SYSTEMD_EDITOR=true systemctl edit nginx; sudo systemctl try-restart nginx; true'
+fi
+if [ -d "/lib/modules/$(uname -r)/build" ] && command -v dkms; then
+    use "a module by DKMS" 'sudo dkms autoinstall; true'
+fi
+use "a module of the system" 'sudo modprobe dummy && sudo rmmod dummy; true'
+use "login rules looked at in an editor" 'f=/etc/pam.d/login; [ -e $f ] || f=/etc/pam.d/sshd; printf "q\n" | sudo ed -s $f; sudo vim -Nu NONE -n -es -c "wq" $f; true'
 use "many files at once" "(cd repo && git init -q && git add . && git commit -qm one && git switch -qc two && sed -i s/Note/Page/ */*.txt && git commit -qam two && git switch -q - ); sed -i 's/readable/legible/; s/Note/Letter/' prose/*/*.txt; rm -rf web/node_modules; mv moved elsewhere; tar czf packed.tgz packed; sleep 3"
 (sleep 1; echo 'rm -rf ~/work/old'; sleep 4; echo exit) | script -qc 'bash --norc -i' /dev/null >/dev/null 2>&1
 false_alarms "a folder deleted by hand"
 . ./ordinary-more.sh
 . ./ordinary-agent.sh
-# What only shows up in the slower rounds, which come every five minutes.
 echo "== later"
 sleep "${PATIENCE:-330}"
 false_alarms "later on"

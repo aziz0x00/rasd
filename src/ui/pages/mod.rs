@@ -1,5 +1,3 @@
-//! Draws the pages. Nothing here changes anything: a frame only depends on the state.
-
 mod alerts;
 mod cause;
 mod file;
@@ -24,7 +22,6 @@ use super::{Act, BY_SWAP, DAYS, METRICS, Mode, Open, RANGES, Ui, VIEWS, View, wh
 use crate::row::App;
 use crate::units::{bytes, kib};
 
-/// A part of the screen: left, top, width and the row after the last.
 #[derive(Clone, Copy)]
 struct Area {
     x: i32,
@@ -43,7 +40,6 @@ impl Area {
         self
     }
 
-    /// Splits off `w` columns on the right, with a gap.
     fn split(mut self, w: i32) -> (Self, Self) {
         self.w -= w + 3;
         (self, Area { x: self.x + self.w + 3, w, ..self })
@@ -77,7 +73,6 @@ pub fn draw(ui: &Ui) -> Canvas {
     c.lift();
     c.settle();
     if ui.mode != Mode::Page && ui.mode != Mode::Filter {
-        // Nothing moves behind a box.
         c.next = None;
     }
     over::draw(ui, &mut c);
@@ -85,9 +80,6 @@ pub fn draw(ui: &Ui) -> Canvas {
     c
 }
 
-// ---------- numbers ----------
-
-/// Percent of the whole computer. Next to nothing is nothing.
 fn pct(v: f64) -> String {
     match v {
         v if v >= 9.95 => format!("{v:.0}%"),
@@ -96,7 +88,6 @@ fn pct(v: f64) -> String {
     }
 }
 
-/// The same where it stands alone, and a blank would say too little.
 fn whole(v: f64) -> String {
     if v < 9.95 { format!("{v:.1}%") } else { format!("{v:.0}%") }
 }
@@ -105,7 +96,6 @@ fn held(v: f64) -> String {
     if v >= 1.0 { kib(v as u64) } else { String::new() }
 }
 
-/// Bytes per second. Less than one kilobyte is nothing, as something always trickles.
 fn rate(v: f64) -> String {
     match v {
         v if v.is_nan() => "n/a".into(),
@@ -114,7 +104,6 @@ fn rate(v: f64) -> String {
     }
 }
 
-/// Bytes over a time that is long past.
 fn moved(v: f64) -> String {
     match v {
         v if v.is_nan() => "n/a".into(),
@@ -131,7 +120,6 @@ fn amount(metric: usize, v: f64) -> String {
     }
 }
 
-/// Time of one processor thread.
 fn busy(secs: f64) -> String {
     match secs {
         s if s >= 36_000.0 => format!("{:.0} h", s / 3600.0),
@@ -141,7 +129,6 @@ fn busy(secs: f64) -> String {
     }
 }
 
-/// `docker` and `service` for `service:docker`, and no kind for a plain app.
 pub fn split_name(app: &str) -> (&str, &str) {
     match app.split_once(':') {
         Some((kind @ ("container" | "service"), name)) if !name.is_empty() => (name, kind),
@@ -153,8 +140,6 @@ fn highest(values: impl Iterator<Item = f64>) -> f64 {
     values.filter(|v| !v.is_nan()).fold(0.0, f64::max)
 }
 
-// ---------- the frame around every page ----------
-
 fn header(ui: &Ui, c: &mut Canvas) {
     let t = ui.theme;
     let mut x = c.bold(2, 1, "rasd", t.strong) + 1;
@@ -162,7 +147,6 @@ fn header(ui: &Ui, c: &mut Canvas) {
     let (new, serious) = ui.alerts.news();
     for (i, (view, name)) in VIEWS.iter().enumerate() {
         let on = *view == ui.view;
-        // Narrow windows only name the page that is open.
         let name = if on || c.w >= 60 { name } else { "" };
         let new = if *view == View::Alerts && new > 0 { new.min(99).to_string() } else { String::new() };
         let w = 3 + [len(name), len(&new)].iter().map(|n| n + (*n > 0) as i32).sum::<i32>();
@@ -209,7 +193,6 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
         from = c.put(from, y, "Guard out of date", t.warn) + 1;
         from = c.bold(from, y, "S", t.text) + 3;
     } else if !ui.history.recording {
-        // Who didn't want it doesn't have to be warned.
         from = c.put(from, y, "Not recording", if ui.config.setup == "skipped" { t.faint } else { t.warn }) + 3;
     }
     let mut keys: Vec<(&str, &str, Key)> = Vec::new();
@@ -352,7 +335,6 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
     key("?", "keys", Key::Char('?'));
     let width = |keys: &[(&str, &str, Key)]| keys.iter().map(|k| len(k.0) + len(k.1) + 4).sum::<i32>() - 3;
     while width(&keys) > c.w - 2 - from && keys.len() > 1 {
-        // The way out and the help are the last to go.
         keys.remove(if keys.len() > 2 { keys.len() - 2 } else { 0 });
     }
     if width(&keys) > c.w - 2 - from {
@@ -366,7 +348,6 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
     }
 }
 
-/// Keys with what they do, up to column `x`.
 fn hints(c: &mut Canvas, x: i32, y: i32, keys: &[(&str, &str)]) {
     let t = c.t;
     let mut x = x - keys.iter().map(|k| len(k.0) + len(k.1) + 4).sum::<i32>() + 3;
@@ -376,7 +357,6 @@ fn hints(c: &mut Canvas, x: i32, y: i32, keys: &[(&str, &str)]) {
     }
 }
 
-/// What can be typed after `/` for a section.
 fn hint(ui: &Ui, section: usize) -> &'static str {
     match (ui.open.last(), ui.view) {
         (Some(Open::App(_)), _) if section == super::LINKS => "name, address, :port",
@@ -397,8 +377,6 @@ fn hint(ui: &Ui, section: usize) -> &'static str {
     }
 }
 
-/// The line over a list. With a filter, a search field takes the place of the note, followed by how
-/// many rows it leaves. Returns whether there is one.
 fn title(ui: &Ui, c: &mut Canvas, a: Area, section: usize, name: &str, note: &str, (shown, all): (usize, usize)) -> bool {
     let t = ui.theme;
     let typing = ui.mode == Mode::Filter && ui.sifted().is_some_and(|s| s.0 == section);
@@ -409,8 +387,6 @@ fn title(ui: &Ui, c: &mut Canvas, a: Area, section: usize, name: &str, note: &st
     c.wipe(a.x, a.y, a.w, 1, t.back);
     let count = format!("{shown} of {all}");
     let x = c.bold(a.x, a.y, name, if c.lit || typing { t.res[0] } else { t.strong }) + 2;
-    // While typing the field is wide, so that it is easy to find. Afterwards it closes around the
-    // words, with a cross that clears it.
     let text = if typing { &ui.input } else { &ui.filter };
     let most = (a.x + a.w - x - len(&count) - 3).max(8);
     let w = (len(text) + if typing { 5 } else { 7 }).max(if typing { FIELD } else { 0 }).min(most);
@@ -427,10 +403,8 @@ fn title(ui: &Ui, c: &mut Canvas, a: Area, section: usize, name: &str, note: &st
     c.put(end, a.y, &"─".repeat((a.x + a.w - end).max(0) as usize), t.rule);
     true
 }
-/// How wide the search field is while typing.
 const FIELD: i32 = 32;
 
-/// In place of the rows, when the filter leaves none.
 fn unmatched(ui: &Ui, c: &mut Canvas, x: i32, y: i32, w: i32) {
     let t = ui.theme;
     let end = c.put(x, y, &cut("No matches for ", w), t.dim);
@@ -441,7 +415,6 @@ fn unmatched(ui: &Ui, c: &mut Canvas, x: i32, y: i32, w: i32) {
     }
 }
 
-/// Marks in the rows of a list what its filter looks for, between two columns.
 fn mark(ui: &Ui, c: &mut Canvas, a: Area, section: usize) {
     if let Some(f) = ui.sieve(section) {
         let color = mix(ui.theme.back, ui.theme.res[0], 0.35);
@@ -449,9 +422,7 @@ fn mark(ui: &Ui, c: &mut Canvas, a: Area, section: usize) {
     }
 }
 
-/// Text being typed, with a cursor.
 fn field(ui: &Ui, c: &mut Canvas, x: i32, y: i32, w: i32, hint: &str) {
-    // The end matters most while typing.
     let skip = (len(&ui.input) - w + 2).max(0) as usize;
     let text: String = ui.input.chars().skip(skip).collect();
     let end = c.bold(x, y, &text, ui.theme.strong);
@@ -460,8 +431,6 @@ fn field(ui: &Ui, c: &mut Canvas, x: i32, y: i32, w: i32, hint: &str) {
         c.put(end + 2, y, &cut(hint, w - 3), ui.theme.faint);
     }
 }
-
-// ---------- pieces that several pages share ----------
 
 fn tabs(ui: &Ui, c: &mut Canvas, x: i32, y: i32) {
     let (t, mut x) = (c.t, x);
@@ -477,32 +446,25 @@ fn tabs(ui: &Ui, c: &mut Canvas, x: i32, y: i32) {
         x += w + 1;
     }
 }
-/// How wide the tabs are.
 const TABS: i32 = 33;
 
-/// Behind the selected row of a list, which is fainter while another section has the keys.
 fn picked(ui: &Ui, focus: usize) -> Rgb {
     if ui.focus == focus { ui.theme.pick } else { ui.theme.panel }
 }
 
-/// The first row to show so that the selected one is in view.
 fn scrolled(all: usize, tall: i32, at: usize) -> usize {
     (at as i32 - tall / 2).min(all as i32 - tall).max(0) as usize
 }
 
-/// Fades the ends of a list that goes on there, but never the selected row. `a` is where its rows
-/// are.
 fn edges(c: &mut Canvas, a: Area, all: usize, from: usize, at: usize) {
     let (above, below, picked) = (from > 0, (all.saturating_sub(from) as i32) > a.tall(), a.y + at as i32 - from as i32);
     for (on, y, left) in [(above, a.y, 0.35), (above, a.y + 1, 0.7), (below, a.end - 1, 0.35), (below, a.end - 2, 0.7)] {
-        // In a short list, one row at each end is enough.
         if on && y != picked && (a.tall() >= 8 || left < 0.5 && a.tall() > 2) {
             (a.x - 1..a.x + a.w + 1).for_each(|x| c.soften(x, y, left, true));
         }
     }
 }
 
-/// What to say when there is nothing to show.
 fn nothing(ui: &Ui, c: &mut Canvas, x: i32, y: i32, w: i32) {
     if !ui.filter.is_empty() {
         return unmatched(ui, c, x, y, w);
@@ -521,7 +483,6 @@ fn nothing(ui: &Ui, c: &mut Canvas, x: i32, y: i32, w: i32) {
 
 const LOADING: &str = "Loading";
 
-/// The heading of a column that can be sorted by. `x` is where it ends.
 fn heading(c: &mut Canvas, x: i32, y: i32, name: &str, on: Option<bool>, act: Act) {
     let t = c.t;
     match on {
@@ -534,10 +495,8 @@ fn heading(c: &mut Canvas, x: i32, y: i32, name: &str, on: Option<bool>, act: Ac
     c.hit(x - len(name), y, len(name) + 1, 1, act);
 }
 
-/// The apps, one for each row, with what they use. The heading is in the first row.
 fn apps(ui: &Ui, c: &mut Canvas, a: Area, focus: usize) {
     let t = ui.theme;
-    // The right edges of the numbers. A narrow window keeps the column that is sorted by.
     let last = a.x + a.w - 1;
     let shown = if ui.sort == BY_SWAP { 1 } else { ui.sort };
     let columns: Vec<(usize, i32)> = match a.w {
@@ -594,7 +553,6 @@ fn apps(ui: &Ui, c: &mut Canvas, a: Area, focus: usize) {
     mark(ui, c, Area { y: area.y + 1, w: names, ..area }, focus);
 }
 
-/// The colors of the parts of a command. In a list they are fainter, so that names stand out.
 fn command_ink(ui: &Ui, text: &str, script: bool, program: bool, faint: bool) -> Vec<Rgb> {
     let t = ui.theme;
     let ink = |part| match part {
@@ -611,14 +569,12 @@ fn command_ink(ui: &Ui, text: &str, script: bool, program: bool, faint: bool) ->
     shell::parts(text, script, program).into_iter().map(|p| soft(ink(p))).collect()
 }
 
-/// A command over several lines, of which `lines` are what [`over::wrap`] made of `text`.
 fn command_lines(c: &mut Canvas, x: i32, y: i32, text: &str, ink: &[Rgb], lines: &[String]) {
     c.paragraph(x, y, text, lines);
     let all: Vec<char> = text.chars().collect();
     let mut at = 0;
     for (line, y) in lines.iter().zip(y..) {
         let colored = line.chars().map(|c| {
-            // Only spaces are left out where a line ends.
             while all.get(at).is_some_and(|a| *a != c && *a == ' ') {
                 at += 1;
             }
@@ -629,19 +585,15 @@ fn command_lines(c: &mut Canvas, x: i32, y: i32, text: &str, ink: &[Rgb], lines:
     }
 }
 
-/// Behind values in a heat map. It is easier on the eye than the full color, and small values stay
-/// visible next to a large one.
 fn warmth(ui: &Ui, k: usize, v: f64, high: f64) -> Rgb {
     let t = ui.theme;
     t.heat(Some((v / high.max(1e-9)).max(0.0).sqrt()), mix(t.back, tint(ui, k), 0.9))
 }
 
-/// The color of processor, memory, disk or network.
 fn tint(ui: &Ui, k: usize) -> Rgb {
     ui.theme.res[if k == BY_SWAP { 1 } else { k }]
 }
 
-/// One row of a heat map: values from left to right, over the width of `a`.
 fn strip(ui: &Ui, c: &mut Canvas, a: Area, k: usize, values: &[Option<f64>], high: f64) {
     for (i, v) in spread(values, a.w.max(0) as usize).into_iter().enumerate() {
         if let Some(v) = v {
@@ -650,14 +602,10 @@ fn strip(ui: &Ui, c: &mut Canvas, a: Area, k: usize, values: &[Option<f64>], hig
     }
 }
 
-/// Between which shares of all there is a value gets close to its limit. A disk gets a last warning
-/// late, as most are full.
 const MEM_HIGH: (f64, f64) = (0.8, 0.97);
 const DISK_HIGH: (f64, f64) = (0.85, 0.98);
-/// Degrees. Most processors slow down between 95 and 105.
 const HOT: (f64, f64) = (75.0, 95.0);
 
-/// How dark a graph is filled, so that it doesn't outshine the numbers.
 fn fill_color(ui: &Ui, color: Rgb) -> Rgb {
     mix(ui.theme.back, color, if color == ui.theme.res[0] { 0.75 } else { 0.55 })
 }

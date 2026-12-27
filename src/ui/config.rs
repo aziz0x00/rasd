@@ -1,6 +1,3 @@
-//! The optional settings file, `~/.config/rasd/config.toml`. It only knows a few lines of the
-//! form `name = value`, and leaves everything else in the file alone.
-
 use super::theme;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
@@ -8,15 +5,11 @@ use std::{fs, io};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub theme: &'static str,
-    /// Whether pages fade into one another.
     pub motion: bool,
-    /// Whether `rasd setup` was gone through: `done`, `skipped`, or empty.
     pub setup: &'static str,
 }
 
-/// What the settings are called.
 pub const NAMES: [(&str, &str); 2] = [("theme", "colors"), ("motion", "fades and moving text")];
-/// Settings of an older version, which don't do anything any more.
 const RETIRED: [&str; 4] = ["meters", "heat", "panels", "timeline"];
 
 impl Default for Config {
@@ -31,7 +24,6 @@ pub fn path() -> Option<PathBuf> {
     Some(dir.join("rasd/config.toml"))
 }
 
-/// The name and the value of a line that sets something.
 fn setting(line: &str) -> Option<(&str, &str)> {
     let line = line.split('#').next()?;
     let (name, value) = line.split_once('=')?;
@@ -39,7 +31,6 @@ fn setting(line: &str) -> Option<(&str, &str)> {
 }
 
 impl Config {
-    /// Reads settings, and returns the first mistake along with the rest.
     pub fn parse(text: &str) -> (Self, Option<String>) {
         let (mut config, mut wrong) = (Config::default(), None);
         for (i, line) in text.lines().enumerate() {
@@ -77,13 +68,10 @@ impl Config {
         [("theme", text(self.theme)), ("motion", self.motion.to_string()), ("setup", text(self.setup))]
     }
 
-    /// Puts one setting into `text`, and leaves all else as it is: what this version doesn't
-    /// know, and what another window or an editor changed in the meantime.
     fn update(&self, text: &str, name: &str) -> String {
         let find = |c: &Config| c.values().into_iter().find(|v| v.0 == name).map(|v| v.1);
         let (Some(value), usual) = (find(self), find(&Config::default())) else { return text.into() };
         let mut lines: Vec<String> = text.lines().map(String::from).collect();
-        // The last one counts when a name is there twice.
         match lines.iter_mut().rev().find(|l| setting(l).is_some_and(|s| s.0 == name)) {
             Some(line) if setting(line).is_some_and(|s| s.1 == value.trim_matches('"')) => {}
             Some(line) => {
@@ -96,10 +84,7 @@ impl Config {
         lines.into_iter().map(|l| l + "\n").collect()
     }
 
-    /// Saves the setting called `name`.
     pub fn save(&self, path: &Path, name: &str) -> io::Result<()> {
-        // A link is followed, so that a file kept elsewhere stays there. One that leads nowhere
-        // is an error, because that place may only be missing for now.
         let path = match fs::symlink_metadata(path) {
             Ok(_) => fs::canonicalize(path)?,
             Err(_) => path.into(),
@@ -113,12 +98,10 @@ impl Config {
             return Ok(());
         }
         if mode.is_some() {
-            // Moving another file over it would also replace a file that is read-only.
             fs::OpenOptions::new().write(true).open(&path)?;
         } else if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        // Written next to it and then moved, so that a full disk can't empty the file.
         let tmp = path.with_extension("toml.tmp");
         let written = fs::write(&tmp, new)
             .and_then(|()| mode.map_or(Ok(()), |m| fs::set_permissions(&tmp, m)))
