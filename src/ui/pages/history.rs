@@ -136,7 +136,23 @@ fn bars(ui: &Ui, c: &mut Canvas, a: Area, k: usize) -> i32 {
             c.hit(x, a.y, each, tall + 1, Act::At(if on { ui.at() } else { ts }));
         }
     }
-    tall + 1
+    let levels: Vec<Option<f64>> = all.iter().map(|(from, to)| ui.history.charge(*from, *to)).collect();
+    if a.tall() < 18 || levels.iter().all(Option::is_none) {
+        return tall + 1;
+    }
+    let y = a.y + tall + 1;
+    c.put(a.x, y, "charge", t.dim);
+    for (i, ((from, to), v)) in all.iter().zip(&levels).enumerate() {
+        let Some(v) = *v else { continue };
+        let on = (*from..*to).contains(&ui.at()) || (ui.range == DAYS && hour_of(*from) == ui.at());
+        c.column(x0 + i as i32 * each, y, w, 2, v.max(1.0 / 16.0), |p| {
+            if on { t.past } else { t.rise(fill_color(ui, t.res[0]), p) }
+        });
+        if on {
+            c.put(a.x, y + 1, &format!("{:.0}%", v * 100.0), t.past);
+        }
+    }
+    tall + 3
 }
 
 fn week(ui: &Ui, c: &mut Canvas, a: Area, k: usize) -> i32 {

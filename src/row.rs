@@ -27,9 +27,11 @@ pub const CPU_UNKNOWN: usize = 11;
 pub const CPUS: usize = 12;
 pub const MEM_TOTAL: usize = 13;
 pub const NET_SECS: usize = 14;
-pub const SYS_COLS: usize = 15;
+/// The battery's level in percent, plus one, so that 0 is no reading.
+pub const BATTERY: usize = 15;
+pub const SYS_COLS: usize = 16;
 const SYS_MERGE: [Merge; SYS_COLS] =
-    [Mean, Max, Mean, Max, Sum, Sum, Sum, Sum, Max, Max, Mean, Mean, Max, Max, Sum];
+    [Mean, Max, Mean, Max, Sum, Sum, Sum, Sum, Max, Max, Mean, Mean, Max, Max, Sum, Max];
 
 pub type App = Arc<str>;
 
@@ -165,6 +167,20 @@ mod tests {
         let b = &out.apps.iter().find(|a| &*a.0 == "b").unwrap().1;
         assert_eq!(b, &[300, 400, 60, 80, 0, 7, 0, 3]);
         assert!(r.take(0).is_none());
+    }
+
+    #[test]
+    fn keeps_no_reading_apart_from_an_empty_battery() {
+        let at = |v| {
+            let mut r = row(0, 60, &[("a", 1, 1)]);
+            r.sys[BATTERY] = v;
+            r
+        };
+        let mut r = Rollup::default();
+        [0, 1, 0].into_iter().for_each(|v| r.add(&at(v)));
+        assert_eq!(r.take(0).unwrap().sys[BATTERY], 1);
+        r.add(&at(0));
+        assert_eq!(r.take(0).unwrap().sys[BATTERY], 0);
     }
 
     #[test]

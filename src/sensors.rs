@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 const LOOK: f64 = 10.0;
-const POWER_EVERY: Duration = Duration::from_secs(5);
+pub const POWER_EVERY: Duration = Duration::from_secs(5);
 
 type Engine = (String, String);
 
@@ -103,12 +103,12 @@ pub struct Battery {
     pub hours: Option<f64>,
 }
 
-pub fn watch_battery() -> Receiver<Option<Battery>> {
+pub fn watch_battery(every: Duration) -> Receiver<Option<Battery>> {
     let (send, battery) = mpsc::channel();
     let _ = thread::Builder::new().name("battery".into()).spawn(move || {
         let supplies = Path::new("/sys/class/power_supply");
         while send.send(self::battery(supplies)).is_ok() {
-            thread::sleep(POWER_EVERY);
+            thread::sleep(every);
         }
     });
     battery

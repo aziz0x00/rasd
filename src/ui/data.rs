@@ -403,6 +403,7 @@ fn used(sampler: &Sampler) -> Look {
 pub struct Hour {
     pub secs: u32,
     pub uses: Uses,
+    pub battery: Option<f64>,
 }
 
 #[derive(Clone, Default)]
@@ -623,7 +624,8 @@ impl History {
     }
 
     fn keep(&mut self, row: &Row) {
-        self.hours.insert(row.ts, Hour { secs: row.secs, uses: uses(&row.sys, row.sys[CPUS]) });
+        let battery = row.sys[BATTERY].checked_sub(1).map(|v| v as f64 / 100.0);
+        self.hours.insert(row.ts, Hour { secs: row.secs, uses: uses(&row.sys, row.sys[CPUS]), battery });
     }
 
     pub fn over(&self, from: i64, to: i64) -> Option<Uses> {
@@ -634,6 +636,13 @@ impl History {
             (0..4).for_each(|k| sum[k] += h.uses[k] * if k < 2 { s } else { 1.0 });
         }
         (secs > 0.0).then(|| [sum[0] / secs, sum[1] / secs, sum[2], sum[3]])
+    }
+
+    pub fn charge(&self, from: i64, to: i64) -> Option<f64> {
+        let hours = self.hours.range(hour_of(from)..to.max(hour_of(from) + 1)).map(|h| h.1);
+        let known = hours.filter_map(|h| Some((h.battery?, h.secs as f64)));
+        let (sum, secs) = known.fold((0.0, 0.0), |(sum, secs), (v, s)| (sum + v * s, secs + s));
+        (secs > 0.0).then(|| sum / secs)
     }
 
     fn read_newest(&mut self) {

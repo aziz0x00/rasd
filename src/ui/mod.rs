@@ -2231,6 +2231,28 @@ mod tests {
     }
 
     #[test]
+    fn shows_how_charged_the_battery_was() {
+        let (dir, store) = history("charge", 24 * 3);
+        let page = |store| {
+            let mut ui = ui(store);
+            ui.size = (130, 42);
+            ui.press(Key::Char('4'));
+            ui.press(Key::Char('h'));
+            text(&mut ui)
+        };
+        assert!(!page(store.clone()).contains("charge"));
+        for file in std::fs::read_dir(dir.join("hours")).unwrap() {
+            let path = file.unwrap().path();
+            let mut rows = codec::read(&std::fs::read(&path).unwrap()).rows;
+            rows.iter_mut().for_each(|r| r.sys[BATTERY] = 74);
+            std::fs::write(path, codec::encode(&rows, 3).unwrap()).unwrap();
+        }
+        let shown = page(store);
+        assert!(shown.contains("charge") && shown.contains("73%"), "{shown}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn goes_in_and_out_of_periods() {
         let (dir, store) = history("periods", 24 * 70);
         let mut ui = ui(store);

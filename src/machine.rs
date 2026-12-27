@@ -70,7 +70,7 @@ impl Machinist {
             gpu: Gpu::new(),
             fans: sensors::fans(),
             battery: None,
-            batteries: sensors::watch_battery(),
+            batteries: sensors::watch_battery(sensors::POWER_EVERY),
         };
         m.look();
         m

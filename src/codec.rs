@@ -1,4 +1,4 @@
-use crate::row::{APP_COLS, App, CPUS, MEM_TOTAL, Row, SYS_COLS};
+use crate::row::{APP_COLS, App, BATTERY, CPUS, MEM_TOTAL, Row, SYS_COLS};
 use std::collections::HashMap;
 use std::io;
 
@@ -24,7 +24,7 @@ pub(crate) fn restore(code: u64) -> u64 {
 }
 
 fn is_exact(sys_col: usize) -> bool {
-    sys_col == CPUS || sys_col == MEM_TOTAL
+    sys_col == CPUS || sys_col == MEM_TOTAL || sys_col == BATTERY
 }
 
 pub(crate) fn put(out: &mut Vec<u8>, mut v: u64) {

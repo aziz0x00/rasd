@@ -1,5 +1,7 @@
 use rasd::disks;
 use rasd::memory;
+use rasd::row::BATTERY;
+use rasd::sensors;
 use rasd::guard::{self, Roots};
 use rasd::sample::Sampler;
 use rasd::say;
@@ -54,6 +56,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     };
     let mut sampler = Sampler::new()?;
+    let batteries = sensors::watch_battery(std::time::Duration::from_secs(60));
+    let mut battery = None;
     let mut teller = Teller::new(&dir);
     let guard = match Roots::of_user().ok_or("no home directory".to_string()).and_then(|roots| {
         guard::start(&dir, roots, &STOP).map_err(|e| e.to_string())
@@ -82,7 +86,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             let _ = socket.send_to(b"WATCHDOG=1", at);
         }
         let now = time::now();
-        let mut result = sampler.sample(now).and_then(|row| recorder.push(row));
+        battery = batteries.try_iter().last().unwrap_or(battery);
+        let mut result = sampler.sample(now).and_then(|mut row| {
+            row.sys[BATTERY] = battery.map_or(0, |b| (b.level * 100.0).round() as u64 + 1);
+            recorder.push(row)
+        });
         result = result.and(recorder.answer());
         recorder.hear_names();
         teller.look(time::awake());
