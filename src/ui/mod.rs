@@ -3,6 +3,7 @@ mod brand;
 mod canvas;
 mod cause;
 mod config;
+pub(crate) mod console;
 mod data;
 mod file;
 mod filter;

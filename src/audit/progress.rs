@@ -262,7 +262,8 @@ fn paint(line: &Line, columns: usize, wide: usize) -> String {
     }
     let name: String = line.name.chars().take(columns.saturating_sub(5)).collect();
     let dim = if line.mark == '·' { "\x1b[2m" } else { "" };
-    format!("  \x1b[{code}m{}\x1b[0m {dim}{name:wide$}\x1b[0m  \x1b[2m{said}\x1b[0m", line.mark)
+    let mark = if crate::ui::console::here() { crate::ui::console::glyph(line.mark) } else { line.mark };
+    format!("  \x1b[{code}m{mark}\x1b[0m {dim}{name:wide$}\x1b[0m  \x1b[2m{said}\x1b[0m")
 }
 
 fn frame(v: &View, columns: usize, rows: usize) -> Vec<String> {

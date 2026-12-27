@@ -1,4 +1,5 @@
 use super::canvas::{Canvas, Cell, REST};
+use super::console;
 use super::theme::{Palette, Rgb};
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
@@ -32,6 +33,7 @@ pub enum Key {
 
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[8l\x1b[?25l\x1b[?1002h\x1b[?1006h\x1b[>4;2m\x1b[>1u";
 const LEAVE: &[u8] = b"\x1b[<u\x1b[>4;0m\x1b[8h\x1b[?1006l\x1b[?1002l\x1b[0m\x1b[?25h\x1b[?1049l";
+const CLEAR: &[u8] = b"\x1b[H\x1b[2J";
 const ESC_WAIT: i32 = 30;
 const ASK: &[u8] = b"\x1b]11;?\x1b\\\x1b]10;?\x1b\\\x1b]4;6;?\x1b\\\x1b]4;4;?\x1b\\\x1b]4;5;?\x1b\\\x1b]4;3;?\x1b\\\x1b]4;1;?\x1b\\\x1b]4;2;?\x1b\\\x1b[c";
 const ASKED: [&str; 8] = ["11", "10", "4;6", "4;4", "4;5", "4;3", "4;1", "4;2"];
@@ -58,6 +60,7 @@ pub struct Term {
     pub shown: Vec<Cell>,
     width: i32,
     pub true_color: bool,
+    console: bool,
     asked: Option<Instant>,
     pending: Vec<u8>,
     pub own: Option<Palette>,
@@ -84,7 +87,7 @@ impl Term {
         enter()?;
         let color = std::env::var("COLORTERM").unwrap_or_default();
         let true_color = color.contains("truecolor") || color.contains("24bit");
-        let mut term = Term { shown: Vec::new(), width: 0, true_color, asked: None, pending: Vec::new(), own: None };
+        let mut term = Term { shown: Vec::new(), width: 0, true_color, console: console::here(), asked: None, pending: Vec::new(), own: None };
         if !matches!(std::env::var("TERM").as_deref(), Ok("linux" | "dumb") | Err(_)) {
             let mut out = io::stdout().lock();
             out.write_all(ASK)?;
@@ -182,19 +185,27 @@ impl Term {
                 let (x, y) = (i as i32 % canvas.w + 1, i as i32 / canvas.w + 1);
                 write!(out, "\x1b[{y};{x}H")?;
             }
-            let new = (cell.f, cell.b, cell.bold);
+            let (mut c, mut new) = (cell.c, (cell.f, cell.b, cell.bold));
+            if self.console {
+                let (glyph, f, b) = console::cell(&canvas.t, c, cell.f, cell.b);
+                (c, new) = (glyph, (f.into(), b.into(), cell.bold && f != 30));
+            }
             if style != Some(new) {
-                out.extend_from_slice(if cell.bold { b"\x1b[0;1" } else { b"\x1b[0" });
-                if !(canvas.t.own && cell.f == canvas.t.text) {
-                    self.color(&mut out, 38, cell.f)?;
-                }
-                if !(canvas.t.own && cell.b == canvas.t.back) {
-                    self.color(&mut out, 48, cell.b)?;
+                out.extend_from_slice(if new.2 { b"\x1b[0;1" } else { b"\x1b[0" });
+                if self.console {
+                    write!(out, ";{};{}", new.0, new.1)?;
+                } else {
+                    if !(canvas.t.own && cell.f == canvas.t.text) {
+                        self.color(&mut out, 38, cell.f)?;
+                    }
+                    if !(canvas.t.own && cell.b == canvas.t.back) {
+                        self.color(&mut out, 48, cell.b)?;
+                    }
                 }
                 out.push(b'm');
                 style = Some(new);
             }
-            out.extend_from_slice(cell.c.encode_utf8(&mut [0; 4]).as_bytes());
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
             cursor = i + 1 + canvas.cells.get(i + 1).is_some_and(|c| c.c == REST) as usize;
         }
         let changed = style.is_some();
@@ -310,6 +321,9 @@ fn leave() {
     // which matters because this also runs during a panic.
     unsafe {
         libc::write(1, LEAVE.as_ptr().cast(), LEAVE.len());
+        if console::here() {
+            libc::write(1, CLEAR.as_ptr().cast(), CLEAR.len());
+        }
         if let Some(before) = BEFORE.get() {
             libc::tcsetattr(0, libc::TCSAFLUSH, before);
         }
