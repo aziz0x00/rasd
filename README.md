@@ -98,18 +98,18 @@ happened, which program did it, and what started that program. By default, the g
 
 | Detects | Tests with an alert | Known gaps |
 |---|:---:|---|
-| New autostart: services, timers, shell files, login keys | ☑️ 50 of 50 | shell files changed and put back at once: quiet list |
-| New rights: administrators, `sudo` rules, SUID | ☑️ 23 of 23 | rights given for a moment: quiet list |
-| Network attacks: false routers and DNS servers, port scans | ☑️ 12 of 12 | attacks already under way on the first visit |
-| Unknown programs online, remote shells, open ports | ☑️ 13 of 13 | `bash -c "$(nc …)"`, renamed tunnels, misused system tools |
-| Theft of keys, passwords, browser logins and wallets, AI sign-ins | 🟡 13 of 14 | renamed key files |
-| Malicious packages and extensions | 🟡 21 of 22 | look-alike names, disguised scripts |
-| Hidden and disguised programs | 🟡 6 of 9 | programs only in a temporary or hidden folder |
-| Tampering with logs, firewall and system programs | 🟡 10 of 13 | new programs in system folders, emptied history and logs: quiet list |
-| Attacks on the guard | 🟡 5 of 7 | malware with root |
+| Supply chain attacks: install scripts from npm, pip, Rust and Ruby packages that read keys or run downloads, AUR updates with suspicious commands (flagged as `yay` or `paru` fetches them) or a new maintainer, extensions from outside the store | 🟡 21/22 | look-alike names, disguised scripts, uv and Yarn Plug'n'Play, container images; the alert can come after the keys were read |
+| New autostart: services, timers, shell files, login keys | ☑️ 50/50 | shell files changed and put back at once: quiet list |
+| New rights: administrators, `sudo` rules, SUID | ☑️ 23/23 | rights given for a moment: quiet list |
+| Network attacks: false routers and DNS servers, port scans | ☑️ 12/12 | attacks already under way on the first visit |
+| Unknown programs online, remote shells, open ports | ☑️ 13/13 | `bash -c "$(nc …)"`, renamed tunnels, misused system tools |
+| Theft of keys, passwords, browser logins and wallets, AI sign-ins | 🟡 13/14 | renamed key files |
+| Hidden and disguised programs | 🟡 6/9 | programs only in a temporary or hidden folder |
+| Tampering with logs, firewall and system programs | 🟡 10/13 | new programs in system folders, emptied history and logs: quiet list |
+| Attacks on the guard | 🟡 5/7 | malware with root |
 | Wi-Fi that lost its encryption | 🟡 unit tests | copied access points |
 | New Bluetooth and USB devices | 🟡 unit tests | copied USB devices |
-| Mass deletion or encryption of files | ☑️ 3 of 3 | fewer than 100 files a minute, network drives |
+| Mass deletion or encryption of files | ☑️ 3/3 | fewer than 100 files a minute, network drives |
 
 | Responds | Status | Known gaps |
 |---|:---:|---|
@@ -146,6 +146,9 @@ happened, which program did it, and what started that program. By default, the g
 - **Attacks:** each of Rasd's own does a step that real malware does, such as reading SSH keys or adding a service, with fake keys and a
   harmless payload, in a throwaway machine. In the network set, three tests set the false DHCP server's result directly, and one uses a
   made-up login record.
+- **Progress so far:** its counts come only from Rasd's own tests and the network tests, so they are far higher than on the independent
+  set and Atomic Red Team. The supply chain attacks use made-up packages, such as npm, pip, Rust, Ruby and AUR ones, and editor or browser
+  extensions.
 - **Success:** an alert that names the right cause within 330 s, or 16 s in the network set.
 - **False alarm:** any alert during ordinary use.
 
@@ -155,11 +158,11 @@ happened, which program did it, and what started that program. By default, the g
 
 | Set | Attacks | Alert | Quiet list | Missed | Not run | False alarms | Median time | Slowest |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| Independent, first run, the version of 2026-12-26 15:04 UTC | 40 | 4 | 5 | 31 | 0 | 0 of 45 | | |
+| Independent, first run, the version of 2026-12-26 15:04 UTC | 40 | 4 | 5 | 31 | 0 | 0/45 | | |
 | Atomic Red Team, older version of Rasd | 125 | 30 | 6 | 68 | 21 | | | |
 | Atomic Red Team, current version | 🕒 | | | | | | | |
-| Rasd's own tests | 154 | 144 | 9 | 1 | 0 | 2 of 81 | 1 s | 110 s |
-| Network | 12 | 12 | 0 | 0 | 0 | 0 of 11 | 4 s | 8.5 s |
+| Rasd's own tests | 154 | 144 | 9 | 1 | 0 | 2/81 | 1 s | 110 s |
+| Network | 12 | 12 | 0 | 0 | 0 | 0/11 | 4 s | 8.5 s |
 
 - **Rasd's own tests** check that nothing breaks. The people who wrote the guard wrote them and tuned it on them, so they score far
   higher than the public and independent ones.
@@ -185,7 +188,9 @@ sh contrib/release.sh && bench/run arch network
 
 ## Contribute
 
+Contributions to improve the experience or to enhance capability are welcome. Thank you!
+
 [Report a false alarm, a missed attack or a bug](https://github.com/aziz0x00/rasd/issues/new/choose), or pick a
-[first task](CONTRIBUTING.md#first-tasks), alone or with a coding agent.
+[first task](CONTRIBUTING.md#first-tasks).
 
 MIT license. The eBPF programs are MIT and GPL, as the kernel requires.
