@@ -9,7 +9,8 @@
 
 **Monitors your system, and guards it.**
 
-When something shady happens, you and your agent get an alert.
+See what every app uses, now or at any hour in the past.<br>
+If one turns shady, your agent responds right away.
 
 <p><img src="docs/pictures/demo.webp" width="100%" alt="Rasd in a terminal: processes, open ports and a year of history, then an alert that opens the program behind it"></p>
 
@@ -72,15 +73,13 @@ See what every app uses, now and at any hour in the past. Every item on screen o
 The guard flags suspicious activity on the laptop, and on its ways in: network, open ports, Bluetooth and USB. Each alert names what
 happened, which program did it, and what started that program. By default, the guard blocks nothing.
 
-**Your agent (optional).** Add your agent in `rasd setup`. On each alert, an agent session:
+**Your agent (optional).** Safety, off your plate. Add it in `rasd setup`.
 
-- investigates what happened
-- defends, if it's a real attack
-- remediates what it can
-- tells you what needs you
-
-To defend, it can only freeze a program or set a new file aside, and only if you said yes when you added it. You undo either
-with `rasd alerts continue` or `rasd alerts restore`. Open the session with `rasd talk <alert>`.
+- ☑️ **Pinged** when something looks off
+- ☑️ **Investigates** on its own
+- 🟡 **Defends** against the threat
+- 🕒 **Learns** from false alarms
+- 🕒 **Tells you** when a real problem is resolved
 
 ### Progress so far
 
@@ -104,8 +103,9 @@ with `rasd alerts continue` or `rasd alerts restore`. Open the session with `ras
 | Responds | Status | Known gaps |
 |---|:---:|---|
 | Agent investigates | ☑️ | not measured by the tests |
-| Agent tells you what needs you | ☑️ | not measured by the tests |
-| Agent defends and remediates | 🟡 if you say yes | freezes and sets new files aside, nothing else; not measured |
+| Agent defends | 🟡 if you allow it | only freezes a program or sets a file aside, and you can undo both; not measured |
+| Agent learns from false alarms | 🕒 | |
+| Agent tells you when a real problem is resolved | 🕒 | for now, every alert notifies you |
 | Guard freezes a program that deletes or encrypts many files, until you answer | 🟡 off by default | up to 240 of 2,000 files lost first, all of them if tiny |
 
 ## Methodology
@@ -124,15 +124,16 @@ with `rasd alerts continue` or `rasd alerts restore`. Open the session with `ras
 
 | Set | Source | Attacks | Ordinary use | Environment |
 |---|---|---|---|---|
-| Laptop | this project | 152, covering 51 [MITRE ATT&CK](https://attack.mitre.org) techniques | 79 activities, such as updates, builds and backups | Arch |
-| Network | this project | 12, such as false routers, address spoofing and port scans | 11 events, such as a VPN and a router restart | simulated router, laptop and attacker |
-| [Atomic Red Team](https://github.com/redcanaryco/atomic-red-team) | Red Canary | 125 | | Arch |
 | Independent | run by OpenCode, unseen by the guard's developers | 63, of which 23 look like ordinary use and aren't scored | 63 activities, of which 18 may raise an alert | Arch |
+| [Atomic Red Team](https://github.com/redcanaryco/atomic-red-team) | Red Canary | 125 | | Arch |
+| Rasd's own tests | this project | 152, covering 51 [MITRE ATT&CK](https://attack.mitre.org) techniques | 79 activities, such as updates, builds and backups | Arch |
+| Network | this project | 12, such as false routers, address spoofing and port scans | 11 events, such as a VPN and a router restart | simulated router, laptop and attacker |
 
 - **Machines:** QEMU/KVM virtual machines without internet, with a release build set up by `rasd setup`. The network set runs the guard
   alone.
-- **Attacks:** each leaves the traces of an attack, without real malware, and runs once. In the network set, three tests set the false DHCP
-  server's result directly, and one uses a made-up login record.
+- **Attacks:** each of Rasd's own does a step that real malware does, such as reading SSH keys or adding a service, with fake keys and a
+  harmless payload, in a throwaway machine. In the network set, three tests set the false DHCP server's result directly, and one uses a
+  made-up login record.
 - **Success:** an alert that names the right cause within 330 s, or 16 s in the network set.
 - **False alarm:** any alert during ordinary use.
 
@@ -142,16 +143,17 @@ with `rasd alerts continue` or `rasd alerts restore`. Open the session with `ras
 
 | Set | Attacks | Alert | Quiet list | Missed | Not run | False alarms | Median time | Slowest |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| Laptop | 152 | 142 | 9 | 1 | 0 | 2 of 79 | 1 s | 153 s |
-| Network | 12 | 12 | 0 | 0 | 0 | 0 of 11 | 4 s | 8.5 s |
+| Independent, first run, the version of 2026-12-26 15:04 UTC | 40 | 4 | 5 | 31 | 0 | 0 of 45 | | |
 | Atomic Red Team, older version of Rasd | 125 | 30 | 6 | 68 | 21 | | | |
 | Atomic Red Team, current version | 🕒 | | | | | | | |
-| Independent, first run, the version of 2026-12-26 15:04 UTC | 40 | 4 | 5 | 31 | 0 | 0 of 45 | | |
+| Rasd's own tests | 152 | 142 | 9 | 1 | 0 | 2 of 79 | 1 s | 153 s |
+| Network | 12 | 12 | 0 | 0 | 0 | 0 of 11 | 4 s | 8.5 s |
 
-- **Bias:** the rules were tuned on this project's tests, so those score far higher than the public and independent ones.
+- **Rasd's own tests** check that nothing breaks. The people who wrote the guard wrote them and tuned it on them, so they score far
+  higher than the public and independent ones.
 - **Independent set:** 57 of the 63 attacks took under a second, many undid themselves, and network attacks stayed inside the machine. Of the
   18 activities that may raise an alert, 5 did.
-- **False alarms:** both in the laptop set were new services made by the user.
+- **False alarms:** both in Rasd's own tests were new services made by the user.
 - **Date:** 26 December 2026. Debian, Fedora, openSUSE and Alpine were tested only with an older version.
 
 This project's tests are in [`bench/guest`](bench/guest) and [`tests/network.rs`](tests/network.rs). The independent attacks and those from
