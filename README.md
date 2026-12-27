@@ -7,7 +7,7 @@
   </picture>
 </p>
 
-**Monitors your system, and guards it.**
+**Know what your system is up to.**
 
 See what every app uses, now or at any hour in the past.<br>
 If one turns shady, your agent responds right away.
@@ -45,7 +45,8 @@ cargo install --locked --git https://github.com/aziz0x00/rasd
 
 ## Monitor
 
-See what every app uses, now and at any hour in the past. Every item on screen opens: from an app to its processes, connections and files.
+**Simple and intuitive, with no mental overhead.** See what every app uses, now and at any hour in the past. Every item on screen
+opens: from an app to its processes, connections and files.
 
 ☑️ available · 🕒 planned
 
@@ -64,10 +65,10 @@ See what every app uses, now and at any hour in the past. Every item on screen o
 | CPU cores of a process | 🕒 | ☑️ | |
 | macOS and BSD | 🕒 | ☑️ | ☑️ |
 
-- **Themes:** your terminal's colors (default), paper, gruvbox, catppuccin, nord and tokyo-night. Press `,` to change.
-- **History:** every second for a day, every minute for a month, every hour for good, with how charged the battery was. 20 years take about 70 MB.
-- **Cost:** recording takes about 5 MB of memory and 1% of one CPU thread.
-- **Your own theme:** add it to `~/.config/rasd/config.toml` and set only the colors you want to change.
+- **History:** every second for a day, every minute for a month, every hour for good. 20 years take about 70 MB.
+- **Cost:** recording takes about 5 MB of memory and 1% of one CPU thread, measured on an Intel Core i7-1255U.
+- **Themes:** your terminal's colors (default), paper, gruvbox, catppuccin, nord and tokyo-night, or your own in
+  `~/.config/rasd/config.toml`. Press `,` to change.
 
 ```toml
 theme = "mine"
@@ -100,7 +101,7 @@ happened, which program did it, and what started that program. By default, the g
 | New autostart: services, timers, shell files, login keys | ☑️ 50 of 50 | shell files changed and put back at once: quiet list |
 | New rights: administrators, `sudo` rules, SUID | ☑️ 23 of 23 | rights given for a moment: quiet list |
 | Network attacks: false routers and DNS servers, port scans | ☑️ 12 of 12 | attacks already under way on the first visit |
-| Unknown programs online, remote shells, open ports | ☑️ 11 of 11 | `bash -c "$(nc …)"`, renamed tunnels, misused system tools |
+| Unknown programs online, remote shells, open ports | ☑️ 13 of 13 | `bash -c "$(nc …)"`, renamed tunnels, misused system tools |
 | Theft of keys, passwords, browser logins and wallets, AI sign-ins | 🟡 13 of 14 | renamed key files |
 | Malicious packages and extensions | 🟡 21 of 22 | look-alike names, disguised scripts |
 | Hidden and disguised programs | 🟡 6 of 9 | programs only in a temporary or hidden folder |
@@ -113,9 +114,10 @@ happened, which program did it, and what started that program. By default, the g
 | Responds | Status | Known gaps |
 |---|:---:|---|
 | Agent investigates | ☑️ | not measured by the tests |
-| Agent defends | 🟡 if you allow it | it uses its own tools as you, without root; copies for undo only of startup, shell and alerted files; not measured |
+| Agent defends | 🟡 if you allow it | it uses its own tools as you, without root; copies for undo only of startup, shell and alerted files; Claude and OpenCode each stopped a harmless stand-in for malware and moved it aside, one sandboxed run each; not measured |
 | Agent learns from false alarms | 🟡 | only the same files doing the same; never bait, the story of an app or lost files; not measured |
 | Agent tells you when a real problem is resolved | 🟡 | a notification waits up to 3 minutes for the agent; a fooled agent can keep one quiet; not measured |
+| Guard stops `curl … \| bash` when the script looks bad | 🟡 off by default | fixed signs, so a careful attacker gets around it |
 | Guard freezes a program that deletes or encrypts many files, until you answer | 🟡 off by default | up to 240 of 2,000 files lost first, all of them if tiny |
 
 ## Methodology
@@ -136,7 +138,7 @@ happened, which program did it, and what started that program. By default, the g
 |---|---|---|---|---|
 | Independent | run by OpenCode, unseen by the guard's developers | 63, of which 23 look like ordinary use and aren't scored | 63 activities, of which 18 may raise an alert | Arch |
 | [Atomic Red Team](https://github.com/redcanaryco/atomic-red-team) | Red Canary | 125 | | Arch |
-| Rasd's own tests | this project | 152, covering 51 [MITRE ATT&CK](https://attack.mitre.org) techniques | 79 activities, such as updates, builds and backups | Arch |
+| Rasd's own tests | this project | 154, covering 52 [MITRE ATT&CK](https://attack.mitre.org) techniques | 81 activities, such as updates, builds and backups | Arch |
 | Network | this project | 12, such as false routers, address spoofing and port scans | 11 events, such as a VPN and a router restart | simulated router, laptop and attacker |
 
 - **Machines:** QEMU/KVM virtual machines without internet, with a release build set up by `rasd setup`. The network set runs the guard
@@ -156,7 +158,7 @@ happened, which program did it, and what started that program. By default, the g
 | Independent, first run, the version of 2026-12-26 15:04 UTC | 40 | 4 | 5 | 31 | 0 | 0 of 45 | | |
 | Atomic Red Team, older version of Rasd | 125 | 30 | 6 | 68 | 21 | | | |
 | Atomic Red Team, current version | 🕒 | | | | | | | |
-| Rasd's own tests | 152 | 142 | 9 | 1 | 0 | 2 of 79 | 1 s | 153 s |
+| Rasd's own tests | 154 | 144 | 9 | 1 | 0 | 2 of 81 | 1 s | 110 s |
 | Network | 12 | 12 | 0 | 0 | 0 | 0 of 11 | 4 s | 8.5 s |
 
 - **Rasd's own tests** check that nothing breaks. The people who wrote the guard wrote them and tuned it on them, so they score far
@@ -164,7 +166,7 @@ happened, which program did it, and what started that program. By default, the g
 - **Independent set:** 57 of the 63 attacks took under a second, many undid themselves, and network attacks stayed inside the machine. Of the
   18 activities that may raise an alert, 5 did.
 - **False alarms:** both in Rasd's own tests were new services made by the user.
-- **Date:** 26 December 2026. Debian, Fedora, openSUSE and Alpine were tested only with an older version.
+- **Version:** Rasd's own tests and the network set ran on the version of 2026-12-27 03:15 UTC. Debian, Fedora, openSUSE and Alpine were tested only with an older version.
 
 This project's tests are in [`bench/guest`](bench/guest) and [`tests/network.rs`](tests/network.rs). The independent attacks and those from
 Atomic Red Team will be added after their next runs. [How to run and add tests](CONTRIBUTING.md#test-the-guard):
