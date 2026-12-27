@@ -50,6 +50,7 @@ const SOON: Duration = Duration::from_millis(20);
 const FADE: Duration = Duration::from_millis(140);
 const TRIM: Duration = Duration::from_secs(10);
 const FRAME: Duration = Duration::from_millis(16);
+const SLIDE: Duration = Duration::from_millis(150);
 const ORDER: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -189,6 +190,31 @@ pub enum Overlay {
     Settings,
 }
 
+struct Slide {
+    from: f64,
+    to: usize,
+    start: Option<Instant>,
+}
+
+impl Slide {
+    fn still(to: usize) -> Self {
+        Slide { from: to as f64, to, start: None }
+    }
+
+    fn aim(&mut self, to: usize, now: Instant, glides: bool) {
+        if !glides {
+            *self = Slide::still(to);
+        } else if to != self.to {
+            *self = Slide { from: self.at(now).unwrap_or(self.to as f64), to, start: Some(now) };
+        }
+    }
+
+    fn at(&self, now: Instant) -> Option<f64> {
+        let p = now.saturating_duration_since(self.start?).as_secs_f64() / SLIDE.as_secs_f64();
+        (p < 1.0).then(|| self.from + (self.to as f64 - self.from) * (1.0 - (1.0 - p).powi(2)))
+    }
+}
+
 struct Steady<K> {
     since: Instant,
     by: (usize, bool, String),
@@ -233,6 +259,7 @@ struct Ui {
     past: Option<i64>,
     range: usize,
     wider: Option<usize>,
+    mark: Option<f64>,
     view: View,
     open: Vec<Open>,
     focus: usize,
@@ -354,6 +381,7 @@ fn show(store: Store) -> io::Result<()> {
     let mut brand = brand::Brand::new(next, ui.clock as u64);
     let mut fade: Option<(Instant, Vec<canvas::Cell>)> = None;
     let mut select = select::Select::default();
+    let mut slide = Slide::still(ui.range);
     while !ui.quit && !term.stopped() {
         if !ui.live.is_ready()? {
             next = Instant::now() + SOON;
@@ -368,6 +396,10 @@ fn show(store: Store) -> io::Result<()> {
         term.resume()?;
         ui.size = term.size();
         ui.prepare();
+        let now = Instant::now();
+        let glides = ui.config.motion && term.true_color && scene == ui.scene();
+        slide.aim(ui.range, now, glides);
+        ui.mark = slide.at(now + FRAME);
         let mut canvas = pages::draw(&ui);
         if scene != ui.scene() {
             scene = ui.scene();
@@ -388,7 +420,7 @@ fn show(store: Store) -> io::Result<()> {
         term.draw(held.as_ref().unwrap_or(&canvas))?;
         let busy = ui.history.work(SLICE);
         let wait = if busy { Duration::ZERO } else { next.saturating_duration_since(Instant::now()) };
-        let wait = if fade.is_some() { wait.min(FRAME) } else { wait };
+        let wait = if fade.is_some() || ui.mark.is_some() { wait.min(FRAME) } else { wait };
         let wait = moving.map_or(wait, |frame| wait.min(frame));
         let wait = canvas.next.map_or(wait, |next| wait.min(Duration::from_secs_f64(next + 0.002)));
         let wait = select.wait(wait);
@@ -456,6 +488,7 @@ impl Ui {
             past: None,
             range: DAYS,
             wider: None,
+            mark: None,
             view: View::Home,
             open: Vec::new(),
             focus: 0,
@@ -2254,6 +2287,21 @@ mod tests {
         ui.go(hour_of(ui.clock) - 80 * HOUR);
         assert!(text(&mut ui).contains("No data"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn slides_from_where_it_is() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut slide = Slide::still(DAYS);
+        slide.aim(MONTH, start, true);
+        let half = slide.at(after(75)).unwrap();
+        assert!(half > 1.0 && half < 2.0, "{half}");
+        slide.aim(DAYS, after(75), true);
+        assert_eq!(slide.at(after(75)), Some(half));
+        assert_eq!(slide.at(after(75) + SLIDE), None);
+        slide.aim(YEAR, after(400), false);
+        assert_eq!(slide.at(after(400)), None);
     }
 
     #[test]

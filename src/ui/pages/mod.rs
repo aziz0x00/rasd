@@ -433,17 +433,31 @@ fn field(ui: &Ui, c: &mut Canvas, x: i32, y: i32, w: i32, hint: &str) {
 }
 
 fn tabs(ui: &Ui, c: &mut Canvas, x: i32, y: i32) {
-    let (t, mut x) = (c.t, x);
-    for (i, name) in RANGES.iter().enumerate() {
-        let w = len(name) + 2;
-        if i == ui.range {
-            c.fill(x, y, w, 1, t.pick);
+    let t = c.t;
+    let spans: Vec<(i32, i32)> = RANGES
+        .iter()
+        .scan(x, |x, name| {
+            let span = (*x, len(name) + 2);
+            *x += span.1 + 1;
+            Some(span)
+        })
+        .collect();
+    let mark = ui.mark.unwrap_or(ui.range as f64);
+    let (a, b) = (spans[mark.floor() as usize], spans[mark.ceil() as usize]);
+    let along = |a: i32, b: i32| a as f64 + (b - a) as f64 * mark.fract();
+    let (left, wide) = (along(a.0, b.0), along(a.1, b.1));
+    let under = |at: i32| ((at as f64 + 1.0).min(left + wide) - (at as f64).max(left)).clamp(0.0, 1.0);
+    for at in left as i32..(left + wide).ceil() as i32 {
+        let ground = c.cell(at, y).map_or(t.panel, |cell| cell.b);
+        c.fill(at, y, 1, 1, mix(ground, t.pick, under(at)));
+    }
+    for (i, (name, (x, w))) in RANGES.iter().zip(spans).enumerate() {
+        if under(x + w / 2) > 0.5 {
             c.bold(x + 1, y, name, t.strong);
         } else {
             c.put(x + 1, y, name, t.dim);
         }
         c.hit(x, y, w, 1, Act::Range(i));
-        x += w + 1;
     }
 }
 const TABS: i32 = 33;

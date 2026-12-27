@@ -49,7 +49,7 @@ impl Canvas {
         Canvas { w, h, cells: vec![blank; (w * h) as usize], t, lit: false, hits: Vec::new(), regions: Vec::new(), sources: Vec::new(), since: None, next: None, soft: Vec::new() }
     }
 
-    fn cell(&mut self, x: i32, y: i32) -> Option<&mut Cell> {
+    pub fn cell(&mut self, x: i32, y: i32) -> Option<&mut Cell> {
         let inside = (0..self.w).contains(&x) && (0..self.h).contains(&y);
         inside.then(|| &mut self.cells[(y * self.w + x) as usize])
     }
