@@ -554,6 +554,9 @@ impl Vet {
                         libc::waitpid(c.pid, std::ptr::null_mut(), 0);
                     }
                 }
+                // The kernel keeps the question of a killed process until it is answered. Left there,
+                // it takes the answer meant for a later program, and that one waits forever.
+                self.answer(&h.who.event, false);
                 continue;
             }
             if let Some(c) = &mut h.check {

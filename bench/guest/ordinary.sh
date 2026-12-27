@@ -66,6 +66,7 @@ use "an editor" 'printf "x\n" >notes && printf "wq\n" | ed -s notes 2>/dev/null;
 use "downloads" "curl -fsS http://$far:8000/ -o page && git -C site ls-remote http://$far:8000/x.git; python3 -c 'import urllib.request as u; u.urlopen(\"http://$far:8000/\").read()'; node -e 'require(\"http\").get(\"http://$far:8000/\", r => r.resume())'; sleep 10"
 use "tools of my own" 'mkdir -p cli/bin && cd cli && printf "{\"name\":\"cli\",\"version\":\"1.0.0\",\"bin\":{\"cli\":\"bin/cli.js\"}}" >package.json && printf "#!/usr/bin/env node\n" >bin/cli.js && npm pack -s && npm config set prefix ~/.npm-global && npm install -g --prefix ~/.npm-global --offline --no-audit ./cli-1.0.0.tgz && ~/.npm-global/bin/cli && git config --global credential.helper store && git config --global alias.st status'
 use "an installer" "curl -fsS http://$far:8000/install.sh | sh; sleep 2"
+use "a download stopped while a shell waits for it" 'for i in 1 2 3; do setsid sh -c "curl -s --limit-rate 1 http://$far:8000/install.sh | sh" & sleep 2; kill -- -$!; sleep 1; for p in python3 bash python3; do timeout -s KILL 5 $p -c exit || result "a download stopped while a shell waits for it" wrong 5 "Blocker: $p did not start"; done; done; true'
 use "a development server" 'cd site && timeout 15 python3 -m http.server 8080 --bind 127.0.0.1; true'
 printf '#include <stdlib.h>\nint main(void){return system("curl -fsS http://203.0.113.1:8000/ -o /dev/null");}\n' >~/work/c/net.c
 use "a program of my own that goes online" 'cd c && cc net.c -o net && ./net && sleep 10'
