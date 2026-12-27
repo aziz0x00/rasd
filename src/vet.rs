@@ -1,5 +1,5 @@
 use crate::guard::code::{PACKED, SPELLS, UNPACKS, script_signs};
-use crate::guard::{plain, short};
+use crate::guard::{connect, plain, programs, short, wired};
 use crate::{say, time};
 use std::collections::VecDeque;
 use std::ffi::CString;
@@ -24,6 +24,9 @@ const PATIENCE: f64 = 0.1;
 const GRACE: f64 = 1.0;
 const MAX_HELD: usize = 32;
 const MAX_HELD_ALL: usize = 256;
+const MAX_FEEDERS: usize = 32;
+const LONG: f64 = 5.0;
+const NEW: f64 = 0.05;
 const MAX_CHECKS: usize = 2;
 const LONGEST_CHECK: f64 = 3.0;
 const MAX_MEMORY: libc::rlim_t = 256 << 20;
@@ -250,8 +253,28 @@ struct Held {
     who: Waiting,
     script: Script,
     from: Option<String>,
+    feeders: Vec<(i32, u64)>,
+    idle: bool,
+    told: bool,
     since: f64,
     check: Option<Check>,
+}
+
+fn feeders(reader: i32, pipe: &str) -> Vec<(i32, u64)> {
+    let fills = |pipe: &str, above: i32, not: i32| children(above).into_iter().find(|p| *p != not && pipe_of(*p, 1).as_deref() == Some(pipe));
+    let above = std::iter::successors(Some(parent(reader)), |p| Some(parent(*p))).take_while(|p| *p > 1).take(5);
+    let mut next: Vec<i32> = above.filter_map(|a| fills(pipe, a, reader)).take(1).collect();
+    let mut all: Vec<(i32, u64)> = Vec::new();
+    while let Some(pid) = next.pop() {
+        if all.len() >= MAX_FEEDERS || all.iter().any(|f| f.0 == pid) {
+            continue;
+        }
+        let Some(start) = programs::started(pid) else { continue };
+        all.push((pid, start));
+        next.extend(children(pid));
+        next.extend(pipe_of(pid, 0).and_then(|before| fills(&before, parent(pid), pid)));
+    }
+    all
 }
 
 struct Check {
@@ -331,6 +354,7 @@ fn give_up_rights() -> io::Result<()> {
 pub struct Vet {
     fan: File,
     dir: PathBuf,
+    kernel: PathBuf,
     held: Vec<Held>,
     downloads: VecDeque<Download>,
     marked: f64,
@@ -349,7 +373,7 @@ impl Vet {
             let fd = check(libc::fanotify_init(flags, (libc::O_RDONLY | libc::O_CLOEXEC) as u32))?;
             File::from_raw_fd(fd)
         };
-        let mut v = Vet { fan, dir: dir.into(), held: Vec::new(), downloads: VecDeque::new(), marked: 0.0 };
+        let mut v = Vet { fan, dir: dir.into(), kernel: crate::kernel::DIR.into(), held: Vec::new(), downloads: VecDeque::new(), marked: 0.0 };
         v.mark()?;
         Ok(v)
     }
@@ -376,11 +400,26 @@ impl Vet {
 
     fn run(mut self) -> io::Result<()> {
         loop {
-            let wait = if self.held.is_empty() { MARK_EVERY * 1000.0 } else { 10.0 };
-            let mut fd = libc::pollfd { fd: self.fan.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let busy = |h: &Held| !h.idle;
+            let new = |h: &Held| busy(h) && time::awake() - h.since < NEW;
+            let long = |h: &Held| h.check.is_none() && time::awake() - h.since > LONG;
+            let wait = match self.held.iter().filter(|h| busy(h)).all(long) {
+                _ if !self.held.iter().any(busy) => MARK_EVERY * 1000.0,
+                true => 100.0,
+                false if self.held.iter().any(new) => 1.0,
+                false => 10.0,
+            };
+            let on = |fd: RawFd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let mut fds = vec![on(self.fan.as_raw_fd())];
+            for h in self.held.iter().filter(|h| !busy(h)) {
+                fds.push(on(h.who.process.as_raw_fd()));
+                if let Script::Pipe(pipe, _) = &h.script {
+                    fds.push(on(pipe.as_raw_fd()));
+                }
+            }
             unsafe {
                 libc::alarm(0);
-                libc::poll(&mut fd, 1, wait as libc::c_int);
+                libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait as libc::c_int);
                 libc::alarm(WATCHDOG);
             }
             self.events()?;
@@ -433,11 +472,15 @@ impl Vet {
             Some((path, args)) if is_interpreter(base(&path)) => source(shell, &args),
             _ => Source::Elsewhere,
         };
+        let mut idle = false;
         let held = match source {
             Source::Open(fd) if fd != 1 && fd != 2 => pipe_of(pid, fd).and_then(|name| match self.writer(pid, &name) {
                 Writer::Download(from) => Some((Some(from), Err((fd, name)))),
                 Writer::Unclear | Writer::Gone => Some((None, Err((fd, name)))),
-                Writer::Other => None,
+                Writer::Other => {
+                    idle = true;
+                    Some((None, Err((fd, name))))
+                }
             }),
             Source::Text(text) => {
                 let by = [parent(pid), pid];
@@ -463,11 +506,14 @@ impl Vet {
                 _ => return self.answer(&who.event, true),
             },
         };
-        let own = self.held.iter().filter(|h| h.who.user == who.user).count();
-        if own >= MAX_HELD || self.held.len() >= MAX_HELD_ALL {
+        if idle && self.held.len() >= MAX_HELD_ALL {
+            return self.answer(&who.event, true);
+        }
+        let own = self.held.iter().filter(|h| h.who.user == who.user && !h.idle).count();
+        if !idle && (own >= MAX_HELD || self.held.len() >= MAX_HELD_ALL) {
             return self.stop(&who, from.as_deref(), &["too many downloads feed a shell at once".into()]);
         }
-        self.held.push(Held { who, script, from, since: time::awake(), check: None });
+        self.held.push(Held { who, script, from, feeders: Vec::new(), idle, told: false, since: time::awake(), check: None });
         self.look_again();
     }
 
@@ -571,7 +617,13 @@ impl Vet {
                 let (mut filled, mut ended) = state(pipe);
                 let waited = time::awake() - h.since;
                 if h.from.is_none() {
-                    match self.writer(h.who.pid, name) {
+                    for f in feeders(h.who.pid, name) {
+                        if h.feeders.len() < MAX_FEEDERS && !h.feeders.contains(&f) {
+                            h.feeders.push(f);
+                        }
+                    }
+                    let writer = if h.idle { Writer::Other } else { self.writer(h.who.pid, name) };
+                    match writer {
                         Writer::Download(from) => h.from = Some(from),
                         Writer::Unclear if filled == 0 && !ended || waited < GRACE => {}
                         Writer::Gone => {
@@ -579,6 +631,7 @@ impl Vet {
                             let above = std::iter::successors(Some(h.who.pid), |p| Some(parent(*p)).filter(|p| *p > 1));
                             let above: Vec<i32> = above.take(6).collect();
                             let from = self.recent().find(|d| d.shells.iter().any(|p| above.contains(p))).map(|d| d.from.clone());
+                            let from = from.or_else(|| self.far_end(&h.feeders));
                             if from.is_none() || !ended && waited > PATIENCE {
                                 self.answer(&h.who.event, true);
                                 continue;
@@ -590,10 +643,24 @@ impl Vet {
                             }
                         }
                         _ => {
-                            self.answer(&h.who.event, true);
-                            continue;
+                            h.idle = true;
+                            if filled == 0 && !ended {
+                                self.held.push(h);
+                                continue;
+                            }
+                            h.from = self.far_end(&h.feeders);
+                            if h.from.is_none() {
+                                self.answer(&h.who.event, true);
+                                continue;
+                            }
+                            h.idle = false;
                         }
                     }
+                }
+                if let Some(from) = h.from.as_ref().filter(|_| !h.told && !ended && waited > LONG) {
+                    h.told = true;
+                    let from = short(&plain(from), 200);
+                    let _ = h.who.tell(&format!("rasd: {} starts once all of the script from {from} is here and was checked\n", h.who.program));
                 }
                 if filled > MAX_SCRIPT || !ended && !make_room(pipe, filled) {
                     self.stop(&h.who, h.from.as_deref(), &["it is too long to read".into()]);
@@ -616,6 +683,11 @@ impl Vet {
             }
             self.held.push(h);
         }
+    }
+
+    fn far_end(&self, feeders: &[(i32, u64)]) -> Option<String> {
+        let live = feeders.iter().find_map(|f| wired::talks_to(f.0));
+        live.or_else(|| connect::talked_to(&self.kernel, feeders)).map(|to| to.to_string())
     }
 
     fn stop(&mut self, who: &Waiting, from: Option<&str>, why: &[String]) {

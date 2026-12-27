@@ -2,7 +2,9 @@ use super::Guard;
 use super::cause::Suspect;
 use super::connect::{self, CHECK};
 use super::programs;
-use std::collections::VecDeque;
+use super::starts::Start;
+use crate::time;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::FileTypeExt;
@@ -18,6 +20,20 @@ const MAX_NEAR: usize = 32;
 #[derive(Default)]
 pub struct Wired {
     shells: VecDeque<(Suspect, u8)>,
+    piped: VecDeque<Piped>,
+    fed: VecDeque<Fed>,
+}
+
+struct Piped {
+    process: (i32, u64),
+    path: String,
+    pipes: [Option<u64>; 2],
+}
+
+struct Fed {
+    since: f64,
+    shell: Suspect,
+    pipe: u64,
 }
 
 fn far_end(pid: i32, file: &str, other: fn(IpAddr) -> bool) -> Option<SocketAddr> {
@@ -48,6 +64,10 @@ fn remote(text: &str) -> Option<SocketAddr> {
 
 fn open(pid: i32, fd: u32) -> String {
     fs::read_link(format!("/proc/{pid}/fd/{fd}")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+pub fn talks_to(pid: i32) -> Option<SocketAddr> {
+    connected(pid, &files(pid), connect::is_other)
 }
 
 pub(super) fn peers(pid: i32) -> Vec<SocketAddr> {
@@ -152,6 +172,55 @@ impl Wired {
         }
     }
 
+    pub fn saw_pipes(&mut self, s: &Start, suspect: &Suspect) {
+        const KEPT: usize = 2048;
+        if s.pipes == [None, None] {
+            return;
+        }
+        let path = suspect.path.clone().unwrap_or_else(|| s.path.clone());
+        let shell = SHELLS.contains(&s.path.rsplit('/').next().unwrap_or_default());
+        if let Some(pipe) = s.pipes[0].filter(|_| shell && reads_input(s.args.iter().filter(|a| !a.is_empty()).map(String::as_bytes))) {
+            self.fed.push_back(Fed { since: time::awake(), shell: suspect.clone(), pipe });
+            self.fed.drain(..self.fed.len().saturating_sub(WAITING));
+        }
+        self.piped.push_back(Piped { process: (s.pid, s.start), path, pipes: s.pipes });
+        self.piped.drain(..self.piped.len().saturating_sub(KEPT));
+    }
+
+    fn feeder(&self, pipe: u64, talking: &HashMap<(i32, u64), (IpAddr, u16)>) -> Option<(&Piped, SocketAddr)> {
+        const FAR_UP: usize = 6;
+        let (mut pipes, mut seen) = (vec![pipe], HashSet::new());
+        for _ in 0..FAR_UP {
+            let before: Vec<&Piped> = self.piped.iter().filter(|p| p.pipes[1].is_some_and(|out| pipes.contains(&out))).collect();
+            if let Some(found) = before.iter().find_map(|p| Some((*p, SocketAddr::from(*talking.get(&p.process)?)))) {
+                return Some(found);
+            }
+            pipes = before.iter().filter_map(|p| p.pipes[0]).filter(|p| seen.insert(*p)).collect();
+        }
+        None
+    }
+
+    pub fn match_fed(&mut self, g: &mut Guard, talking: &HashMap<(i32, u64), (IpAddr, u16)>) {
+        const PATIENCE: f64 = 30.0;
+        for f in std::mem::take(&mut self.fed) {
+            let Some((by, to)) = self.feeder(f.pipe, talking).map(|(p, to)| (p.path.clone(), to)) else {
+                if time::awake() - f.since < PATIENCE {
+                    self.fed.push_back(f);
+                }
+                continue;
+            };
+            if g.allowed(&by) {
+                continue;
+            }
+            let shell = f.shell.path.clone().unwrap_or_default();
+            let key = format!("wired {by} {to}");
+            g.blaming(f.shell, |g| match connect::is_unusual((to.ip(), to.port())) {
+                true => g.report(CHECK, &key, format!("{shell} takes its commands from {to}, through {by}: another computer may be in control of this one")),
+                false => g.note(CHECK, &format!("fed {key}"), format!("{shell} ran what {by} took from {to}")),
+            });
+        }
+    }
+
     pub fn look(&mut self, g: &mut Guard) {
         self.shells.retain_mut(|(suspect, left)| {
             *left -= 1;
@@ -165,7 +234,7 @@ impl Wired {
             if direct || !is_login(through) && !g.allowed(&by) {
                 let how = if direct { "its input is that connection, started by" } else { "through" };
                 let text = format!("{shell} takes its commands from {to}, {how} {by}: another computer may be in control of this one");
-                let key = format!("wired {by} {}", to.ip());
+                let key = format!("wired {by} {to}");
                 g.blaming(suspect.clone(), |g| {
                     g.would_pause(CHECK, &text);
                     g.report(CHECK, &key, text)
@@ -225,6 +294,16 @@ mod tests {
         python.kill().unwrap();
         python.wait().unwrap();
         assert_eq!(found.map(|f| (f.to, f.through)), Some((at, python.id() as i32)));
+    }
+
+    #[test]
+    fn finds_what_feeds_a_shell() {
+        let piped = |pid, pipes| Piped { process: (pid, 1), path: format!("/usr/bin/{pid}"), pipes };
+        let all = [piped(1, [None, Some(10)]), piped(2, [Some(10), Some(11)]), piped(3, [Some(12), Some(12)])];
+        let wired = Wired { piped: all.into(), ..Default::default() };
+        let talking = HashMap::from([((1, 1), ("93.184.216.34".parse().unwrap(), 4444))]);
+        let found = |pipe| wired.feeder(pipe, &talking).map(|f| f.0.process.0);
+        assert_eq!([found(11), found(10), found(12), found(13)], [Some(1), Some(1), None, None]);
     }
 
     #[test]

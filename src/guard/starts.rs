@@ -31,7 +31,8 @@ const ROOT_DEVICE: i16 = ROOT + 8;
 const INTERPRETED: i16 = ROOT + 12;
 const ARGS: i16 = ROOT + 16;
 const ARG_LEN: i16 = 80;
-const NUMBER_AGAIN: i16 = ARGS + 2 * ARG_LEN;
+const PIPES: i16 = ARGS + 2 * ARG_LEN;
+const NUMBER_AGAIN: i16 = PIPES + 16;
 const SIZE: usize = NUMBER_AGAIN as usize + 8;
 
 fn pin(dir: &Path) -> PathBuf {
@@ -169,6 +170,46 @@ fn program(btf: &Btf, ring: &OwnedFd, count: &OwnedFd) -> Result<Vec<[u8; 8]>, E
     }
     a.place(read);
 
+    const FILES: i16 = MINE - 16;
+    const PLACE: i16 = FILES - 8;
+    const KIND: i32 = 0o170000;
+    const PIPE: u32 = 0o010000;
+    let last = a.label();
+    for slot in [PIPES, PIPES + 8] {
+        a.store_value(U64, R7, slot, 0);
+    }
+    let probe = |a: &mut Asm, to: i16, len: i32, from: i16| {
+        a.add(R3, from as i32);
+        a.copy(R1, FP);
+        a.add(R1, to as i32);
+        a.set(R2, len);
+        a.call(Helper::ProbeReadKernel);
+        a.if_not_zero(R0, last);
+    };
+    a.load(U64, R3, R9, at("task_struct", "files")?);
+    a.load(U64, R3, R3, at("files_struct", "fdt")?);
+    a.load(U64, R3, R3, at("fdtable", "fd")?);
+    probe(&mut a, FILES, 16, 0);
+    for i in 0..2 {
+        let next = a.label();
+        a.load(U64, R3, FP, FILES + 8 * i);
+        a.if_zero(R3, next);
+        probe(&mut a, PLACE, 8, at("file", "f_inode")?);
+        a.load(U64, R3, FP, PLACE);
+        a.copy(R6, R3);
+        a.store_value(U64, FP, PLACE, 0);
+        probe(&mut a, PLACE, 2, at("inode", "i_mode")?);
+        a.load(U32, R1, FP, PLACE);
+        a.mask(R1, KIND);
+        a.if_u32_is_not(R1, PIPE, next);
+        a.copy(R3, R6);
+        probe(&mut a, PLACE, 8, at("inode", "i_ino")?);
+        a.load(U64, R1, FP, PLACE);
+        a.store(U64, R7, PIPES + 8 * i, R1);
+        a.place(next);
+    }
+    a.place(last);
+
     a.load(U64, R1, FP, MINE);
     a.store(U64, R7, NUMBER_AGAIN, R1);
     a.place(out);
@@ -195,6 +236,7 @@ pub struct Start {
     pub root: Id,
     pub interpreted: bool,
     pub args: [String; 2],
+    pub pipes: [Option<u64>; 2],
 }
 
 fn parse(b: &[u8; SIZE]) -> Start {
@@ -218,6 +260,7 @@ fn parse(b: &[u8; SIZE]) -> Start {
         root: Id { device: four(ROOT_DEVICE), inode: eight(ROOT) },
         interpreted: four(INTERPRETED) != 0,
         args: [0, 1].map(|i| text(ARGS + i * ARG_LEN, ARG_LEN)),
+        pipes: [0, 8].map(|i| Some(eight(PIPES + i)).filter(|p| *p != 0)),
     }
 }
 

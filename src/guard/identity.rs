@@ -194,7 +194,7 @@ mod tests {
         let users = own_users().unwrap() as u32;
         let start = |path: String, file: Option<Id>, interpreted: bool| Start {
             pid: i32::MAX, uid: 1000, start: 1, parent: i32::MAX, parent_name: "sh".into(), path, deleted: false, parent_deleted: false,
-            file_system: 0, folder: 0, space: 0, file: file.unwrap_or_default(), users, root: Id::default(), interpreted, args: Default::default(),
+            file_system: 0, folder: 0, space: 0, file: file.unwrap_or_default(), users, root: Id::default(), interpreted, args: Default::default(), pipes: [None, None],
         };
         std::os::unix::fs::symlink(&deep, dir.join("m")).unwrap();
         let turns = format!("{}/m/{up}usr/bin/env", dir.display());

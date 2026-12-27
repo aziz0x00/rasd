@@ -600,7 +600,7 @@ mod tests {
         let start = |path: &str| Start {
             pid: i32::MAX, uid: 1000, start: 1, parent: i32::MAX, parent_name: "sh".into(), path: path.into(),
             deleted: false, parent_deleted: false, file_system: 0xef53, folder: 0xef53, space: 0,
-            file: Default::default(), users: 0, root: Default::default(), interpreted: false, args: Default::default(),
+            file: Default::default(), users: 0, root: Default::default(), interpreted: false, args: Default::default(), pipes: [None, None],
         };
         let check = |s: Start| {
             let mut g = Guard::for_test("noted");

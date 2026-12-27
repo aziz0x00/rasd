@@ -3,7 +3,7 @@ pub mod bait;
 mod built;
 mod cause;
 pub(crate) mod code;
-mod connect;
+pub(crate) mod connect;
 mod containers;
 pub mod defend;
 mod folders;
@@ -11,7 +11,7 @@ mod install;
 pub(crate) mod json;
 mod log;
 mod losses;
-mod wired;
+pub(crate) mod wired;
 mod writers;
 pub(crate) mod managers;
 mod network;
@@ -925,6 +925,7 @@ impl Run {
                 self.g.blaming(suspect.clone(), |g| install::check(g, &dir));
             }
             self.wired.saw(&suspect);
+            self.wired.saw_pipes(s, &suspect);
             let (pid, parent, exe) = (s.pid, s.parent, suspect.path.clone());
             self.recent.push_back((s.start, suspect));
             if let Some(exe) = exe {
@@ -1126,6 +1127,7 @@ impl Run {
             suspect.path.is_some().then_some(suspect)
         };
         let reach = self.connections.look(&mut self.g, &self.kernel, path_of, CONNECT_EVERY as i64);
+        self.wired.match_fed(&mut self.g, &self.connections.talking);
         self.g.log.status(connect::CHECK, reach);
     }
 

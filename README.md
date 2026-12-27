@@ -100,7 +100,7 @@ happened, which program did it, and what started that program. By default, the g
 | New autostart: services, timers, shell files, login keys | ☑️ 50 of 50 | shell files changed and put back at once: quiet list |
 | New rights: administrators, `sudo` rules, SUID | ☑️ 23 of 23 | rights given for a moment: quiet list |
 | Network attacks: false routers and DNS servers, port scans | ☑️ 12 of 12 | attacks already under way on the first visit |
-| Unknown programs online, remote shells, open ports | ☑️ 11 of 11 | `nc \| bash`, renamed tunnels, misused system tools |
+| Unknown programs online, remote shells, open ports | ☑️ 11 of 11 | `bash -c "$(nc …)"`, renamed tunnels, misused system tools |
 | Theft of keys, passwords, browser logins and wallets, AI sign-ins | 🟡 13 of 14 | renamed key files |
 | Malicious packages and extensions | 🟡 21 of 22 | look-alike names, disguised scripts |
 | Hidden and disguised programs | 🟡 6 of 9 | programs only in a temporary or hidden folder |

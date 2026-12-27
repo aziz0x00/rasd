@@ -32,6 +32,7 @@ pub struct Connections {
     done: HashSet<(Process, bool)>,
     unknown: HashSet<(Process, bool)>,
     watched: i64,
+    pub talking: HashMap<Process, (IpAddr, u16)>,
 }
 
 fn is_far(addr: IpAddr) -> bool {
@@ -92,6 +93,19 @@ fn peer(k: &[u8; PEER_KEY]) -> (Process, IpAddr, u16, bool) {
     ((pid, start), addr, u16::from_ne_bytes([k[4], k[5]]), k[7] != 0)
 }
 
+pub fn talked_to(dir: &Path, who: &[(i32, u64)]) -> Option<SocketAddr> {
+    let tick = 1_000_000_000 / crate::procfs::ticks_per_second().max(1);
+    let table = open_map(&peer_pin(dir)).ok()?;
+    let mut found = None;
+    let _ = Reader::<PEER_KEY, PEER_VALUE>::new(PEERS).read(&table, |k, _| {
+        let ((pid, start), addr, port, _) = peer(k);
+        if is_other(addr) && who.iter().any(|w| w.0 == pid && w.1.abs_diff(start / tick) <= 1) {
+            found = Some(SocketAddr::new(addr, port));
+        }
+    });
+    found
+}
+
 fn in_container(pid: i32) -> bool {
     if let (Some(own), Some(its)) = (space("self"), space(&pid.to_string())) {
         return own != its && programs::contained(pid) != Some(false);
@@ -107,7 +121,7 @@ enum Outcome {
     NoPackages,
 }
 
-fn is_unusual(to: (IpAddr, u16)) -> bool {
+pub(super) fn is_unusual(to: (IpAddr, u16)) -> bool {
     is_far(to.0) && !USUAL_PORTS.contains(&to.1)
 }
 
@@ -273,6 +287,7 @@ impl Connections {
             return OFF.into();
         }
         self.done.retain(|d| talking.contains_key(&d.0));
+        self.talking.clone_from(&talking);
         let before_this = std::mem::take(&mut self.unknown);
         let before = g.log.memory.get("state", "connections").and_then(|t| t.parse::<i64>().ok()).unwrap_or(0);
         self.watched += passed;
