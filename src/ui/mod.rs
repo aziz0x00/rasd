@@ -118,6 +118,7 @@ struct Link {
     peer: Peer,
     bytes: [u64; 2],
     seen: Option<(i64, i64)>,
+    open: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -812,6 +813,9 @@ impl Ui {
         if self.mode == Mode::Go && self.input.bytes().any(|b| b.is_ascii_digit()) {
             self.outside.look();
         }
+        if matches!(self.open.last(), Some(Open::App(_) | Open::Process(..))) {
+            self.outside.look();
+        }
         if page == Some(View::Ways) {
             self.outside.look();
             let rows = self.port_rows();
@@ -939,11 +943,11 @@ impl Ui {
     }
 
     fn list_links(&mut self) {
-        let live = |t: &crate::net::counters::Talk| Link { app: t.app.clone(), peer: t.peer, bytes: t.bytes, seen: None };
+        let live = |t: &crate::net::counters::Talk| Link { app: t.app.clone(), peer: t.peer, bytes: t.bytes, seen: None, open: None };
         self.links = match self.open.last() {
             Some(Open::App(app)) => {
                 let peers = self.history.talks.by_app.get(app).into_iter().flatten();
-                peers.map(|(peer, bytes)| Link { app: app.clone(), peer: *peer, bytes: *bytes, seen: None }).collect()
+                peers.map(|(peer, bytes)| Link { app: app.clone(), peer: *peer, bytes: *bytes, seen: None, open: None }).collect()
             }
             Some(Open::Process(pid, start, _)) if self.live.find(*pid).is_some_and(|p| p.0 == *start) => {
                 self.live.talks.iter().map(live).collect()
@@ -952,7 +956,7 @@ impl Ui {
                 let past = self.history.contacts(*addr).into_iter().flatten();
                 let mut all: HashMap<(App, Peer), Link> = past
                     .map(|((app, peer), (bytes, first, last))| {
-                        let link = Link { app: app.clone(), peer: *peer, bytes: *bytes, seen: Some((*first, *last)) };
+                        let link = Link { app: app.clone(), peer: *peer, bytes: *bytes, seen: Some((*first, *last)), open: None };
                         ((app.clone(), *peer), link)
                     })
                     .collect();
@@ -968,7 +972,7 @@ impl Ui {
                 let past = self.history.talks.by_app.iter().flat_map(|(app, peers)| peers.iter().map(move |p| (app, p)));
                 let mut all: HashMap<(App, Peer), Link> = past
                     .map(|(app, (peer, bytes))| {
-                        ((app.clone(), *peer), Link { app: app.clone(), peer: *peer, bytes: *bytes, seen: None })
+                        ((app.clone(), *peer), Link { app: app.clone(), peer: *peer, bytes: *bytes, seen: None, open: None })
                     })
                     .collect();
                 for t in &self.live.talks {
@@ -983,18 +987,37 @@ impl Ui {
             let key = |l: &Link| (l.peer == OTHERS, std::cmp::Reverse(l.bytes[0].saturating_add(l.bytes[1])), l.peer);
             key(a).cmp(&key(b)).then_with(|| a.app.cmp(&b.app))
         });
+        self.links.splice(0..0, self.listening());
         let section = if matches!(self.open.last(), Some(Open::Address(_))) { 0 } else { LINKS };
         self.all_links = self.links.clone();
         if let Some(f) = self.sieve(section).cloned() {
             let names = &self.history.names;
             self.links.retain(|l| {
-                let (address, kind) = pages::parts(&l.peer);
+                let (address, kind) = match l.open {
+                    Some(word) => (word.to_string(), if l.peer.udp { "udp" } else { "tcp" }.to_string()),
+                    None => pages::parts(&l.peer),
+                };
                 f.fits(&[&*l.app, &address, &kind, names.of(l.peer.addr).unwrap_or_default()], Some(l.peer.port))
             });
         }
         let same = |l: &Link| self.linked.as_ref().is_some_and(|k| k.0 == l.app && k.1 == l.peer);
         let place = self.links.iter().position(same);
         self.link = place.unwrap_or(self.link.min(self.links.len().saturating_sub(1)));
+    }
+
+    fn listening(&self) -> Vec<Link> {
+        let pids: Vec<(i32, &App)> = match self.open.last() {
+            Some(Open::App(app)) => self.live.tasks.iter().filter(|t| t.app == *app).map(|t| (t.pid, app)).collect(),
+            Some(Open::Process(pid, ..)) => self.live.tasks.iter().filter(|t| t.pid == *pid).map(|t| (t.pid, &t.app)).collect(),
+            _ => return Vec::new(),
+        };
+        let row = |p: &outside::Port| {
+            let (_, app) = pids.iter().find(|k| p.owner.pid == Some(k.0))?;
+            let addr = p.addr.parse().unwrap_or(IpAddr::from([0; 4]));
+            let peer = Peer { addr, port: p.port, udp: !p.tcp, incoming: true };
+            Some(Link { app: (*app).clone(), peer, bytes: [0; 2], seen: None, open: Some(p.word()) })
+        };
+        self.ports().iter().filter_map(row).collect()
     }
 
     fn select_link(&mut self, i: usize) {
@@ -1996,7 +2019,9 @@ impl Ui {
         } else if self.in_links() {
             self.select_link(self.link);
             let Some(link) = self.links.get(self.link) else { return };
-            if matches!(self.open.last(), Some(Open::Address(_))) {
+            if link.open.is_some() {
+                self.act(Act::PortNumber(link.peer.port));
+            } else if matches!(self.open.last(), Some(Open::Address(_))) {
                 self.act(Act::Open(link.app.clone()));
             } else if !link.peer.addr.is_unspecified() {
                 self.act(Act::Address(link.peer.addr));
@@ -2678,7 +2703,7 @@ mod tests {
             (sys[CPUS], sys[NET_SECS]) = (4, counted);
             let mut cols = [0; APP_COLS];
             (cols[CPU], cols[NET_RX], cols[NET_TX]) = (100, (3 * counted) << 10, counted << 10);
-            let apps = vec![("brave".into(), cols)];
+            let apps = vec![("made-up".into(), cols)];
             Row { ts: ts - ago * HOUR, secs: 3600, sys, peak_ts: ts, peak_app: None, apps }
         };
         let file = |tier: &str, ts: i64, len: usize| {
@@ -2691,7 +2716,7 @@ mod tests {
             data.extend(codec::encode(&[r], 3).unwrap());
             std::fs::write(path, data).unwrap();
         }
-        let talks = vec![talk("brave", [5 << 20, 1 << 20])];
+        let talks = vec![talk("made-up", [5 << 20, 1 << 20])];
         std::fs::write(file("talks", ts - 2 * HOUR, 10), log::encode(&[(ts - 2 * HOUR, talks)], 3).unwrap()).unwrap();
 
         let mut ui = ui(store);
@@ -2700,7 +2725,7 @@ mod tests {
         ui.sort = NET;
         ui.go(ts - 3 * HOUR);
         assert!(text(&mut ui).contains("n/a"));
-        ui.act(Act::Open("brave".into()));
+        ui.act(Act::Open("made-up".into()));
         ui.range = ALL;
         let page = text(&mut ui);
         for part in ["50% measured", "14.2 MB", "203.0.113.7", "tcp 443", "5.1 MB in", "1.0 MB out"] {
@@ -2710,11 +2735,11 @@ mod tests {
         assert!(ui.in_links() && ui.focus == LINKS);
         ui.press(Key::Enter);
         let page = text(&mut ui);
-        for part in ["203.0.113.7  internet", "First", "Alerts", "brave", "tcp 443 https", "1.0 MB out"] {
+        for part in ["203.0.113.7  internet", "First", "Alerts", "made-up", "tcp 443 https", "1.0 MB out"] {
             assert!(page.contains(part), "{part} is not in:\n{page}");
         }
         ui.press(Key::Enter);
-        assert!(ui.app().is_some_and(|a| **a == *"brave"));
+        assert!(ui.app().is_some_and(|a| **a == *"made-up"));
         ui.press(Key::Esc);
         assert!(matches!(ui.open.last(), Some(Open::Address(_))));
         ui.press(Key::Esc);

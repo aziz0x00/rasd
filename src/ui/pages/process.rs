@@ -408,7 +408,8 @@ fn connections(ui: &Ui, c: &mut Canvas, a: Area) {
             None if !live => "Not measured",
             _ => "None",
         };
-        c.put(a.x, a.y, text, t.dim);
+        let text = listener(ui).unwrap_or_else(|| text.into());
+        c.put(a.x, a.y, &cut(&text, a.w), t.dim);
         return;
     }
     let names = &ui.history.names;
@@ -439,6 +440,33 @@ fn connections(ui: &Ui, c: &mut Canvas, a: Area) {
     });
 }
 
+fn listener(ui: &Ui) -> Option<String> {
+    let pid = ui.process()?;
+    let parent = ui.live.tasks.iter().find(|t| t.pid == pid)?.parent;
+    let ports = ui.ports();
+    ui.live.tasks.iter().filter(|t| t.parent == pid || t.pid == parent).find_map(|t| {
+        let p = ports.iter().find(|p| p.owner.pid == Some(t.pid))?;
+        let kin = if t.pid == parent { "Parent" } else { "Child" };
+        Some(format!("{kin} {} listens on {} {}", t.pid, if p.tcp { "tcp" } else { "udp" }, p.port))
+    })
+}
+
+fn listens(ui: &Ui, c: &mut Canvas, a: Area, l: &Link, word: &str, y: i32, on: bool) {
+    let t = ui.theme;
+    c.put(a.x, y, "listening", t.dim);
+    c.put(a.x + 11, y, if l.peer.udp { "udp" } else { "tcp" }, t.faint);
+    c.right_bold(a.x + 20, y, &l.peer.port.to_string(), t.strong);
+    let addr = if l.peer.addr.is_unspecified() { "any".into() } else { l.peer.addr.to_string() };
+    let end = (a.x + a.w.min(78)).min(a.x + 60);
+    let w = end - len(word) - a.x - 24;
+    if on { c.slide(a.x + 22, y, w, &addr, t.text) } else { c.put(a.x + 22, y, &cut(&addr, w), t.text) };
+    let color = match word {
+        "open" | "network" => t.res[NET],
+        _ => t.dim,
+    };
+    c.right(end, y, word, color);
+}
+
 pub fn links(ui: &Ui, c: &mut Canvas, a: Area, row: impl Fn(&mut Canvas, &Link, i32, bool)) {
     let focus = if matches!(ui.open.last(), Some(Open::Address(_))) { 0 } else { LINKS };
     let from = scrolled(ui.links.len(), a.tall(), ui.link);
@@ -448,7 +476,10 @@ pub fn links(ui: &Ui, c: &mut Canvas, a: Area, row: impl Fn(&mut Canvas, &Link, 
             c.fill(a.x - 1, y, a.w + 1, 1, c.t.pick);
         }
         c.hit(a.x - 1, y, a.w + 1, 1, Act::Link(i));
-        row(c, l, y, on);
+        match l.open {
+            Some(word) => listens(ui, c, a, l, word, y, on),
+            None => row(c, l, y, on),
+        }
     }
     mark(ui, c, Area { w: (a.w - 26).max(0), ..a }, focus);
     edges(c, a, ui.links.len(), from, if ui.focus == focus { ui.link } else { usize::MAX });
