@@ -7,7 +7,7 @@ const KEYS: [(&str, &[(&str, &str)]); 7] = [
     ("Everywhere", &[
         ("1 to 5", "page, again: back"),
         ("tab", "next section"),
-        ("h j k l", "move"),
+        ("↑↓ ←→", "move"),
         ("enter", "in"),
         ("esc", "out"),
         ("^o ^i", "back, forth"),
@@ -19,7 +19,7 @@ const KEYS: [(&str, &[(&str, &str)]); 7] = [
     ("Time", &[("[ ]", "earlier, later"), ("- +", "longer, shorter")]),
     ("Mouse", &[("click", "select, then open"), ("wheel", "move"), ("drag", "copy text")]),
     ("Lists", &[
-        ("h l", "sort column"),
+        ("←→", "sort column"),
         ("r", "reverse"),
         ("g G", "first, last"),
         ("^d ^u", "half page"),
@@ -31,10 +31,10 @@ const KEYS: [(&str, &[(&str, &str)]); 7] = [
         ("n", "priority"),
         ("p", "pause"),
         ("t", "tree"),
-        ("h l", "fold, unfold"),
+        ("←→", "fold, unfold"),
         ("/ @", "one user"),
     ]),
-    ("Process", &[("tab", "tree, or the rest"), ("h l", "switch the rest")]),
+    ("Process", &[("tab", "tree, or the rest"), ("←→", "switch the rest")]),
     ("Alerts", &[("x", "clear"), ("X", "clear all"), ("c", "let a paused one go on"), ("E", "end a paused one")]),
 ];
 const FIRST: usize = 3;
@@ -125,7 +125,7 @@ pub fn draw(ui: &Ui, c: &mut Canvas) {
             let a = window(c, if two { 72 } else { 44 }, tall + 4);
             let hidden = help_hidden(ui.size);
             c.bold(a.x, a.y, "Keys", t.strong);
-            let keys = [("j k", "scroll"), ("esc", "close")];
+            let keys = [("↑↓", "scroll"), ("esc", "close")];
             hints(c, a.x + a.w, a.y, &keys[(hidden == 0) as usize..]);
             let top = a.y + 2;
             let start = top - ui.pick.min(hidden) as i32;
@@ -226,7 +226,7 @@ pub fn draw(ui: &Ui, c: &mut Canvas) {
             let values = ui.config.values();
             let a = window(c, 58, values.len() as i32 + 6);
             c.bold(a.x, a.y, "Settings", t.strong);
-            hints(c, a.x + a.w, a.y, &[("h l", "change"), ("esc", "close")]);
+            hints(c, a.x + a.w, a.y, &[("←→", "change"), ("esc", "close")]);
             for (i, ((name, value), (_, note))) in values.iter().zip(config::NAMES).enumerate() {
                 let y = a.y + 2 + i as i32;
                 choice(ui, c, a, i, name);

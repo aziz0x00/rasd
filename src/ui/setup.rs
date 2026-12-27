@@ -1197,7 +1197,7 @@ impl Screen {
             }
         }
         if found.len() > room && y < end {
-            c.put(13, y, &format!("{} in all; j and k move", found.len()), t.dim);
+            c.put(13, y, &format!("{} in all; ↑↓ move", found.len()), t.dim);
             y += 1;
         }
         y + 1
@@ -1279,21 +1279,21 @@ impl Screen {
         let keys: &[(&str, &str, Key)] = match self.page {
             _ if self.busy.is_some() => &[],
             Page::Main if !self.changes().is_empty() => &[
-                ("j k", "move", Key::Char('j')), ("space", "switch", Key::Char(' ')), ("a", "apply", Key::Char('a')),
+                ("↑↓", "move", Key::Char('j')), ("space", "switch", Key::Char(' ')), ("a", "apply", Key::Char('a')),
                 ("c", "commands", Key::Char('c')), ("q", "leave", Key::Char('q')),
             ],
             Page::Main => &[
-                ("j k", "move", Key::Char('j')), ("space", "switch", Key::Char(' ')), ("c", "commands", Key::Char('c')), ("q", "leave", Key::Char('q')),
+                ("↑↓", "move", Key::Char('j')), ("space", "switch", Key::Char(' ')), ("c", "commands", Key::Char('c')), ("q", "leave", Key::Char('q')),
             ],
             Page::Agents(_) if self.typing.is_some() => &[("enter", "use it", Key::Enter), ("esc", "back", Key::Esc)],
             Page::Agents(_) | Page::Defend(..) => &[("enter", "choose", Key::Enter), ("esc", "back", Key::Esc)],
-            Page::All(_) => &[("j k", "move", Key::Char('j')), ("esc", "back", Key::Esc)],
-            Page::Results if self.inside && self.scan.as_ref().is_some_and(|s| s.found.is_some()) => &[("j k", "why and fix", Key::Char('j')), ("enter", "back to Rasd", Key::Enter), ("b", "change", Key::Char('b'))],
-            Page::Results if self.scan.as_ref().is_some_and(|s| s.found.is_some()) => &[("j k", "why and fix", Key::Char('j')), ("enter", "open Rasd", Key::Enter), ("b", "change", Key::Char('b')), ("q", "quit", Key::Char('q'))],
+            Page::All(_) => &[("↑↓", "move", Key::Char('j')), ("esc", "back", Key::Esc)],
+            Page::Results if self.inside && self.scan.as_ref().is_some_and(|s| s.found.is_some()) => &[("↑↓", "why and fix", Key::Char('j')), ("enter", "back to Rasd", Key::Enter), ("b", "change", Key::Char('b'))],
+            Page::Results if self.scan.as_ref().is_some_and(|s| s.found.is_some()) => &[("↑↓", "why and fix", Key::Char('j')), ("enter", "open Rasd", Key::Enter), ("b", "change", Key::Char('b')), ("q", "quit", Key::Char('q'))],
             Page::Results if self.inside => &[("enter", "back to Rasd", Key::Enter), ("b", "change", Key::Char('b'))],
             Page::Results => &[("enter", "open Rasd", Key::Enter), ("b", "change", Key::Char('b')), ("q", "quit", Key::Char('q'))],
             Page::Leave => &[("enter", "choose", Key::Enter), ("esc", "back", Key::Esc)],
-            Page::Unapplied(_) => &[("j k", "move", Key::Char('j')), ("enter", "choose", Key::Enter), ("esc", "stay", Key::Esc)],
+            Page::Unapplied(_) => &[("↑↓", "move", Key::Char('j')), ("enter", "choose", Key::Enter), ("esc", "stay", Key::Esc)],
         };
         let mut x = c.w + 1 - keys.iter().map(|k| len(k.0) + len(k.1) + 4).sum::<i32>();
         let y = c.h - 2;

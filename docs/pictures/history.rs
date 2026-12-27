@@ -39,15 +39,15 @@ fn row(ts: i64, step: i64) -> Option<Row> {
     }
     let (work, evening) = moods(ts);
     let apps = [
-        ("cargo", 430.0, 2400.0, 700.0, 8.0, work),
-        ("brave", 55.0, 2600.0, 40.0, 110.0, work * 0.6 + evening),
+        ("cargo", 430.0, 2400.0, 60.0, 1.2, work),
+        ("brave", 55.0, 2600.0, 12.0, 40.0, work * 0.6 + evening),
         ("hyprland", 3.5, 124.0, 0.0, 0.0, 0.7),
-        ("container:postgres", 20.0, 640.0, 40.0, 0.0, work),
+        ("container:postgres", 20.0, 640.0, 8.0, 0.0, work),
         ("service:docker", 0.6, 90.0, 3.0, 0.0, work),
-        ("spotify", 9.0, 500.0, 4.0, 8.0, work * 0.5 + evening * 0.7),
-        ("nvim", 45.0, 1840.0, 12.0, 0.0, work),
+        ("spotify", 9.0, 500.0, 2.0, 8.0, work * 0.5 + evening * 0.7),
+        ("nvim", 45.0, 1840.0, 1.0, 0.0, work),
         ("ghostty", 3.0, 160.0, 0.0, 0.0, 0.6),
-        ("service:syncthing", 1.2, 72.0, 6.0, 4.0, 0.4),
+        ("service:syncthing", 1.2, 72.0, 2.0, 4.0, 0.4),
         ("blender", 1150.0, 9000.0, 120.0, 0.0, if chance(day, 71) > 0.95 { evening } else { 0.0 }),
         ("kernel", 6.0, 0.0, 0.0, 0.0, 0.7),
     ];
@@ -76,7 +76,7 @@ fn row(ts: i64, step: i64) -> Option<Row> {
     (sys[CPU], sys[CPU_PEAK]) = (sys[CPU].min(118_000), sys[CPU_PEAK].min(120_000));
     sys[MEM] = (sys[MEM] + (2 << 20)).min(31 << 20);
     let apps = sys[NET_RX];
-    sys[NET_RX] = apps.max(((work + 2.0 * evening) * 130_000.0 * drift(ts, step, 7) * step as f64) as u64);
+    sys[NET_RX] = apps.max(((work + 2.0 * evening) * 50_000.0 * drift(ts, step, 7) * step as f64) as u64);
     sys[NET_TX] = sys[NET_RX] / 9;
     let peak_app = used.iter().max_by_key(|a| a.1[CPU_PEAK]).map(|a| a.0.clone());
     let peak_ts = ts + (chance(ts, 5) * step as f64) as i64;
@@ -142,7 +142,7 @@ fn talks((app, cols): &(App, [u64; APP_COLS])) -> Vec<Talk> {
 fn names() -> String {
     let of = [
         ("cargo", ["static.crates.io", "index.crates.io", "github.com", "codeload.github.com"]),
-        ("brave", ["en.wikipedia.org", "docs.rs", "news.ycombinator.com", "archlinux.org"]),
+        ("brave", ["video.example.com", "meet.example.com", "docs.rs", "en.wikipedia.org"]),
         ("spotify", ["audio.example.com", "images.example.com", "api.example.com", "login.example.com"]),
         ("service:syncthing", ["relay.example.net", "discovery.example.net", "nas.example.net", "phone.example.net"]),
     ];

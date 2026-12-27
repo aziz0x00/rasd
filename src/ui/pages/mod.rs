@@ -208,7 +208,7 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
     let period = ["day", "week", "month", "year", ""][ui.range];
     match (ui.open.last(), ui.view) {
         (Some(Open::App(_)), _) => {
-            key("j k", "move", Key::Char('j'));
+            key("↑↓", "move", Key::Char('j'));
             if ui.focus < 2 {
                 key("enter", "open", Key::Enter);
             }
@@ -225,7 +225,7 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
             }
         }
         (Some(Open::Address(_) | Open::Cause(_)), _) => {
-            key("j k", "move", Key::Char('j'));
+            key("↑↓", "move", Key::Char('j'));
             key("enter", "open", Key::Enter);
             if let Some(Open::Address(addr)) = ui.open.last()
                 && ui.history.names.all_of(*addr).nth(1).is_some()
@@ -234,13 +234,13 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
             }
         }
         (Some(Open::File(_)), _) => {
-            key("j k", "move", Key::Char('j'));
+            key("↑↓", "move", Key::Char('j'));
             if ui.file.as_ref().is_some_and(|f| f.folder && !f.lines.is_empty()) {
                 key("enter", "open", Key::Enter);
             }
         }
         (Some(Open::Process(..)), _) => {
-            key("j k", "move", Key::Char('j'));
+            key("↑↓", "move", Key::Char('j'));
             let shown = ui.inside.as_ref().is_some_and(|i| i.shown.is_some());
             let what = match ui.focus {
                 0 => (ui.kin() != ui.process()).then_some("open"),
@@ -253,7 +253,7 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
                 key("enter", what, Key::Enter);
             }
             if ui.focus > 0 {
-                key("h l", "switch", Key::Char('l'));
+                key("←→", "switch", Key::Char('l'));
             }
             key("tab", "section", Key::Tab);
             if !ui.chosen().is_empty() {
@@ -262,19 +262,19 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
             }
         }
         (_, View::Home) if ui.in_map() => {
-            key("hjkl", "hour", Key::Char('l'));
+            key("↑↓←→", "hour", Key::Char('l'));
             key("enter", "open", Key::Enter);
             key("tab", "section", Key::Tab);
         }
         (_, View::Home) if ui.focus > 0 => {
-            key("j k", "move", Key::Char('j'));
+            key("↑↓", "move", Key::Char('j'));
             key("enter", "sort", Key::Enter);
             key("tab", "section", Key::Tab);
         }
         (_, View::Home) | (_, View::Processes) => {
-            key("j k", "move", Key::Char('j'));
+            key("↑↓", "move", Key::Char('j'));
             let tree = ui.tree && ui.view == View::Processes && ui.filter.is_empty();
-            key("h l", if tree { "fold" } else { "sort" }, Key::Char('l'));
+            key("←→", if tree { "fold" } else { "sort" }, Key::Char('l'));
             key("enter", "open", Key::Enter);
             if section {
                 key("tab", "section", Key::Tab);
@@ -292,12 +292,12 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
         }
         (_, View::History) => {
             if ui.focus > 0 {
-                key("j k", "move", Key::Char('j'));
-                key("h l", "sort", Key::Char('l'));
+                key("↑↓", "move", Key::Char('j'));
+                key("←→", "sort", Key::Char('l'));
                 key("enter", "open", Key::Enter);
                 key("tab", "chart", Key::Tab);
             } else {
-                let (keys, unit) = [("h l", "hour"), ("hjkl", "hour"), ("h l", "day"), ("hjkl", "day"), ("h l", "month")][ui.range];
+                let (keys, unit) = [("←→", "hour"), ("↑↓←→", "hour"), ("←→", "day"), ("↑↓←→", "day"), ("←→", "month")][ui.range];
                 key(keys, unit, Key::Char('l'));
                 if ui.range != DAYS {
                     key("enter", "open", Key::Enter);
@@ -310,13 +310,13 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
             }
         }
         (_, View::Ways) => {
-            key("j k", "move", Key::Char('j'));
+            key("↑↓", "move", Key::Char('j'));
             key("enter", "open", Key::Enter);
             key("tab", "section", Key::Tab);
         }
         (_, View::Alerts) => {
             if ui.alert_rows() > 0 {
-                key("j k", "move", Key::Char('j'));
+                key("↑↓", "move", Key::Char('j'));
                 key("enter", "open", Key::Enter);
             }
             if let Some(i) = ui.alert_at(ui.alert).filter(|i| *i < ui.alerts.all.len()) {
