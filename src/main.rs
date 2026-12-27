@@ -37,7 +37,9 @@ Usage: rasd [command]
   alerts paused          What it would have paused. or did pause, and what came of it
   alerts continue <n>    Let the program behind this alert go on, if it is paused
   alerts end <n>         End it instead, with all that it started
-  alerts restore <name>  Put back a file that your agent set aside
+  alerts restore <name>  Put back files that your agent changed
+  alerts learned         The false alarms that Rasd learned from your agent
+  alerts forget <number> Unlearn one of them
   agent                  Which AI agent looks at new alerts
   agent <name> [session] Choose it, such as: rasd agent claude. off stops it
   agent run <program>    Pass alerts to a program of your own instead
@@ -71,11 +73,13 @@ fn main() {
         ["alerts"] => alerts(&mut out),
         ["alerts", "quiet"] => quiet(&mut out),
         ["alerts", "paused"] => paused(&mut out),
+        ["alerts", "learned"] => learned(&mut out),
+        ["alerts", "forget", id] => forget(&mut out, id),
         ["alerts", "continue", number] => answer(&mut out, number, true),
         ["alerts", "end", number] => answer(&mut out, number, false),
         ["alerts", "restore", id] => default_dir()
             .ok_or_else(|| "no home directory; set RASD_DIR".into())
-            .and_then(|dir| guard::defend::restore(&dir, id))
+            .and_then(|dir| guard::undo::restore(&dir, id))
             .map(|said| out += &format!("{said}\n"))
             .map_err(Into::into),
         ["agent"] => agents(&mut out),
@@ -445,7 +449,7 @@ fn paused(out: &mut String) -> Done {
     list(out, &paused, &format!("{}/guard/pauses", dir.display()));
     *out += match paused.is_empty() {
         true => "Nothing would have been paused yet.\n",
-        false if guard::pause::is_on() || paused.iter().any(|p| p.check == "Agent") => "",
+        false if guard::pause::is_on() => "",
         false => "\nPausing is off, so this is a record of what would have been paused. rasd setup turns it on.\n",
     };
     waiting(out, &dir);
@@ -506,11 +510,11 @@ fn agent_for(name: &str, session: Option<&str>) -> Done {
     if session.is_some() {
         println!("Alert text becomes part of that session. When you work in it later, with your usual rights, the agent still has it in mind.");
     }
-    let defend = match std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        true => Some(setup::ask(setup::DEFEND, true)?),
+    let act = match std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        true => Some(setup::ask(setup::ACT, true)?),
         false => (!matches!(Choice::current(), Choice::Agent { agent, .. } if agent.id == a.id)).then_some(false),
     };
-    choose(Choice::Agent { agent: a, program, session }, defend)
+    choose(Choice::Agent { agent: a, program, session }, act)
 }
 
 fn own_program(program: &str, args: &[&str]) -> Done {
@@ -522,9 +526,9 @@ fn own_program(program: &str, args: &[&str]) -> Done {
     choose(choice, None)
 }
 
-fn choose(choice: Choice, defend: Option<bool>) -> Done {
+fn choose(choice: Choice, act: Option<bool>) -> Done {
     println!("This is kept in {}, which only root can write.", agent::SETTINGS);
-    setup::choose_agent(&choice, defend)?;
+    setup::choose_agent(&choice, act)?;
     println!("New alerts are passed to {}.", choice.text());
     if !store()?.is_recording() {
         println!("It takes effect once the recorder runs: see rasd setup.");
@@ -550,6 +554,28 @@ fn details(out: &mut String, numbers: &[&str]) -> Done {
     Ok(())
 }
 
+fn learned(out: &mut String) -> Done {
+    let dir = default_dir().ok_or("no home directory; set RASD_DIR")?;
+    for (id, text) in guard::notice::learned(&dir) {
+        *out += &format!("{id:>4}  {text}\n");
+    }
+    *out += match out.is_empty() {
+        true => "No false alarms have been learned.\n",
+        false => "\nThese aren't raised again while the same files do the same. rasd alerts forget <number> unlearns one.\n",
+    };
+    Ok(())
+}
+
+fn forget(out: &mut String, id: &str) -> Done {
+    let dir = default_dir().ok_or("no home directory; set RASD_DIR")?;
+    let id: u64 = id.parse().map_err(|_| "give a number that rasd alerts learned shows")?;
+    if !guard::notice::forget(&dir, id)? {
+        return Err("no false alarm has this number".into());
+    }
+    *out += "Forgotten. It will be raised again.\n";
+    Ok(())
+}
+
 fn talk(number: &str) -> Done {
     let dir = default_dir().ok_or("no home directory; set RASD_DIR")?;
     let number: u64 = number.trim_start_matches('#').parse().map_err(|_| "give a number that rasd alerts shows")?;
@@ -558,8 +584,11 @@ fn talk(number: &str) -> Done {
     let l = l.filter(|l| !l.session.is_empty()).ok_or("no agent session is known for this alert")?;
     let agent = agent::known(&l.agent).ok_or("Rasd doesn't know this agent")?;
     let program = agent::find(agent.id).ok_or_else(|| format!("{} isn't installed", agent.name))?;
-    println!("{} has no tools here. For it to read or act, open session {} yourself.", agent.name, l.session);
-    let error = agent::talk(agent, &program, &l.session).current_dir(&l.folder).exec();
+    let acts = agent::may_act();
+    if !acts {
+        println!("{} has no tools here. For it to read or act, open session {} yourself.", agent.name, l.session);
+    }
+    let error = agent::talk(agent, &program, &l.session, acts).current_dir(&l.folder).exec();
     Err(error.into())
 }
 

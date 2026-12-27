@@ -111,6 +111,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     for thread in [guard, disks].into_iter().flatten() {
         let _ = thread.join();
     }
+    teller.stop();
+    std::thread::sleep(std::time::Duration::from_millis(300));
     closed?;
     Ok(())
 }

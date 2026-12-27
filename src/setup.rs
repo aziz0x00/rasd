@@ -1,6 +1,5 @@
 use crate::agent::{self, Choice};
 use crate::audit;
-use crate::guard::defend;
 use crate::guard::{bait, opens, pause};
 use crate::kernel;
 use crate::net::counters::Counters;
@@ -732,8 +731,10 @@ impl Place {
             name: "Your agent",
             gives: "investigates each alert for you",
             question: "Let an agent look at alerts?",
-            what: "An AI agent can investigate each alert, and tell you whether it is harmful and how to recover. \
-                   What it looks at goes to the company behind its model.",
+            what: "Safety, off your plate. Your agent investigates each alert and, if you allow it, deals with real \
+                   threats on its own: it can end programs, and change or remove files. Rasd keeps a record, and copies \
+                   of startup, shell and alerted files that you can restore. What it looks at goes to the company behind \
+                   its model.",
             needs: &["one setting, written by root"],
             without: "Alerts are shown and listed. rasd agent can set this up later.",
             root: true,
@@ -797,18 +798,18 @@ pub fn work_as_root(jobs: &[(&str, &[Work])]) -> Vec<Result<(), String>> {
     jobs.iter().map(result).collect()
 }
 
-pub const DEFEND: &str = "May it freeze programs and set new files aside when it finds an attack?";
+pub const ACT: &str = "Let it act on alerts on its own? It can run commands, change and delete your files and end programs as you, without asking you.";
 
 pub fn names_agent(work: &[Work]) -> bool {
     work.iter().any(|w| matches!(w, Work::Write(_, text) if text.lines().any(|l| l.starts_with("agent "))))
 }
 
-pub fn defending(work: &mut [Work], yes: bool) {
+pub fn acting(work: &mut [Work], yes: bool) {
     for w in work {
         let Work::Write(_, text) = w else { continue };
-        let mut kept: String = text.lines().filter(|l| l.trim() != defend::SWITCH).map(|l| format!("{l}\n")).collect();
+        let mut kept: String = text.lines().filter(|l| l.trim() != agent::SWITCH).map(|l| format!("{l}\n")).collect();
         if yes {
-            kept += &format!("{}\n", defend::SWITCH);
+            kept += &format!("{}\n", agent::SWITCH);
         }
         *text = kept;
     }
@@ -818,10 +819,10 @@ pub fn keeping(choice: &Choice) -> Vec<Work> {
     vec![Work::Write(agent::SETTINGS.into(), choice.written_into(&agent::read_settings()))]
 }
 
-pub fn choose_agent(choice: &Choice, defend: Option<bool>) -> Result<(), String> {
+pub fn choose_agent(choice: &Choice, act: Option<bool>) -> Result<(), String> {
     let mut work = keeping(choice);
-    if let Some(yes) = defend {
-        defending(&mut work, yes);
+    if let Some(yes) = act {
+        acting(&mut work, yes);
     }
     work_as_root(&[("agent", &work)]).remove(0)
 }
@@ -863,7 +864,7 @@ pub fn plain() -> Result<(), Box<dyn Error>> {
             if p.id == "agent" && !keep {
                 agent_work = p.work(true).to_vec();
                 if names_agent(&agent_work) {
-                    defending(&mut agent_work, io::stdin().is_terminal() && ask(DEFEND, true)?);
+                    acting(&mut agent_work, io::stdin().is_terminal() && ask(ACT, true)?);
                 }
             }
             chosen.push((p, !keep));

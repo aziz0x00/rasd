@@ -27,7 +27,6 @@ pub const CPU_UNKNOWN: usize = 11;
 pub const CPUS: usize = 12;
 pub const MEM_TOTAL: usize = 13;
 pub const NET_SECS: usize = 14;
-/// The battery's level in percent, plus one, so that 0 is no reading.
 pub const BATTERY: usize = 15;
 pub const SYS_COLS: usize = 16;
 const SYS_MERGE: [Merge; SYS_COLS] =

@@ -5,7 +5,8 @@ mod cause;
 pub(crate) mod code;
 pub(crate) mod connect;
 mod containers;
-pub mod defend;
+pub mod notice;
+pub mod undo;
 mod folders;
 mod install;
 pub(crate) mod json;
@@ -119,6 +120,7 @@ pub struct Guard {
     sees_connections: bool,
     shown: VecDeque<f64>,
     notify: bool,
+    strong: bool,
     verified: startup::Verified,
     reported_units: HashMap<PathBuf, Instant>,
     suspect: Option<Suspect>,
@@ -183,12 +185,32 @@ impl Guard {
         done
     }
 
+    fn strongly<T>(&mut self, strong: bool, look: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.strong;
+        self.strong |= strong;
+        let result = look(self);
+        self.strong = before;
+        result
+    }
+
     fn report_again(&mut self, check: &str, mut text: String) -> bool {
         let of = self.suspect.iter().flat_map(|s| [&s.from, &s.path]).flatten().map(String::as_str);
         if let Some(note) = origin::note(of, &text) {
             text += &note;
         }
         let finding = Finding { ts: time::now(), check: check.into(), text };
+        let strong = self.strong || [losses::CHECK, tampering::CHECK].contains(&check);
+        let pins = if strong { None } else { notice::pins(self.suspect.as_ref(), &finding.text) };
+        let dir = self.log.dir().parent().map(Path::to_path_buf).unwrap_or_default();
+        if pins.as_ref().is_some_and(|p| notice::knows(&dir, check, &finding.text, p)) {
+            let text = format!("{} (learned as a false alarm)", finding.text);
+            return self.log.add_quiet(&Finding { text, ..finding }).map(|_| true).unwrap_or(true);
+        }
+        if let Some(pins) = &pins
+            && let Err(e) = notice::pin(&dir, &finding, pins)
+        {
+            say(&format!("can't write down what made a finding: {e}"));
+        }
         let room = self.log.add(&finding).unwrap_or_else(|e| {
             say(&format!("can't write a finding down: {e}"));
             true
@@ -198,9 +220,12 @@ impl Guard {
         }
         let now = time::awake();
         self.shown.retain(|t| now - t < 60.0);
-        if room && self.notify && !self.asks && self.shown.len() < NOTIFY_PER_MINUTE {
-            self.shown.push_back(now);
-            notify(&finding);
+        if room && self.notify && !self.asks {
+            let held = !strong && notice::holds() && notice::owe(&dir, &finding).is_ok();
+            if !held && (strong || self.shown.len() < NOTIFY_PER_MINUTE) {
+                self.shown.push_back(now);
+                notify(&finding);
+            }
         }
         room
     }
@@ -253,6 +278,7 @@ impl Guard {
             sees_connections: true,
             shown: VecDeque::new(),
             notify: false,
+            strong: false,
             verified: Default::default(),
             reported_units: HashMap::new(),
             suspect: None,
@@ -309,7 +335,7 @@ fn markup(text: &str) -> String {
     log::short(&log::plain(text), 300).replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-fn notifier() -> Command {
+pub(crate) fn notifier() -> Command {
     let mut command = Command::new("notify-send");
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
         let uid = unsafe { libc::getuid() };
@@ -375,6 +401,7 @@ pub fn start(dir: &Path, roots: Roots, stop: &'static AtomicBool) -> io::Result<
         sees_connections: false,
         shown: VecDeque::new(),
         notify: roots.notify,
+        strong: false,
         verified: Default::default(),
         reported_units: HashMap::new(),
         suspect: None,

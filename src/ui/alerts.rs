@@ -1,7 +1,7 @@
 use super::data::midnight;
 use crate::disks;
 use crate::guard::{self, Cause, Finding};
-use crate::verdict::{self, Looked};
+use crate::verdict::{self, Looked, Verdict};
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -125,6 +125,7 @@ impl Alerts {
             let decided = looked.remove(&(n, f.ts)).map(|l| (n, l));
             if let Some(a) = self.all.last_mut() {
                 a.facts.push(("Number", n.to_string()));
+                a.cleared |= decided.as_ref().is_some_and(|d| d.1.verdict == Some(Verdict::FalseAlarm));
                 a.looked = decided;
                 if let Some(at) = held.iter().position(|h| h.is_about(&f)) {
                     a.waits(&held.remove(at));

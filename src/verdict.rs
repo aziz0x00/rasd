@@ -11,27 +11,31 @@ const LINES: usize = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Verdict {
-    Harmless,
+    FalseAlarm,
     Handled,
-    Unsure,
-    Remains,
+    NeedsYou,
 }
 
 impl Verdict {
-    pub const ALL: [Verdict; 4] = [Verdict::Harmless, Verdict::Handled, Verdict::Unsure, Verdict::Remains];
+    pub const ALL: [Verdict; 3] = [Verdict::FalseAlarm, Verdict::Handled, Verdict::NeedsYou];
 
     pub fn text(self) -> &'static str {
         match self {
-            Verdict::Harmless => "harmless",
-            Verdict::Handled => "risk handled",
-            Verdict::Unsure => "unsure",
-            Verdict::Remains => "risk remains",
+            Verdict::FalseAlarm => "false alarm",
+            Verdict::Handled => "handled",
+            Verdict::NeedsYou => "needs you",
         }
     }
 
     fn known(text: &str) -> Option<Verdict> {
         let text = text.trim_matches(|c: char| !c.is_ascii_alphabetic()).to_ascii_lowercase();
-        Verdict::ALL.into_iter().find(|v| v.text() == text)
+        let old = match text.as_str() {
+            "harmless" => Some(Verdict::FalseAlarm),
+            "risk handled" => Some(Verdict::Handled),
+            "unsure" | "risk remains" => Some(Verdict::NeedsYou),
+            _ => None,
+        };
+        old.or_else(|| Verdict::ALL.into_iter().find(|v| v.text() == text))
     }
 }
 
@@ -48,21 +52,21 @@ pub fn read_answer(answer: &str, numbers: &[u64]) -> HashMap<u64, (Verdict, Stri
     let mut all: HashMap<u64, (Verdict, String)> = HashMap::new();
     let mut at = None;
     for line in answer.lines() {
-        let line = line.trim().trim_start_matches(['*', '#', '-', '>', ' ']);
+        let line = line.trim().trim_start_matches(['*', '#', '-', ' ']);
         let head = line.strip_prefix("Alert ").and_then(|rest| {
             let (n, rest) = rest.split_once(':')?;
-            Some((n.trim_matches('*').parse::<u64>().ok()?, Verdict::known(rest)?))
+            Some((n.trim_matches('*').parse::<u64>().ok()?, Verdict::known(rest).unwrap_or(Verdict::NeedsYou)))
         });
         match head {
             Some((n, verdict)) if numbers.contains(&n) => {
                 let entry = all.entry(n).or_insert((verdict, String::new()));
                 if entry.0 != verdict {
-                    entry.0 = Verdict::Unsure;
+                    entry.0 = Verdict::NeedsYou;
                 }
                 at = Some(n);
             }
             Some(_) => at = None,
-            None if ["ASK ", "FREEZE ", "ASIDE "].iter().any(|w| line.starts_with(w)) => {}
+            None if line.starts_with("ASK ") => {}
             None => {
                 if let Some(note) = at.and_then(|n| all.get_mut(&n)).map(|e| &mut e.1)
                     && !line.is_empty() && note.chars().count() < NOTE {
@@ -73,7 +77,7 @@ pub fn read_answer(answer: &str, numbers: &[u64]) -> HashMap<u64, (Verdict, Stri
         }
     }
     for (verdict, note) in all.values_mut() {
-        *note = if *verdict == Verdict::Harmless { String::new() } else { guard::short(&guard::plain(note), NOTE) };
+        *note = if *verdict == Verdict::FalseAlarm { String::new() } else { guard::short(&guard::plain(note), NOTE) };
     }
     all
 }
@@ -109,15 +113,17 @@ mod tests {
 
     #[test]
     fn reads_an_answer() {
-        let answer = "Here.\n**Alert 3: harmless**\nignored words\n\nAlert 4: Risk remains.\nIt runs.\nStop it.\n\
-                      Alert 9: harmless\nnot ours\nAlert 5: maybe\n";
+        let answer = "Here.\n**Alert 3: false alarm**\nignored words\n\nAlert 4: Needs you.\nIt runs.\nStop it.\n\
+                      Alert 9: handled\nnot ours\nAlert 5: needs you, it runs\n> Alert 5: false alarm\n";
         let got = read_answer(answer, &[3, 4, 5]);
-        assert_eq!(got.len(), 2);
-        assert_eq!(got[&3], (Verdict::Harmless, String::new()));
-        assert_eq!(got[&4], (Verdict::Remains, "It runs. Stop it.".into()));
-        assert_eq!(read_answer("Alert 3: unsure\nLook.\nFREEZE 3\nASIDE /x\n", &[3])[&3].1, "Look.");
-        let got = read_answer("Alert 3: risk remains\nx\nAlert 3: harmless\n", &[3]);
-        assert_eq!(got[&3].0, Verdict::Unsure);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[&5].0, Verdict::NeedsYou);
+        assert_eq!(got[&3], (Verdict::FalseAlarm, String::new()));
+        assert_eq!(got[&4], (Verdict::NeedsYou, "It runs. Stop it.".into()));
+        assert_eq!(read_answer("Alert 3: unsure\nLook.\nASK alerts\n", &[3])[&3], (Verdict::NeedsYou, "Look.".into()));
+        assert_eq!(read_answer("Alert 3: harmless\n", &[3])[&3].0, Verdict::FalseAlarm);
+        let got = read_answer("Alert 3: needs you\nx\nAlert 3: handled\n", &[3]);
+        assert_eq!(got[&3].0, Verdict::NeedsYou);
     }
 
     #[test]

@@ -1,5 +1,5 @@
-use crate::agent::{self, Choice};
-use crate::guard::{self, Cause, ask, defend};
+use crate::agent::{self, Choice, Mode};
+use crate::guard::{self, Cause, Finding, ask, notice, undo};
 use crate::verdict::{self, Looked, Verdict};
 use crate::{evidence, say, time};
 use std::collections::{BTreeSet, HashMap};
@@ -8,11 +8,12 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::time::SystemTime;
 
 const SETTLE: f64 = 20.0;
-const APART: f64 = 600.0;
+const APART: f64 = 60.0;
+const WAIT: i64 = 180;
 const PER_DAY: usize = 24;
 const LONGEST: f64 = 900.0;
 const ROUNDS: u8 = 6;
@@ -20,12 +21,14 @@ const INCIDENT: f64 = 600.0;
 const OPEN: f64 = 1800.0;
 const HURRIED: u8 = 3;
 const REMEMBERED: usize = 40;
-const ACTIONS: usize = 6;
 const READING: u64 = 10;
 const PER_RUN: usize = 20;
 const ANSWERS: &str = "agent.log";
 const MAX_ANSWERS: u64 = 1 << 20;
 const SAID: &str = "agent.err";
+const REPORTS: &str = "reports";
+const LONG: usize = 4000;
+const LISTED: usize = 6;
 
 pub fn report(dir: &Path, numbers: &[u64]) -> io::Result<String> {
     let all = guard::numbered(dir)?;
@@ -85,7 +88,7 @@ struct Run {
     from: u64,
     round: u8,
     first: f64,
-    done: Vec<String>,
+    copies: Option<String>,
 }
 
 struct Incident {
@@ -93,7 +96,6 @@ struct Incident {
     numbers: Vec<u64>,
     last: f64,
     hurried: u8,
-    acted: Vec<defend::Action>,
 }
 
 pub struct Teller {
@@ -107,6 +109,8 @@ pub struct Teller {
     child: Option<Run>,
     incident: Option<Incident>,
     runs: Vec<f64>,
+    acts: bool,
+    fresh: bool,
 }
 
 impl Teller {
@@ -118,7 +122,7 @@ impl Teller {
 
     fn with(dir: &Path, choice: Choice) -> Self {
         let last = guard::numbered(dir).ok().and_then(|a| a.last().map(|a| a.0)).unwrap_or(0);
-        Teller { dir: dir.into(), choice, settings: None, last, size: 0, waiting: BTreeSet::new(), due: 0.0, child: None, incident: None, runs: Vec::new() }
+        Teller { dir: dir.into(), choice, settings: None, last, size: 0, waiting: BTreeSet::new(), due: 0.0, child: None, incident: None, runs: Vec::new(), acts: false, fresh: true }
     }
 
     fn read_choice(&mut self) {
@@ -127,6 +131,7 @@ impl Teller {
         if *changed != now {
             *changed = now;
             self.choice = Choice::current();
+            self.acts = self.choice.holds_alerts() && agent::may_act();
             self.incident = None;
             if let Some(mut run) = self.child.take() {
                 unsafe { libc::kill(-(run.child.id() as i32), libc::SIGKILL) };
@@ -138,6 +143,10 @@ impl Teller {
     pub fn look(&mut self, now: f64) {
         self.read_choice();
         self.gather(now);
+        self.runs.retain(|t| now - t < 86400.0);
+        let holds = self.choice.holds_alerts() && self.runs.len() < PER_DAY;
+        self.call_overdue(holds);
+        notice::holding(holds);
         if let Some(Run { child, began, .. }) = &mut self.child {
             if now - *began > LONGEST {
                 unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
@@ -159,7 +168,6 @@ impl Teller {
             self.waiting.clear();
             return;
         }
-        self.runs.retain(|t| now - t < 86400.0);
         let related = self.incident.as_ref().is_some_and(|i| now - i.last < OPEN && self.related(&i.numbers));
         let hurry = related && now >= self.due - APART + SETTLE && self.incident.as_ref().is_some_and(|i| i.hurried < HURRIED);
         if !self.waiting.is_empty() && (now >= self.due || hurry) && self.runs.len() < PER_DAY {
@@ -175,9 +183,59 @@ impl Teller {
             let session = self.incident.as_ref().map(|i| i.session.clone());
             let (dir, asked) = (self.dir.clone(), numbers.clone());
             let input = evidence::in_time(READING, move || told(&dir, &asked)).unwrap_or_else(|| report(&self.dir, &numbers));
-            match input.and_then(|input| self.run(numbers, &input, session, 0, now)) {
-                Ok(run) => self.child = Some(Run { first: now, ..run }),
-                Err(e) => say(&format!("can't pass on alerts: {e}")),
+            let copies = self.acts.then(|| self.copy(&numbers)).flatten();
+            let mode = if self.acts { Mode::Acts } else { Mode::Reads };
+            match input.and_then(|input| self.run(numbers.clone(), &input, session, mode, now)) {
+                Ok(run) => self.child = Some(Run { first: now, copies, ..run }),
+                Err(e) => {
+                    say(&format!("can't pass on alerts: {e}"));
+                    self.call(&numbers);
+                }
+            }
+        }
+    }
+
+    fn findings(&self, numbers: &[u64]) -> Vec<(u64, Finding)> {
+        guard::numbered(&self.dir).unwrap_or_default().into_iter().filter(|a| numbers.contains(&a.0)).collect()
+    }
+
+    fn settle(&self, f: &Finding) {
+        if notice::settle(&self.dir, f) && !cfg!(test) {
+            guard::notify(f);
+        }
+    }
+
+    fn call(&self, numbers: &[u64]) {
+        for (_, f) in self.findings(numbers) {
+            self.settle(&f);
+        }
+    }
+
+    pub fn stop(&mut self) {
+        notice::holding(false);
+        self.call_overdue(false);
+    }
+
+    fn call_overdue(&mut self, holds: bool) {
+        let all = std::mem::take(&mut self.fresh) || !holds;
+        let now = time::now();
+        for f in notice::owed(&self.dir) {
+            if all || now - f.ts >= WAIT {
+                self.settle(&f);
+            }
+        }
+    }
+
+    fn copy(&self, numbers: &[u64]) -> Option<String> {
+        let found: Vec<Finding> = self.findings(numbers).into_iter().map(|a| a.1).collect();
+        let causes = guard::causes(&self.dir);
+        let programs: Vec<String> = found.iter().filter_map(|f| causes.get(&ask::cause_line(f))?.path.clone()).collect();
+        let id = format!("{}-{}", time::now(), numbers.first().copied().unwrap_or(0));
+        match undo::keep(&self.dir, &id, &found, &programs) {
+            Ok(()) => Some(id),
+            Err(e) => {
+                say(&format!("can't keep copies before the agent acts: {e}"));
+                None
             }
         }
     }
@@ -206,7 +264,9 @@ impl Teller {
         let causes = self.child.as_ref().map(|c| (c.child.id(), guard::causes(&self.dir)));
         for (n, f) in all.iter().filter(|a| a.0 > self.last) {
             let own = causes.as_ref().is_some_and(|(pid, c)| c.get(&ask::cause_line(f)).is_some_and(|c| comes_from(c, *pid)));
-            if !own {
+            if own {
+                self.settle(f);
+            } else {
                 if self.waiting.is_empty() {
                     self.due = self.due.max(now + SETTLE);
                 }
@@ -216,18 +276,18 @@ impl Teller {
         self.last = newest;
     }
 
-    fn run(&self, numbers: Vec<u64>, told: &str, session: Option<agent::Session>, round: u8, now: f64) -> io::Result<Run> {
+    fn run(&self, numbers: Vec<u64>, told: &str, session: Option<agent::Session>, mode: Mode, now: f64) -> io::Result<Run> {
         let mut choice = self.choice.clone();
         if let (Choice::Agent { session: own, .. }, Some(open)) = (&mut choice, session) {
             *own = Some(open);
         }
         let input = self.dir.join("guard/told");
         let told = match choice.reads_prompt_from_input() {
-            true => format!("{}\n\n{told}", agent::prompt(&numbers, round < ROUNDS)),
+            true => format!("{}\n\n{told}", agent::prompt(&numbers, mode)),
             false => told.to_string(),
         };
         guard::write_private(&input, &told)?;
-        let Some((mut command, session)) = choice.command(&numbers, &self.dir.join("guard"), round < ROUNDS) else {
+        let Some((mut command, session)) = choice.command(&numbers, &self.dir.join("guard"), mode) else {
             return Err(io::Error::other("nothing is chosen"));
         };
         command.stdin(fs::File::open(input)?).process_group(0);
@@ -243,7 +303,19 @@ impl Teller {
         if session.is_empty() && matches!(&choice, Choice::Agent { agent, .. } if agent.id == "codex") {
             command.stderr(fs::File::create(self.dir.join(SAID))?);
         }
-        Ok(Run { child: command.spawn()?, began: now, numbers, session, from, round, first: now, done: Vec::new() })
+        Ok(Run { child: command.spawn()?, began: now, numbers, session, from, round: 0, first: now, copies: None })
+    }
+
+    fn changes(&self, copies: Option<String>) -> Option<String> {
+        let id = copies?;
+        let changed = undo::changed(&self.dir, &id);
+        if changed.is_empty() {
+            undo::drop_copies(&self.dir, &id);
+            return None;
+        }
+        let more = if changed.len() > LISTED { " and more" } else { "" };
+        let list = changed.into_iter().take(LISTED).collect::<Vec<_>>().join(", ");
+        Some(format!("Changed: {list}{more}. Undo: rasd alerts restore {id}"))
     }
 
     fn ended(&mut self, run: Run, status: Option<ExitStatus>, now: f64) {
@@ -253,9 +325,10 @@ impl Teller {
             let how = status.map_or_else(String::new, |s| s.to_string());
             say(&format!("passing on alerts failed: {how}. {}", said.lines().last().unwrap_or_default()));
             self.incident = None;
-            if !run.done.is_empty() {
+            self.call(&run.numbers);
+            if let Some(changed) = self.changes(run.copies) {
                 let folder = agent::desk(&self.dir.join("guard"));
-                self.keep(&run.numbers, HashMap::new(), run.session, folder, run.done);
+                self.keep(&run.numbers, HashMap::new(), run.session, folder, Some(changed));
             }
             return;
         }
@@ -263,7 +336,7 @@ impl Teller {
         if let Ok(mut file) = fs::File::open(self.dir.join(ANSWERS)) {
             let _ = file.seek(SeekFrom::Start(run.from)).and_then(|_| file.take(MAX_ANSWERS).read_to_end(&mut answer));
         }
-        let answer = String::from_utf8_lossy(&answer);
+        let (answer, fault) = without_report(&String::from_utf8_lossy(&answer));
         let session_id = match run.session.is_empty() {
             true => agent::said_session(&said).unwrap_or_default(),
             false => run.session.clone(),
@@ -273,98 +346,144 @@ impl Teller {
             _ => None,
         };
         let folder = own_folder.unwrap_or_else(|| agent::desk(&self.dir.join("guard")));
+        let decided = verdict::read_answer(&answer, &run.numbers);
         if matches!(self.choice, Choice::Agent { .. }) && !session_id.is_empty() {
             let session = agent::Session { id: session_id.clone(), folder: folder.clone() };
-            let (mut numbers, hurried, mut acted) = self.incident.take().map_or_else(Default::default, |i| (i.numbers, i.hurried, i.acted));
+            let (mut numbers, hurried) = self.incident.take().map_or_else(Default::default, |i| (i.numbers, i.hurried));
             numbers.retain(|n| !run.numbers.contains(n));
             numbers.extend(&run.numbers);
             numbers.drain(..numbers.len().saturating_sub(REMEMBERED));
-            let decided = verdict::read_answer(&answer, &run.numbers);
-            let harmless = !decided.is_empty() && decided.values().all(|d| d.0 == Verdict::Harmless);
-            let mut new = defend::actions(&answer, &numbers);
-            new.retain(|a| !harmless && !acted.contains(a));
-            new.truncate(ACTIONS.saturating_sub(acted.len()));
-            acted.extend(new.iter().cloned());
-            let may = defend::may();
-            let results: Vec<String> = new.iter().map(|a| defend::act(&self.dir, &numbers, a, may)).collect();
-            for result in &results {
-                say(&format!("{}: {result}", self.choice.name()));
-            }
-            let mut done = run.done.clone();
-            done.extend(results.iter().cloned());
-            self.incident = Some(Incident { session: session.clone(), numbers: numbers.clone(), last: now, hurried, acted });
+            self.incident = Some(Incident { session: session.clone(), numbers: numbers.clone(), last: now, hurried });
             let questions = ask::questions(&answer, &numbers);
-            let unsettled = !results.is_empty() && decided.is_empty();
-            if (!questions.is_empty() || unsettled) && run.round < ROUNDS {
+            if !self.acts && !questions.is_empty() && run.round < ROUNDS {
                 let dir = self.dir.clone();
                 let told = evidence::in_time(READING, move || ask::answers(&dir, &questions));
-                let mut told = told.map_or_else(|| "Rasd couldn't read that in time.\n".into(), |t| t.replace('@', "(at)"));
-                for result in &results {
-                    told += &format!("\n{}\n", result.replace('@', "(at)"));
-                }
+                let told = told.map_or_else(|| "Rasd couldn't read that in time.\n".into(), |t| t.replace('@', "(at)"));
                 let round = if now - run.first < INCIDENT { run.round + 1 } else { ROUNDS };
-                match self.run(run.numbers, &told, Some(session), round, now) {
-                    Ok(next) => self.child = Some(Run { first: run.first, done, ..next }),
-                    Err(e) => say(&format!("can't answer the agent: {e}")),
+                let mode = if round < ROUNDS { Mode::Reads } else { Mode::Answers };
+                match self.run(run.numbers.clone(), &told, Some(session), mode, now) {
+                    Ok(next) => self.child = Some(Run { round, first: run.first, ..next }),
+                    Err(e) => {
+                        say(&format!("can't answer the agent: {e}"));
+                        self.call(&run.numbers);
+                    }
                 }
                 return;
             }
-            return self.keep(&run.numbers, decided, session_id, folder, done);
         }
-        let decided = verdict::read_answer(&answer, &run.numbers);
-        self.keep(&run.numbers, decided, session_id, folder, run.done);
+        let mut note = self.changes(run.copies);
+        if let Some(path) = fault.and_then(|fault| self.write_report(&run.numbers, &fault)) {
+            let ready = format!("A bug report for Rasd is ready, which only you can send: {}", path.display());
+            note = Some(note.map_or_else(|| ready.clone(), |n| format!("{n} {ready}")));
+        }
+        self.keep(&run.numbers, decided, session_id, folder, note);
     }
 
-    fn keep(&self, numbers: &[u64], mut decided: HashMap<u64, (Verdict, String)>, session_id: String, folder: PathBuf, done: Vec<String>) {
+    fn write_report(&self, numbers: &[u64], fault: &str) -> Option<PathBuf> {
+        let folder = self.dir.join(REPORTS);
+        fs::create_dir_all(&folder).ok()?;
+        let path = folder.join(format!("alert-{}.md", numbers.first()?));
+        let mut text = fault.to_string();
+        for (name, instead) in [("HOME", "~"), ("USER", "user")] {
+            if let Ok(value) = std::env::var(name)
+                && value.len() > 2
+            {
+                text = text.replace(&value, instead);
+            }
+        }
+        guard::write_private(&path, &text).ok()?;
+        Some(path)
+    }
+
+    fn keep(&self, numbers: &[u64], mut decided: HashMap<u64, (Verdict, String)>, session_id: String, folder: PathBuf, extra: Option<String>) {
         let (by, own) = match &self.choice {
             Choice::Agent { agent, .. } => (agent.id.to_string(), false),
             _ => (self.choice.name(), true),
         };
         let folder = folder.display().to_string();
-        let all = guard::numbered(&self.dir).unwrap_or_default();
-        let mut done = done;
-        done.sort_by_key(|said| !defend::acted(said));
-        let mut done = done.join(" ");
-        let looked: Vec<(u64, i64, Looked)> = numbers
-            .iter()
-            .filter_map(|n| {
-                let ts = all.iter().find(|a| a.0 == *n)?.1.ts;
-                let (verdict, mut note) = decided.remove(n).map_or((None, String::new()), |d| (Some(d.0), d.1));
-                if !done.is_empty() {
-                    note = format!("{} {note}", std::mem::take(&mut done)).trim_end().to_string();
+        let all = self.findings(numbers);
+        let changed = extra.as_ref().is_some_and(|e| e.starts_with("Changed: "));
+        let mut extra = extra.unwrap_or_default();
+        let mut looked: Vec<(u64, i64, Looked)> = Vec::new();
+        let mut unanswered = Vec::new();
+        for &n in numbers {
+            let Some((_, f)) = all.iter().find(|a| a.0 == n) else { continue };
+            let (mut verdict, mut note) = decided.remove(&n).map_or((None, String::new()), |d| (Some(d.0), d.1));
+            if changed && verdict == Some(Verdict::FalseAlarm) {
+                verdict = Some(Verdict::Handled);
+            }
+            match verdict {
+                Some(Verdict::FalseAlarm) => {
+                    notice::settle(&self.dir, f);
+                    if let Err(e) = notice::learn(&self.dir, f) {
+                        say(&format!("can't keep what was a false alarm: {e}"));
+                    }
                 }
-                if own && verdict.is_none() {
-                    return None;
-                }
-                let (agent, session, folder) = (by.clone(), session_id.clone(), folder.clone());
-                Some((*n, ts, Looked { verdict, agent, session, folder, note }))
-            })
-            .collect();
+                Some(_) => drop(notice::settle(&self.dir, f)),
+                None => unanswered.push(n),
+            }
+            if !extra.is_empty() && verdict != Some(Verdict::FalseAlarm) {
+                note = format!("{note} {}", std::mem::take(&mut extra)).trim().to_string();
+            }
+            if own && verdict.is_none() {
+                continue;
+            }
+            let (agent, session, folder) = (by.clone(), session_id.clone(), folder.clone());
+            looked.push((n, f.ts, Looked { verdict, agent, session, folder, note }));
+        }
+        self.call(&unanswered);
         if let Err(e) = verdict::save(&self.dir, &looked) {
             say(&format!("can't keep what {by} said: {e}"));
         }
-        if !looked.is_empty() {
-            answered(&looked);
-        }
+        answered(&looked, &all);
     }
 }
 
-fn answered(looked: &[(u64, i64, Looked)]) {
+fn without_report(answer: &str) -> (String, Option<String>) {
+    let (mut rest, mut report, mut inside) = (String::new(), String::new(), false);
+    for line in answer.lines() {
+        match line.trim().trim_matches(['*', '#', '`', ' ', ':']) {
+            "BUG REPORT" => inside = true,
+            "END REPORT" => inside = false,
+            _ => {
+                let to = if inside { &mut report } else { &mut rest };
+                if !inside || to.len() < LONG {
+                    *to += line;
+                    *to += "\n";
+                }
+            }
+        }
+    }
+    let report = (!report.trim().is_empty()).then_some(report);
+    (rest, report)
+}
+
+fn answered(looked: &[(u64, i64, Looked)], found: &[(u64, Finding)]) {
     if cfg!(test) {
         return;
     }
-    let mut all: Vec<(Option<Verdict>, u64)> = looked.iter().map(|l| (l.2.verdict, l.0)).collect();
-    all.sort_by_key(|a| (std::cmp::Reverse(a.0), a.1));
-    let Some(&(worst, first)) = all.first() else { return };
-    let list: Vec<String> = all.iter().filter(|a| a.0 == worst).map(|a| a.1.to_string()).collect();
-    let title = format!("Rasd: alert {} {}", list.join(", "), worst.map_or("looked at", Verdict::text));
-    let done = looked.iter().find(|l| l.2.note.contains("Froze (") || l.2.note.contains("Set aside ("));
-    let body = done.map_or_else(String::new, |l| format!("{}\n", guard::short(&l.2.note, 200))) + &format!("rasd talk {first}");
-    notify(&["-a", "Rasd", "--", &title, &body]);
+    let Some(worst) = looked.iter().filter_map(|l| l.2.verdict).max() else { return };
+    if worst == Verdict::FalseAlarm {
+        return;
+    }
+    let these: Vec<&(u64, i64, Looked)> = looked.iter().filter(|l| l.2.verdict.is_some_and(|v| v != Verdict::FalseAlarm)).collect();
+    let list = |of: Verdict| these.iter().filter(|l| l.2.verdict == Some(of)).map(|l| l.0.to_string()).collect::<Vec<_>>().join(", ");
+    let (title, urgency) = match worst {
+        Verdict::NeedsYou => (format!("Rasd: alert {} needs you", list(worst)), "critical"),
+        _ => (format!("Rasd: resolved, alert {}", list(worst)), "normal"),
+    };
+    let mut body = String::new();
+    for l in these.iter().take(LISTED) {
+        let what = found.iter().find(|a| a.0 == l.0).map_or("", |a| a.1.text.as_str());
+        let how = l.2.verdict.map_or("", Verdict::text);
+        body += &format!("{} {how}: {}\n{}\n", l.0, guard::short(what, 150), guard::short(&l.2.note, 250));
+    }
+    body += &format!("rasd talk {}", these[0].0);
+    notify(&["-a", "Rasd", "-u", urgency, "--", &title, &body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")]);
 }
 
 pub fn notify(args: &[&str]) {
-    let child = Command::new("notify-send").args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let child = guard::notifier().args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     if let Ok(mut child) = child {
         let _ = std::thread::Builder::new().spawn(move || child.wait());
     }
@@ -373,8 +492,6 @@ pub fn notify(args: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::guard::Finding;
-
     fn add(dir: &Path, text: &str) {
         guard::note(dir, &Finding { ts: time::now(), check: "Programs".into(), text: text.into() }).unwrap();
     }
@@ -421,7 +538,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let program = dir.join("claude");
-        fs::write(&program, "#!/bin/sh\necho 'Alert 1: risk remains'\necho 'Stop it.'\n").unwrap();
+        fs::write(&program, "#!/bin/sh\necho 'Alert 1: needs you'\necho 'Stop it.'\n").unwrap();
         fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let agent = agent::known("claude").unwrap();
         let session = Some(agent::Session { id: "s-1".into(), folder: dir.clone() });
@@ -433,7 +550,7 @@ mod tests {
         t.look(100.0 + SETTLE + 1.0);
         let got = verdict::all(&dir);
         let l = got.values().next().unwrap();
-        assert_eq!((l.verdict, &*l.session, &*l.note), (Some(Verdict::Remains), "s-1", "Stop it."));
+        assert_eq!((l.verdict, &*l.session, &*l.note), (Some(Verdict::NeedsYou), "s-1", "Stop it."));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -446,7 +563,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\ncat >>'{0}/input'; echo \"$@\" | grep -o 'nothing more' >>'{0}/last'\necho x >>'{0}/runs'\n\
              echo 'ASK alerts'; echo 'ASK files 99'; echo 'ASK files /etc/shadow'\n\
-             grep -q 'nothing more' '{0}/last' && echo 'Alert 1: unsure'\ntrue\n",
+             grep -q 'nothing more' '{0}/last' && echo 'Alert 1: needs you'\ntrue\n",
             dir.display()
         );
         fs::write(&program, script).unwrap();
@@ -462,38 +579,55 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("runs")).unwrap().lines().count(), 1 + usize::from(ROUNDS));
         let input = fs::read_to_string(dir.join("input")).unwrap();
         assert!(input.contains("The newest alerts") && !input.contains("It begins") && !input.contains("alert 99"), "{input}");
-        assert_eq!(verdict::all(&dir).values().next().unwrap().verdict, Some(Verdict::Unsure));
+        assert_eq!(verdict::all(&dir).values().next().unwrap().verdict, Some(Verdict::NeedsYou));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn an_agent_without_the_switch_only_records() {
+    fn a_false_alarm_is_learned_and_what_the_agent_changed_can_be_undone() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/rasd-acts-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let state = dir.join("state");
-        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(state.join("guard")).unwrap();
         let unit = dir.canonicalize().unwrap().join("x.service");
         fs::write(&unit, "x").unwrap();
         let program = dir.join("claude");
         let script = format!(
-            "#!/bin/sh\ncat >/dev/null\necho 'ASIDE {0}'; echo 'ASIDE /etc/passwd'; echo 'FREEZE 99'; echo 'FREEZE 1'\n\
-             echo 'Alert 1: risk remains'; echo 'Stop it.'\n",
+            "#!/bin/sh\ncat >/dev/null\necho \"$@\" >'{0}/args'\n[ -e '{0}/bad' ] && echo gone >'{1}'\n\
+             echo 'Alert 1: false alarm'\necho 'Alert 2: false alarm'\nprintf 'BUG REPORT\\nThe check is too eager.\\nEND REPORT\\n'\n",
+            dir.display(),
             unit.display()
         );
         fs::write(&program, script).unwrap();
         fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let agent = agent::known("claude").unwrap();
         let mut t = Teller::with(&state, Choice::Agent { agent, program, session: None });
-        let text = format!("New service of yours: {}", unit.display());
-        guard::note(&state, &Finding { ts: time::now(), check: "Startup".into(), text }).unwrap();
-        defend::note_new(&state.join("guard"), &unit, None);
+        t.acts = true;
+        let finding = Finding { ts: time::now(), check: "Startup".into(), text: format!("New service of yours: {}", unit.display()) };
+        guard::note(&state, &finding).unwrap();
+        notice::pin(&state, &finding, &notice::pins(None, &finding.text).unwrap()).unwrap();
         t.look(100.0);
         t.look(100.0 + SETTLE);
         wait(&mut t);
         t.look(100.0 + SETTLE + 1.0);
-        let note = verdict::all(&state).values().next().unwrap().note.clone();
-        assert!(unit.exists() && note.starts_with("Would have set") && note.contains("Stop it."), "{note}");
-        assert!(note.contains("Didn't set /etc/passwd aside") && !note.contains("alert 99"), "{note}");
+        let args = fs::read_to_string(dir.join("args")).unwrap();
+        assert!(args.contains("--permission-mode auto") && !args.contains("--tools"), "{args}");
+        assert_eq!(verdict::all(&state).values().next().unwrap().verdict, Some(Verdict::FalseAlarm));
+        assert_eq!(notice::learned(&state).len(), 1);
+        assert!(state.join("reports/alert-1.md").is_file());
+
+        fs::write(dir.join("bad"), "").unwrap();
+        guard::note(&state, &Finding { ts: time::now(), ..finding }).unwrap();
+        t.look(1000.0);
+        t.look(1000.0 + SETTLE);
+        wait(&mut t);
+        t.look(1000.0 + SETTLE + 1.0);
+        let got = verdict::all(&state);
+        let l = got.iter().find(|l| l.0.0 == 2).unwrap().1;
+        assert_eq!(l.verdict, Some(Verdict::Handled), "an agent that changed things doesn't get to stay silent");
+        let id = l.note.split("restore ").nth(1).unwrap().split(' ').next().unwrap();
+        undo::restore(&state, id).unwrap();
+        assert_eq!(fs::read_to_string(&unit).unwrap(), "x");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -502,7 +636,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rasd-own-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let script = "cat >/dev/null; echo \"Alert $1: harmless\"; echo other words";
+        let script = "cat >/dev/null; echo \"Alert $1: false alarm\"; echo other words";
         let command = ["/bin/sh", "-c", script, "mine"].map(String::from).to_vec();
         let mut t = Teller::with(&dir, Choice::Command(command));
         add(&dir, "one");
@@ -513,7 +647,7 @@ mod tests {
         t.look(100.0 + SETTLE + 1.0);
         let got = verdict::all(&dir);
         let l = got.values().next().unwrap();
-        assert_eq!((got.len(), l.verdict, &*l.agent, &*l.session), (1, Some(Verdict::Harmless), "sh", ""));
+        assert_eq!((got.len(), l.verdict, &*l.agent, &*l.session), (1, Some(Verdict::FalseAlarm), "sh", ""));
         let _ = fs::remove_dir_all(&dir);
     }
 }

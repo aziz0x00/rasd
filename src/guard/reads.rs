@@ -214,7 +214,8 @@ impl Reads {
         let (done, rest) = std::mem::take(&mut self.copied).into_iter().partition(|c| time::awake() - c.since >= after);
         self.copied = rest;
         for c in done {
-            g.blaming(c.by, |g| g.report(CHECK, &format!("copied {}", c.key), c.text));
+            let bait = c.key.starts_with("bait ");
+                    g.strongly(bait, |g| g.blaming(c.by, |g| g.report(CHECK, &format!("copied {}", c.key), c.text)));
         }
     }
 
@@ -286,9 +287,11 @@ impl Reads {
                     g.note(CHECK, &format!("bait {key}"), text);
                     self.join(g, &parents, &path, Kind::Ssh, &file, secrets::is_copier(&path), recent);
                 } else {
-                    g.blaming(suspect, |g| {
-                        g.would_pause(CHECK, &text);
-                        g.report(CHECK, &format!("bait {key}"), text)
+                    g.strongly(true, |g| {
+                        g.blaming(suspect, |g| {
+                            g.would_pause(CHECK, &text);
+                            g.report(CHECK, &format!("bait {key}"), text)
+                        })
                     });
                 }
             }
@@ -403,11 +406,13 @@ fn tell(g: &mut Guard, root: i32, tale: Option<Tale>) {
     let Some(tale) = tale else { return };
     let key = format!("story {}", ways::steady(&tale.key));
     match tale.alert {
-        true => g.blaming(Suspect::of(root), |g| {
-            if tale.pause {
-                g.would_pause(CHECK, &tale.text);
-            }
-            g.report(CHECK, &key, tale.text)
+        true => g.strongly(true, |g| {
+            g.blaming(Suspect::of(root), |g| {
+                if tale.pause {
+                    g.would_pause(CHECK, &tale.text);
+                }
+                g.report(CHECK, &key, tale.text)
+            })
         }),
         false => g.note(CHECK, &key, tale.text),
     };

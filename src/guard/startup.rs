@@ -315,20 +315,18 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
                 let writer = g.writer(path);
                 text += &written(writer.as_ref().map(|w| (&w.0, w.1.as_str())));
                 let settings_only = shell && only_settings(g, path, &name);
+                let ours = place.what == "guard setting";
                 let told = match is_ours(path, g.log.dir().parent()) || settings_only || health {
                     true => g.note(CHECK, &format!("{name} {print}"), text),
-                    false => match writer {
+                    false => g.strongly(ours, |g| match writer {
                         Some(w) => g.blaming(w.0, |g| g.report_again(CHECK, text)),
                         None => g.report_again(CHECK, text),
-                    },
+                    }),
                 };
                 if !told {
                     continue;
                 }
                 g.touched.remove(path);
-                if verb == "New" && !["guard setting", LOGIN_KEYS].contains(&place.what) {
-                    super::defend::note_new(g.log.dir(), path, program.as_deref());
-                }
                 if let Ok(real) = fs::canonicalize(path) {
                     g.reported_units.insert(real, Instant::now());
                 }

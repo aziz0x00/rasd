@@ -510,7 +510,7 @@ impl Screen {
                 Key::Enter | Key::Char(' ') => {
                     let offer = &mut self.offers[n];
                     let mut work = offer.work.clone();
-                    setup::defending(&mut work, yes);
+                    setup::acting(&mut work, yes);
                     offer.current &= work == offer.work;
                     offer.work = work;
                     self.offer = (!offer.current).then_some(n);
@@ -682,7 +682,7 @@ impl Screen {
             Page::Defend(n, yes) => {
                 self.main(&mut c);
                 c.fade();
-                self.may_defend(&mut c, n, yes);
+                self.may_act(&mut c, n, yes);
             }
             Page::All(from) => self.all(&mut c, from),
             Page::Results => self.results(&mut c),
@@ -937,12 +937,12 @@ impl Screen {
         }
     }
 
-    fn may_defend(&self, c: &mut Canvas, n: usize, yes: bool) {
+    fn may_act(&self, c: &mut Canvas, n: usize, yes: bool) {
         let t = c.t;
         let w = 60.min(c.w - 4);
         let inner = w - 6;
         let name = self.offers.get(n).map_or("", |o| &o.name);
-        let question = wrap(setup::DEFEND, inner);
+        let question = wrap(setup::ACT, inner);
         let note = wrap("It never ends a program or deletes a file, and only you can undo what it did. Without this it only says what it would have done.", inner);
         let h = (question.len() + note.len()) as i32 + 8;
         let (x, y) = ((c.w - w) / 2, ((c.h - h) / 2).max(0));
@@ -957,7 +957,7 @@ impl Screen {
             row += 1;
         }
         row += 1;
-        for (i, answer) in ["Yes, defend (suggested)", "No, only tell me"].iter().enumerate() {
+        for (i, answer) in ["Yes, let it act (suggested)", "No, only tell me"].iter().enumerate() {
             let on = (i == 0) == yes;
             if on {
                 c.fill(x + 1, row, w - 2, 1, t.pick);
@@ -1576,10 +1576,10 @@ mod tests {
         assert!(shown.contains("write /etc/rasd/guard.conf") && shown.contains("agent Two") && !shown.contains("A comment"), "{shown}");
         s.press(Key::Enter);
         assert_eq!(s.page, Page::Defend(1, true));
-        assert!(text(&s, (80, 24)).contains("Yes, defend (suggested)"));
+        assert!(text(&s, (80, 24)).contains("Yes, let it act (suggested)"));
         s.press(Key::Enter);
         assert_eq!((s.page, s.changes()), (Page::Main, vec![(4, true)]));
-        assert!(matches!(&s.work_of(4, true)[0], Work::Write(_, t) if t.ends_with("agent Two\nmay-defend\n")));
+        assert!(matches!(&s.work_of(4, true)[0], Work::Write(_, t) if t.ends_with("agent Two\nmay-act\n")));
         s.press(Key::Enter);
         s.press(Key::Char('j'));
         s.press(Key::Enter);

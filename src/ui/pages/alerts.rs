@@ -69,7 +69,7 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
         let x = x + names + 2;
         if let Some(v) = f.looked.as_ref().and_then(|l| l.1.verdict) {
             let color = verdict_color(&t, v, f.cleared, on);
-            match v == Verdict::Remains && !f.cleared {
+            match v == Verdict::NeedsYou && !f.cleared {
                 true => c.bold(x, y, v.text(), color),
                 false => c.put(x, y, v.text(), color),
             };
@@ -149,8 +149,7 @@ fn fact(c: &mut Canvas, mut a: Area, label: i32, name: &str, value: &str, color:
 
 fn verdict_color(t: &crate::ui::Theme, v: Verdict, cleared: bool, on: bool) -> Rgb {
     match v {
-        Verdict::Remains if !cleared => t.warn,
-        Verdict::Unsure if !cleared => t.text,
+        Verdict::NeedsYou if !cleared => t.warn,
         _ if on => t.text,
         _ => t.dim,
     }

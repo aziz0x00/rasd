@@ -95,7 +95,7 @@ fn file(path: &Path, bytes: u64, lines: usize) -> String {
     out
 }
 
-fn closed(path: &Path) -> bool {
+pub(crate) fn closed(path: &Path) -> bool {
     let inside = path.components().any(|c| CLOSED.iter().any(|d| c.as_os_str() == *d));
     let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().to_lowercase());
     inside || NAMES.iter().any(|w| name.contains(w)) || [".pem", ".key"].iter().any(|e| name.ends_with(e))

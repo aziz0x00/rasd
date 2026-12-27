@@ -474,12 +474,12 @@ impl Vet {
         };
         let mut idle = false;
         let held = match source {
-            Source::Open(fd) if fd != 1 && fd != 2 => pipe_of(pid, fd).and_then(|name| match self.writer(pid, &name) {
-                Writer::Download(from) => Some((Some(from), Err((fd, name)))),
-                Writer::Unclear | Writer::Gone => Some((None, Err((fd, name)))),
+            Source::Open(fd) if fd != 1 && fd != 2 => pipe_of(pid, fd).map(|name| match self.writer(pid, &name) {
+                Writer::Download(from) => (Some(from), Err((fd, name))),
+                Writer::Unclear | Writer::Gone => (None, Err((fd, name))),
                 Writer::Other => {
                     idle = true;
-                    Some((None, Err((fd, name))))
+                    (None, Err((fd, name)))
                 }
             }),
             Source::Text(text) => {

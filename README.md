@@ -87,9 +87,9 @@ happened, which program did it, and what started that program. By default, the g
 
 - ☑️ **Pinged** when something looks off
 - ☑️ **Investigates** on its own
-- 🟡 **Defends** against the threat
-- 🕒 **Learns** from false alarms
-- 🕒 **Tells you** when a real problem is resolved
+- 🟡 **Defends** against the threat, if you allow it
+- 🟡 **Learns** from false alarms
+- 🟡 **Tells you** when a real problem is resolved
 
 ### Progress so far
 
@@ -113,9 +113,9 @@ happened, which program did it, and what started that program. By default, the g
 | Responds | Status | Known gaps |
 |---|:---:|---|
 | Agent investigates | ☑️ | not measured by the tests |
-| Agent defends | 🟡 if you allow it | only freezes a program or sets a file aside, and you can undo both; not measured |
-| Agent learns from false alarms | 🕒 | |
-| Agent tells you when a real problem is resolved | 🕒 | for now, every alert notifies you |
+| Agent defends | 🟡 if you allow it | it uses its own tools as you, without root; copies for undo only of startup, shell and alerted files; not measured |
+| Agent learns from false alarms | 🟡 | only the same files doing the same; never bait, the story of an app or lost files; not measured |
+| Agent tells you when a real problem is resolved | 🟡 | a notification waits up to 3 minutes for the agent; a fooled agent can keep one quiet; not measured |
 | Guard freezes a program that deletes or encrypts many files, until you answer | 🟡 off by default | up to 240 of 2,000 files lost first, all of them if tiny |
 
 ## Methodology
@@ -178,7 +178,7 @@ sh contrib/release.sh && bench/run arch network
 - **Local:** all data stays on your computer, and other users can't read it.
 - **Not recorded in the history:** command arguments and the contents of traffic.
 - **With an agent:** alerts, and what the agent looks at, go to the company behind its model. Rasd filters out secrets by pattern, which
-  can miss some.
+  can miss some. An agent that you let act reads with its own tools, which Rasd can't filter.
 - **Online:** Rasd only asks the AUR about your AUR packages. `aur off` in `/etc/rasd/guard.conf` stops that.
 
 ## Contribute
