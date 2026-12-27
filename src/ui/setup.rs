@@ -101,7 +101,7 @@ pub fn alone() -> io::Result<bool> {
     let mut config = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Config::parse(&t).0).unwrap_or_default();
     let mut term = Term::open()?;
     term.hear()?;
-    let theme = Theme::named(config.theme, term.own).or(Theme::named(config.theme, None)).expect("a listed theme is missing");
+    let theme = config.look(config.theme, term.own).or(config.look(config.theme, None)).expect("a listed theme is missing");
     show(&mut term, place, theme, &mut config, false)
 }
 

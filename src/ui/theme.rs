@@ -21,6 +21,15 @@ pub struct Theme {
 
 pub const NAMES: [&str; 6] = ["terminal", "paper", "gruvbox", "catppuccin", "nord", "tokyo-night"];
 
+pub const COLORS: [&str; 8] = ["background", "text", "cpu", "memory", "disk", "past", "alert", "name"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Custom {
+    pub name: &'static str,
+    pub base: &'static str,
+    pub colors: [Option<Rgb>; 8],
+}
+
 const FALLBACK: Palette = [0x10191b, 0xe3ebe6, 0x53c7ba, 0x99a6f7, 0xdc92c4, 0xe2b65f, 0xff7d69, 0x9fce7c];
 
 fn clear([back, text, colors @ ..]: Palette) -> Palette {
@@ -41,7 +50,11 @@ fn away(color: Rgb, to: Rgb, back: Rgb, least: f64) -> Rgb {
 
 impl Theme {
     pub fn named(name: &str, own: Option<Palette>) -> Option<Theme> {
-        let palette = match name {
+        Theme::changed(name, own, [None; 8])
+    }
+
+    pub fn changed(name: &str, own: Option<Palette>, colors: [Option<Rgb>; 8]) -> Option<Theme> {
+        let mut palette = match name {
             "terminal" => own.map(clear).unwrap_or(FALLBACK),
             "paper" => [0xfbf7ec, 0x2c3634, 0x0f8175, 0x5262c9, 0xa8478a, 0xa06c00, 0xb5301c, 0x4a7a1e],
             "gruvbox" => [0x282828, 0xebdbb2, 0x83a598, 0x8ec07c, 0xd3869b, 0xfabd2f, 0xfb4934, 0xb8bb26],
@@ -50,11 +63,14 @@ impl Theme {
             "tokyo-night" => [0x1a1b26, 0xc0caf5, 0x7dcfff, 0x7aa2f7, 0xbb9af7, 0xe0af68, 0xf7768e, 0x9ece6a],
             _ => return None,
         };
+        for (slot, color) in palette.iter_mut().zip(colors) {
+            *slot = color.unwrap_or(*slot);
+        }
         let [back, text, cpu, mem, disk, past, warn, names] = palette;
         let to_text = |t| mix(back, text, t);
         let far = if light(back) > 0.5 { 0 } else { 0xffffff };
         Some(Theme {
-            own: name == "terminal" && own.is_some(),
+            own: name == "terminal" && own.is_some() && colors[..2] == [None; 2],
             back,
             text,
             warn,

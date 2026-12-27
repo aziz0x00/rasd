@@ -445,7 +445,7 @@ impl Ui {
         Ui {
             live,
             history,
-            theme: Theme::named(config.theme, None).expect("a listed theme is missing"),
+            theme: config.look(config.theme, None).expect("a listed theme is missing"),
             own: None,
             config,
             config_path: None,
@@ -1445,14 +1445,14 @@ impl Ui {
     }
 
     fn set_theme(&mut self, name: &'static str) {
-        if let Some(theme) = Theme::named(name, self.own) {
+        if let Some(theme) = self.config.look(name, self.own) {
             (self.config.theme, self.theme) = (name, theme);
         }
     }
 
     fn turn(&mut self, by: isize) {
         if self.pick == 0 {
-            let names = theme::NAMES;
+            let names: Vec<&str> = self.config.themes().collect();
             let i = names.iter().position(|n| *n == self.config.theme).unwrap_or(0) as isize;
             self.set_theme(names[(i + by).rem_euclid(names.len() as isize) as usize]);
         } else {
@@ -1723,7 +1723,7 @@ impl Ui {
         for (name, days) in [("Yesterday", -1), ("Last week", -7)] {
             all.push((name.into(), "time", Act::At(when::days_from(hour_of(self.clock), days))));
         }
-        all.extend(theme::NAMES.iter().map(|n| (format!("Theme {n}"), "setting", Act::Theme(n))));
+        all.extend(self.config.themes().map(|n| (format!("Theme {n}"), "setting", Act::Theme(n))));
         all.push(("Settings".into(), "setting", Act::Show(Overlay::Settings)));
         all.push(("Keys".into(), "help", Act::Show(Overlay::Help)));
         let wanted = self.input.trim().to_lowercase();

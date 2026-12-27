@@ -54,10 +54,10 @@ See what every app uses, now and at any hour in the past. Every item on screen o
 | Live CPU, memory, disks and network | ☑️ | ☑️ | ☑️ |
 | Process tree, filter, signals, priority | ☑️ | ☑️ | ☑️ |
 | Built-in themes | ☑️ | ☑️ | ☑️ |
+| Custom theme | ☑️ | | ☑️ |
 | History of any hour | ☑️ | | |
 | Network use per app | ☑️ | | |
 | Open ports and their apps | ☑️ | | |
-| Custom theme files | 🕒 | | ☑️ |
 | Custom layout | 🕒 | ☑️ | ☑️ |
 | NVIDIA, AMD and Intel GPU graphs | 🕒 | | ☑️ |
 | System calls of a process | 🕒 | ☑️ | |
@@ -67,6 +67,16 @@ See what every app uses, now and at any hour in the past. Every item on screen o
 - **Themes:** your terminal's colors (default), paper, gruvbox, catppuccin, nord and tokyo-night. Press `,` to change.
 - **History:** every second for a day, every minute for a month, every hour for good. 20 years take about 70 MB.
 - **Cost:** recording takes about 5 MB of memory and 1% of one CPU thread.
+- **Your own theme:** add it to `~/.config/rasd/config.toml` and set only the colors you want to change.
+
+```toml
+theme = "mine"
+
+[themes.mine]
+base = "nord"            # any built-in theme, or leave out for your terminal's colors
+background = "#101418"
+cpu = "#7dcfff"          # also: text, memory, disk, past, alert, name
+```
 
 ## Guard
 
