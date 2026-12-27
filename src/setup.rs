@@ -294,6 +294,10 @@ impl Place {
         size(&a).is_some() && size(&a) == size(&b) && fs::read(a).ok() == fs::read(b).ok()
     }
 
+    fn copy_is_current(&self, name: &str, copy: &str) -> bool {
+        fs::read(self.installed(name)).ok().is_none_or(|b| fs::read(copy).is_ok_and(|a| a == b))
+    }
+
     fn recorder_is_old(&self) -> bool {
         let shown = Command::new("systemctl").args(["--user", "show", "--timestamp=unix", "-P", "ExecMainStartTimestamp", "rasd-recorder"]).output();
         let since = shown.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().strip_prefix('@')?.parse::<i64>().ok());
@@ -543,7 +547,7 @@ impl Place {
         let before: Vec<String> = ["rasd-recorder", "rasd"].map(|p| format!("{ROOTS_BIN}/{p}")).into_iter().filter(|_| self.bin != Path::new(ROOTS_BIN)).collect();
         let remove = |files: &[&String]| (!files.is_empty()).then(|| Work::Run(["rm", "-f"].into_iter().chain(files.iter().map(|f| f.as_str())).map(String::from).collect()));
         let enabled = systemd && succeeds(&["systemctl", "is-enabled", &service]);
-        let same = fs::read(self.installed("rasd-recorder")).ok().is_none_or(|b| fs::read(&recorder).is_ok_and(|a| a == b));
+        let same = self.copy_is_current("rasd-recorder", &recorder) && self.copy_is_current("rasd", &rasd);
         let user = format!("--machine={}@.host", self.user);
         Part {
             id: "steady",
@@ -612,11 +616,14 @@ impl Place {
         let systemd = has_systemd();
 
         let unit = "/etc/systemd/system/rasd-vet.service";
+        let program = "/usr/local/bin/rasd-vet";
+        let on = vet::is_on(Path::new(vet::DIR));
+        let old = on && systemd && !self.copy_is_current("rasd-vet", program);
         Part {
             id: "vet",
             name: "Downloaded scripts",
             gives: "stops curl … | bash if it's malware",
-            question: "Check curl … | bash before it runs?",
+            question: if old { "Update the check of downloaded scripts?" } else { "Check curl … | bash before it runs?" },
             what: "Holds a shell that is about to run what curl or wget sends, reads the whole script, and stops it if \
                    it does what malware does. The rest of Rasd only warns. This is the one part that stops something.",
             needs: &["a service that keeps running as root", "2.5 MB of memory"],
@@ -625,11 +632,12 @@ impl Place {
             runs: true,
             usual: false,
             state: match () {
-                _ if vet::is_on(Path::new(vet::DIR)) => State::On,
+                _ if old => State::Old,
+                _ if on => State::On,
                 _ if !systemd => without_systemd(),
                 _ => State::Off,
             },
-            on: copy_for_root(&self.installed("rasd-vet"), "/usr/local/bin/rasd-vet").into_iter().chain([
+            on: copy_for_root(&self.installed("rasd-vet"), program).into_iter().chain([
                 Work::Write(unit.into(), VET.into()),
                 Work::run(&["systemctl", "daemon-reload"]),
                 Work::run(&["systemctl", "enable", "rasd-vet"]),
@@ -860,7 +868,7 @@ pub fn plain() -> Result<(), Box<dyn Error>> {
             println!("     {} {}", if p.root { "#" } else { "$" }, w.text());
         }
         let question = if keep { "Turn it off?" } else { p.question };
-        if ask(question, !keep && p.usual)? {
+        if ask(question, !keep && (p.usual || p.state == State::Old))? {
             if p.id == "agent" && !keep {
                 agent_work = p.work(true).to_vec();
                 if names_agent(&agent_work) {
@@ -981,6 +989,22 @@ pub fn ask(question: &str, usual: bool) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roots_copy_is_old_when_either_file_changed() {
+        let dir = env::temp_dir().join(format!("rasd-copy-{}", std::process::id()));
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        let place = Place { bin: dir.join("bin"), ..Place::made_up() };
+        let copy = dir.join("rasd-vet").display().to_string();
+        assert!(place.copy_is_current("rasd-vet", &copy));
+        fs::write(dir.join("bin/rasd-vet"), "new").unwrap();
+        assert!(!place.copy_is_current("rasd-vet", &copy));
+        fs::write(&copy, "old").unwrap();
+        assert!(!place.copy_is_current("rasd-vet", &copy));
+        fs::write(&copy, "new").unwrap();
+        assert!(place.copy_is_current("rasd-vet", &copy));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn each_part_of_a_script_stands_alone() {

@@ -41,7 +41,7 @@ cargo install --locked --git https://github.com/aziz0x00/rasd
 | <code>rasd&nbsp;remove</code> | removes Rasd and keeps your history |
 
 - **Command not found?** Run `~/.local/bin/rasd setup`, or `~/.cargo/bin/rasd setup` if you built it. It shows the line your shell needs.
-- **To update,** install again and run `rasd setup`.
+- **To update,** install again, run `rasd setup` and press Update.
 
 ## Monitor
 
