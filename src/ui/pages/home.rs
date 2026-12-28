@@ -1,5 +1,6 @@
 use super::*;
 use crate::disks::Space;
+use crate::gpu::Load;
 use crate::sensors::State;
 use crate::row::{CPU, CPUS, MEM, NET_RX, NET_TX, READ, SYS_COLS, WRITE};
 use crate::time;
@@ -136,14 +137,22 @@ fn panel(ui: &Ui, c: &mut Canvas, a: Area, m: Meter) {
     c.hit(a.x, a.y, a.w, a.tall(), Act::Meter(m));
 }
 
-fn facts(ui: &Ui) -> Vec<(&'static str, String, Option<f64>, Rgb)> {
+fn facts(ui: &Ui) -> Vec<(&str, String, Option<f64>, Rgb)> {
     let (t, m) = (ui.theme, &ui.live.machine);
     let mut all = Vec::new();
     if let Some(heat) = m.temperature {
         let slowed = if m.slowed { "slowed " } else { "" };
         all.push(("Temperature", format!("{slowed}{heat:.0}°C"), None, if m.slowed { t.warn } else { t.hot(t.strong, heat, HOT) }));
     }
-    all.extend(m.gpu.map(|v| ("GPU", whole(v * 100.0), Some(v), t.strong)));
+    all.extend(m.gpus.iter().map(|(name, load)| {
+        let (text, share) = match *load {
+            Load::Busy(v) => (whole(v * 100.0), Some(v)),
+            Load::Idle => ("idle".into(), None),
+            Load::Asleep => ("asleep".into(), None),
+            Load::Unread => ("no reading".into(), None),
+        };
+        (name.as_str(), text, share, if share.is_some() { t.strong } else { t.dim })
+    }));
     if let Some(b) = m.battery {
         let (state, rate, until) = match b.state {
             State::Draining => ("on battery", "Power", "left"),
@@ -170,10 +179,12 @@ fn span(hours: f64) -> String {
 
 fn machine(ui: &Ui, c: &mut Canvas, a: Area) {
     let t = ui.theme;
-    for ((name, value, share, color), y) in facts(ui).into_iter().zip(a.y..a.end) {
+    let facts = facts(ui);
+    let label = facts.iter().filter(|f| f.2.is_some()).map(|f| len(f.0) + 1).max().unwrap_or(0).max(10);
+    for ((name, value, share, color), y) in facts.into_iter().zip(a.y..a.end) {
         c.put(a.x, y, name, t.dim);
         if let Some(v) = share {
-            c.bar(a.x + 10, y, a.w - 26, v, |p| t.rise(t.res[0], p), t.rule);
+            c.bar(a.x + label, y, a.w - label - 16, v, |p| t.rise(t.res[0], p), t.rule);
         }
         c.right_bold(a.x + a.w, y, &value, color);
     }

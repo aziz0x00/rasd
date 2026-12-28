@@ -1,5 +1,6 @@
+use crate::gpu::{self, Load};
 use crate::procfs::{arc_kib, fields, page_kib, value};
-use crate::sensors::{Battery, self, Gpu};
+use crate::sensors::{Battery, self};
 use std::sync::mpsc::Receiver;
 use std::collections::VecDeque;
 use std::fs;
@@ -29,7 +30,7 @@ pub struct Machine {
     pub up: f64,
     pub temperature: Option<f64>,
     pub slowed: bool,
-    pub gpu: Option<f64>,
+    pub gpus: Vec<(String, Load)>,
     pub battery: Option<Battery>,
     pub fan: Option<u64>,
 }
@@ -43,7 +44,7 @@ pub struct Machinist {
     sensors: Vec<PathBuf>,
     throttle: Vec<PathBuf>,
     slowed: VecDeque<(f64, u64)>,
-    gpu: Gpu,
+    gpus: gpu::Watch,
     fans: Vec<PathBuf>,
     battery: Option<Battery>,
     batteries: Receiver<Option<Battery>>,
@@ -67,7 +68,7 @@ impl Machinist {
             sensors: heat(),
             throttle: packages,
             slowed: VecDeque::new(),
-            gpu: Gpu::new(),
+            gpus: gpu::Watch::start(),
             fans: sensors::fans(),
             battery: None,
             batteries: sensors::watch_battery(sensors::POWER_EVERY),
@@ -138,7 +139,7 @@ impl Machinist {
         }
         let since = self.slowed.front().map_or(slowed, |s| s.1);
         m.slowed = slowed.saturating_sub(since) as f64 >= HEAT * 1000.0 / 2.0;
-        m.gpu = self.gpu.look(now);
+        m.gpus = self.gpus.look(now);
         self.battery = self.batteries.try_iter().last().unwrap_or(self.battery);
         m.battery = self.battery;
         m.fan = sensors::fastest(&self.fans);

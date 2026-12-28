@@ -5,6 +5,7 @@ pub mod codec;
 pub mod container;
 pub mod disks;
 pub mod evidence;
+pub mod gpu;
 pub mod guard;
 pub mod kernel;
 pub mod machine;

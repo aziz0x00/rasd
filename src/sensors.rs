@@ -1,88 +1,10 @@
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
-const LOOK: f64 = 10.0;
 pub const POWER_EVERY: Duration = Duration::from_secs(5);
-
-type Engine = (String, String);
-
-#[derive(Default)]
-pub struct Gpu {
-    told: Vec<PathBuf>,
-    open: Vec<PathBuf>,
-    looked: Option<f64>,
-    before: Option<(f64, HashMap<Engine, u64>)>,
-}
-
-impl Gpu {
-    pub fn new() -> Self {
-        let cards = fs::read_dir("/sys/class/drm").into_iter().flatten().flatten();
-        let told = cards.map(|c| c.path().join("device/gpu_busy_percent")).filter(|p| number(p).is_some());
-        Gpu { told: told.collect(), ..Gpu::default() }
-    }
-
-    pub fn look(&mut self, now: f64) -> Option<f64> {
-        if !self.told.is_empty() {
-            return self.told.iter().filter_map(|p| number(p)).max().map(|v| v as f64 / 100.0);
-        }
-        if self.looked.is_none_or(|then| now - then >= LOOK) {
-            (self.looked, self.open) = (Some(now), users());
-        }
-        let mut worked = HashMap::new();
-        for path in &self.open {
-            let Ok(text) = fs::read_to_string(path) else { continue };
-            worked.extend(engines(&text));
-        }
-        if worked.is_empty() {
-            self.before = None;
-            return None;
-        }
-        let before = self.before.replace((now, worked));
-        let ((then, before), (_, worked)) = (before?, self.before.as_ref()?);
-        Some(busiest(&before, worked, now - then))
-    }
-}
-
-fn busiest(before: &HashMap<Engine, u64>, now: &HashMap<Engine, u64>, secs: f64) -> f64 {
-    let mut kinds: HashMap<&str, u64> = HashMap::new();
-    for (engine, ns) in now {
-        let had = before.get(engine).unwrap_or(ns);
-        *kinds.entry(&engine.1).or_default() += ns.saturating_sub(*had);
-    }
-    let most = kinds.into_values().max().unwrap_or(0);
-    (most as f64 / 1e9 / secs.max(0.001)).min(1.0)
-}
-
-fn users() -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for process in fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let name = process.file_name();
-        if !name.to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
-            continue;
-        }
-        let files = fs::read_dir(process.path().join("fd")).into_iter().flatten().flatten();
-        let cards = files.filter(|f| fs::read_link(f.path()).is_ok_and(|to| to.starts_with("/dev/dri")));
-        found.extend(cards.map(|f| process.path().join("fdinfo").join(f.file_name())));
-    }
-    found
-}
-
-fn engines(text: &str) -> Vec<(Engine, u64)> {
-    let of = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':')).map(str::trim);
-    let Some(id) = of("drm-client-id") else { return Vec::new() };
-    let who = format!("{} {id}", of("drm-pdev").unwrap_or_default());
-    let worked = text.lines().filter_map(|l| {
-        let (kind, ns) = l.strip_prefix("drm-engine-")?.split_once(':')?;
-        let ns: u64 = ns.trim().strip_suffix(" ns")?.parse().ok()?;
-        let many = of(&format!("drm-engine-capacity-{kind}")).and_then(|n| n.parse().ok()).unwrap_or(1u64);
-        Some(((who.clone(), kind.to_string()), ns / many.max(1)))
-    });
-    worked.collect()
-}
 
 fn number(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
@@ -185,21 +107,6 @@ pub fn fastest(fans: &[PathBuf]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn adds_up_what_programs_use_of_a_card() {
-        let info = |id: u32, render: u64| {
-            format!("pos:\t0\ndrm-driver:\ti915\ndrm-client-id:\t{id}\ndrm-pdev:\t0000:00:02.0\n\
-                drm-engine-render:\t{render} ns\ndrm-engine-video:\t80000000 ns\ndrm-engine-capacity-video:\t2\n")
-        };
-        let read = |all: &[(u32, u64)]| -> HashMap<Engine, u64> { all.iter().flat_map(|a| engines(&info(a.0, a.1))).collect() };
-        let before = read(&[(7, 1_000_000_000), (9, 0)]);
-        assert_eq!(before[&("0000:00:02.0 7".to_string(), "video".to_string())], 40_000_000);
-        let now = read(&[(7, 1_300_000_000), (7, 1_300_000_000), (9, 200_000_000), (11, 5_000_000_000)]);
-        assert!((busiest(&before, &now, 1.0) - 0.5).abs() < 1e-9);
-        assert_eq!(busiest(&before, &now, 0.1), 1.0);
-        assert!(engines("pos:\t0\nflags:\t02\n").is_empty());
-    }
 
     #[test]
     fn tells_of_the_batteries_of_the_computer() {
