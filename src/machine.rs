@@ -1,4 +1,4 @@
-use crate::gpu::{Gpus, Load};
+use crate::gpu::{Gpu, Gpus};
 use crate::procfs::{arc_kib, fields, page_kib, value};
 use crate::sensors::{Battery, self};
 use std::sync::mpsc::Receiver;
@@ -30,7 +30,7 @@ pub struct Machine {
     pub up: f64,
     pub temperature: Option<f64>,
     pub slowed: bool,
-    pub gpus: Vec<(String, Load)>,
+    pub gpus: Vec<Gpu>,
     pub battery: Option<Battery>,
     pub fan: Option<u64>,
 }

@@ -1,4 +1,5 @@
 use crate::disks::{self, Hang, Hangs, Space};
+use crate::gpu::Gpu;
 use crate::machine::{Machine, Machinist};
 use crate::net::counters::{Peer, Talk};
 use crate::net::log::OTHERS;
@@ -86,6 +87,7 @@ pub struct Live {
     starting: Receiver<io::Result<Sampler>>,
     recent: VecDeque<Row>,
     pub trail: VecDeque<(i64, u32, [u64; SYS_COLS])>,
+    pub gpus: VecDeque<(i64, u32, Vec<Option<f64>>)>,
     store: Store,
     late: Late,
     pub now: Option<Row>,
@@ -150,6 +152,7 @@ impl Live {
             starting,
             recent: VecDeque::new(),
             trail: past.iter().map(|r| (r.ts, r.secs, r.sys)).collect(),
+            gpus: VecDeque::new(),
             now: average(past.iter().filter(|r| r.ts > last.saturating_sub(RECENT as i64)), now),
             machine: machinist.look(),
             machinist,
@@ -204,6 +207,7 @@ impl Live {
     pub fn tick(&mut self) -> io::Result<()> {
         let Some(sampler) = &mut self.sampler else { return Ok(()) };
         let row = sampler.sample(time::now())?;
+        let (ts, secs) = (row.ts, row.secs);
         self.taken = time::awake();
         self.trail.push_back((row.ts, row.secs, row.sys));
         self.catch_up(row.ts);
@@ -216,6 +220,8 @@ impl Live {
         self.recent.drain(..self.recent.len().saturating_sub(RECENT));
         self.now = average(self.recent.iter(), time::now());
         self.machine = self.machinist.look();
+        self.gpus.push_back((ts, secs, self.machine.gpus.iter().map(Gpu::busy).collect()));
+        self.gpus.retain(|g| (0..TRAIL as i64).contains(&(ts - g.0)));
         let moved = self.machine.swapped.iter().sum::<f64>();
         self.swapping = if moved > SWAPPING { self.swapping + 1 } else { 0 };
         self.hanging = self.hangs.look();

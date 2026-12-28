@@ -19,6 +19,28 @@ pub enum Load {
     Idle,
     Asleep,
     Unread,
+    Waiting,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Facts {
+    pub memory: Option<(u64, u64)>,
+    pub heat: Option<f64>,
+    pub watts: Option<f64>,
+    pub mhz: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Gpu {
+    pub name: String,
+    pub load: Load,
+    pub facts: Facts,
+}
+
+impl Gpu {
+    pub fn busy(&self) -> Option<f64> {
+        if let Load::Busy(v) = self.load { Some(v) } else { None }
+    }
 }
 
 struct Card {
@@ -30,10 +52,11 @@ struct Card {
     ended: Option<Child>,
     worked: Option<f64>,
     resting: f64,
-    told: Option<Load>,
+    told: Load,
+    facts: Facts,
 }
 
-type Loads = Vec<(String, Load)>;
+type Reading = Option<(f64, Facts)>;
 
 #[derive(Default)]
 pub struct Gpus {
@@ -62,7 +85,7 @@ impl Gpus {
             };
             let real = fs::canonicalize(&device).unwrap_or_else(|_| device.clone());
             let slot = real.file_name().and_then(|n| n.to_str()).filter(|n| n.contains(':')).unwrap_or_default().to_string();
-            Card { name: String::new(), device, slot, vendor, smi: None, ended: None, worked: None, resting: 0.0, told: None }
+            Card { name: String::new(), device, slot, vendor, smi: None, ended: None, worked: None, resting: 0.0, told: Load::Waiting, facts: Facts::default() }
         }).collect();
         let vendors: Vec<_> = cards.iter().map(|c| c.vendor).collect();
         for (i, card) in cards.iter_mut().enumerate() {
@@ -77,7 +100,7 @@ impl Gpus {
         Gpus { cards, ..Gpus::default() }
     }
 
-    pub fn look(&mut self, now: f64) -> Loads {
+    pub fn look(&mut self, now: f64) -> Vec<Gpu> {
         let worked = self.programs(now);
         let mut all = Vec::new();
         for card in &mut self.cards {
@@ -86,9 +109,9 @@ impl Gpus {
             let load = if asleep {
                 (card.worked, card.resting) = (None, 0.0);
                 card.stop();
-                Some(Load::Asleep)
+                Load::Asleep
             } else if told.exists() {
-                card.ask(now, |_| Some(number(&told).map(|v| v as f64 / 100.0)))
+                card.ask(now, |card| Some(number(&told).map(|v| (v as f64 / 100.0, card.sensors()))))
             } else if fs::read_link(card.device.join("driver")).is_ok_and(|d| d.ends_with("nvidia")) {
                 let load = card.ask(now, |card| card.hear(now));
                 // A running nvidia-smi can hold the card awake by itself.
@@ -97,11 +120,12 @@ impl Gpus {
                 }
                 load
             } else {
-                Some(worked.get(&card.slot).map_or(Load::Unread, |v| Load::Busy(*v)))
+                card.facts.mhz = number(&card.device.with_file_name("gt_act_freq_mhz"));
+                worked.get(&card.slot).map_or(Load::Unread, |v| Load::Busy(*v))
             };
-            let Some(load) = load else { continue };
             if card.vendor.is_some() || load != Load::Unread {
-                all.push((card.name.clone(), load));
+                let facts = if matches!(load, Load::Busy(_)) { card.facts } else { Facts::default() };
+                all.push(Gpu { name: card.name.clone(), load, facts });
             }
         }
         all
@@ -127,24 +151,36 @@ impl Gpus {
 
 impl Card {
     // Asking keeps a card awake, so one that may sleep is left alone for a while once it does nothing.
-    fn ask(&mut self, now: f64, read: impl FnOnce(&mut Card) -> Option<Option<f64>>) -> Option<Load> {
+    fn ask(&mut self, now: f64, read: impl FnOnce(&mut Card) -> Option<Reading>) -> Load {
         if now < self.resting {
             return self.told;
         }
-        let Some(busy) = read(self) else { return self.told };
+        let Some(reading) = read(self) else { return self.told };
         let since = *self.worked.get_or_insert(now);
-        let told = match busy {
+        self.facts = reading.map_or(Facts::default(), |r| r.1);
+        self.told = match reading.map(|r| r.0) {
             None => Load::Unread,
             Some(0.0) if now - since >= QUIET && self.may_sleep() => Load::Idle,
             Some(busy) => Load::Busy(busy.min(1.0)),
         };
-        match told {
+        match self.told {
             Load::Busy(busy) if busy > 0.0 => self.worked = Some(now),
             Load::Busy(_) => {}
             _ => self.resting = now + REST,
         }
-        self.told = Some(told);
         self.told
+    }
+
+    fn sensors(&self) -> Facts {
+        let memory = |what: &str| Some(number(&self.device.join(format!("mem_info_vram_{what}")))? >> 10);
+        let chips: Vec<PathBuf> = fs::read_dir(self.device.join("hwmon")).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        let of = |file: &str| chips.iter().find_map(|c| number(&c.join(file)));
+        Facts {
+            memory: memory("used").zip(memory("total")).filter(|m| m.1 > 0),
+            heat: of("temp1_input").map(|v| v as f64 / 1e3),
+            watts: of("power1_average").or_else(|| of("power1_input")).map(|v| v as f64 / 1e6),
+            mhz: of("freq1_input").map(|v| v / 1_000_000),
+        }
     }
 
     fn may_sleep(&self) -> bool {
@@ -152,7 +188,7 @@ impl Card {
         is("power/control", "auto") && !is("boot_vga", "1")
     }
 
-    fn hear(&mut self, now: f64) -> Option<Option<f64>> {
+    fn hear(&mut self, now: f64) -> Option<Reading> {
         if self.smi.is_none() {
             // One that hangs in the driver cannot be killed, so no other is started until it is gone.
             if self.ended.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) {
@@ -192,7 +228,8 @@ struct Smi {
 impl Smi {
     fn start(slot: &str, now: f64) -> Option<Smi> {
         let mut command = Command::new("nvidia-smi");
-        command.args(["-i", slot, "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits", "-l", "1"]);
+        let what = "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,clocks.gr";
+        command.args(["-i", slot, what, "--format=csv,noheader,nounits", "-l", "1"]);
         Self::run(command, now)
     }
 
@@ -210,7 +247,7 @@ impl Smi {
         Some(Smi { child, out, text: Vec::new(), heard: now })
     }
 
-    fn hear(&mut self, now: f64) -> Option<Option<f64>> {
+    fn hear(&mut self, now: f64) -> Option<Reading> {
         let mut part = [0; 512];
         let open = loop {
             match self.out.read(&mut part) {
@@ -225,9 +262,16 @@ impl Smi {
         };
         let lines: Vec<u8> = self.text.drain(..=end).collect();
         self.heard = now;
-        let last = String::from_utf8_lossy(&lines).lines().last().and_then(|l| l.trim().parse::<u32>().ok());
-        Some(last.map(|v| v as f64 / 100.0))
+        Some(String::from_utf8_lossy(&lines).lines().last().and_then(told))
     }
+}
+
+fn told(line: &str) -> Reading {
+    let of: Vec<Option<f64>> = line.split(',').map(|v| v.trim().parse().ok().filter(|v: &f64| v.is_finite() && *v >= 0.0)).collect();
+    let at = |i: usize| of.get(i).copied().flatten();
+    let kib = |i: usize| at(i).map(|v| v as u64 * 1024);
+    let memory = kib(1).zip(kib(2)).filter(|m| m.1 > 0);
+    Some((at(0)? / 100.0, Facts { memory, heat: at(3), watts: at(4), mhz: at(5).map(|v| v as u64) }))
 }
 
 fn busiest(before: &HashMap<Engine, u64>, now: &HashMap<Engine, u64>, secs: f64) -> HashMap<String, f64> {
@@ -305,6 +349,13 @@ mod tests {
     }
 
     #[test]
+    fn leaves_out_what_a_card_does_not_tell() {
+        assert_eq!(told("3, 1, 0, [N/A], [Not Supported], 300"), Some((0.03, Facts { mhz: Some(300), ..Facts::default() })));
+        assert_eq!(told("8"), Some((0.08, Facts::default())));
+        assert_eq!(told("[N/A], 5, 9, 50, 7, 300"), None);
+    }
+
+    #[test]
     fn hears_whole_lines_and_gives_up_on_silence() {
         let run = |script: &str| {
             let mut command = Command::new("sh");
@@ -315,8 +366,9 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
             smi.hear(1.0)
         });
-        let mut smi = run("printf '12\\n40\\n7'; exec sleep 20");
-        assert_eq!(wait(&mut smi), Some(Some(0.4)));
+        let mut smi = run("printf '12, 1, 8\\n40, 5120, 8192, 71, 45.27, 1410\\n7'; exec sleep 20");
+        let facts = Facts { memory: Some((5120 << 10, 8192 << 10)), heat: Some(71.0), watts: Some(45.27), mhz: Some(1410) };
+        assert_eq!(wait(&mut smi), Some(Some((0.4, facts))));
         assert_eq!(smi.hear(10.0), None);
         assert_eq!(smi.hear(11.0), Some(None));
         let _ = (smi.child.kill(), smi.child.wait());
@@ -344,14 +396,26 @@ mod tests {
         set("card0-eDP-1", "vendor", "0x8086\n");
         let mut gpus = Gpus::of(&dir);
         let told = gpus.look(0.0);
-        assert_eq!(told, [("Intel GPU".to_string(), Load::Unread), ("NVIDIA GPU".to_string(), Load::Asleep)]);
+        let gpu = |name: &str, load| Gpu { name: name.into(), load, facts: Facts::default() };
+        assert_eq!(told, [gpu("Intel GPU", Load::Unread), gpu("NVIDIA GPU", Load::Asleep)]);
 
         set("card1", "vendor", "0x1002\n");
         set("card1", "power/runtime_status", "active\n");
         set("card1", "power/control", "auto\n");
         set("card1", "gpu_busy_percent", "40\n");
         let mut gpus = Gpus::of(&dir);
-        let mut at = |secs: f64| gpus.look(secs)[1].1;
+        set("card1", "mem_info_vram_used", "1073741824\n");
+        set("card1", "mem_info_vram_total", "4294967296\n");
+        set("card1", "hwmon/hwmon3/temp1_input", "61000\n");
+        set("card1", "hwmon/hwmon3/power1_average", "33500000\n");
+        set("card1", "hwmon/hwmon3/freq1_input", "1800000000\n");
+        let facts = Facts { memory: Some((1 << 20, 4 << 20)), heat: Some(61.0), watts: Some(33.5), mhz: Some(1800) };
+        assert_eq!(gpus.look(0.0)[1].facts, facts);
+        let mut at = |secs: f64| {
+            let gpu = gpus.look(secs).remove(1);
+            assert!(matches!(gpu.load, Load::Busy(_)) || gpu.facts == Facts::default());
+            gpu.load
+        };
         assert_eq!(at(0.0), Load::Busy(0.4));
         set("card1", "gpu_busy_percent", "0\n");
         assert_eq!(at(9.0), Load::Busy(0.0));

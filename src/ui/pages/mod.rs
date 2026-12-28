@@ -268,7 +268,9 @@ fn footer(ui: &Ui, c: &mut Canvas, y: i32) {
         }
         (_, View::Home) if ui.focus > 0 => {
             key("↑↓", "move", Key::Char('j'));
-            key("enter", "sort", Key::Enter);
+            if !matches!(ui.meter, super::Meter::Gpu(_)) {
+                key("enter", "sort", Key::Enter);
+            }
             key("tab", "section", Key::Tab);
         }
         (_, View::Home) | (_, View::Processes) => {

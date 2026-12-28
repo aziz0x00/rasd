@@ -1,11 +1,11 @@
 use super::*;
 use crate::disks::Space;
-use crate::gpu::Load;
+use crate::gpu::{Gpu, Load};
 use crate::sensors::State;
 use crate::row::{CPU, CPUS, MEM, NET_RX, NET_TX, READ, SYS_COLS, WRITE};
 use crate::time;
 use crate::ui::data::{DAY, HOUR, TRAIL, Task, hour_of, midnight, share};
-use crate::ui::{Level, Meter};
+use crate::ui::{Level, Meter, console};
 use crate::units::part;
 
 pub const LOW: i32 = 20;
@@ -87,7 +87,8 @@ pub fn draw(ui: &Ui, c: &mut Canvas, mut a: Area) {
         let x = a.x + left + 4;
         if a.x + a.w - x >= 20 {
             let heat = ui.live.machine.temperature.filter(|_| ui.meter == Meter::Cpu);
-            let area = Area { x, w: a.x + a.w - x, end: a.y + plan.top - 1, ..a };
+            let mut area = Area { x, w: a.x + a.w - x, end: a.y + plan.top - 1, ..a };
+            area.end = about_gpu(ui, c, area, ui.meter);
             graph(ui, c, area, area.w, ui.meter, heat);
         }
     }
@@ -128,6 +129,7 @@ fn panel(ui: &Ui, c: &mut Canvas, a: Area, m: Meter) {
         cores(ui, c, Area { x: a.x + a.w - CORES, y: a.y + 1, w: CORES, end: a.end });
     }
     left.end -= 2 * !kinds.is_empty() as i32;
+    left.end = about_gpu(ui, c, left, m);
     graph(ui, c, left, a.w, m, None);
     c.lit = false;
     if !kinds.is_empty() {
@@ -137,35 +139,24 @@ fn panel(ui: &Ui, c: &mut Canvas, a: Area, m: Meter) {
     c.hit(a.x, a.y, a.w, a.tall(), Act::Meter(m));
 }
 
-fn facts(ui: &Ui) -> Vec<(&str, String, Option<f64>, Rgb)> {
+fn facts(ui: &Ui) -> Vec<(&'static str, String, Rgb)> {
     let (t, m) = (ui.theme, &ui.live.machine);
     let mut all = Vec::new();
     if let Some(heat) = m.temperature {
         let slowed = if m.slowed { "slowed " } else { "" };
-        all.push(("Temperature", format!("{slowed}{heat:.0}°C"), None, if m.slowed { t.warn } else { t.hot(t.strong, heat, HOT) }));
+        all.push(("Temperature", format!("{slowed}{heat:.0}°C"), if m.slowed { t.warn } else { t.hot(t.strong, heat, HOT) }));
     }
-    all.extend(m.gpus.iter().map(|(name, load)| {
-        let (text, share) = match *load {
-            Load::Busy(v) => (whole(v * 100.0), Some(v)),
-            Load::Idle => ("idle".into(), None),
-            Load::Asleep => ("asleep".into(), None),
-            Load::Unread => ("no reading".into(), None),
+    if let Some(b) = m.battery.filter(|b| b.state == State::Draining || console::here()) {
+        let (state, until) = match b.state {
+            State::Draining => ("", "left"),
+            State::Charging => (" charging", "to go"),
+            State::Plugged => (" plugged in", ""),
         };
-        (name.as_str(), text, share, if share.is_some() { t.strong } else { t.dim })
-    }));
-    if let Some(b) = m.battery {
-        let (state, rate, until) = match b.state {
-            State::Draining => ("on battery", "Power", "left"),
-            State::Charging => ("charging", "Charge rate", "to go"),
-            State::Plugged => ("plugged in", "", ""),
-        };
-        all.push(("Battery", format!("{:.0}% {state}", b.level * 100.0), Some(b.level), t.strong));
-        all.extend(b.watts.map(|w| {
-            let time = b.hours.map(|h| format!(" · {} {until}", span(h))).unwrap_or_default();
-            (rate, format!("{w:.1} W{time}"), None, t.strong)
-        }));
+        let time = b.hours.map(|h| format!(" · {} {until}", span(h))).unwrap_or_default();
+        let watts = b.watts.map(|w| format!(" · {w:.1} W")).unwrap_or_default();
+        all.push(("Battery", format!("{:.0}%{state}{time}{watts}", b.level * 100.0), t.strong));
     }
-    all.extend(m.fan.map(|f| ("Fan", format!("{f} rpm"), None, t.strong)));
+    all.extend(m.fan.map(|f| ("Fan", format!("{f} rpm"), t.strong)));
     all
 }
 
@@ -179,15 +170,43 @@ fn span(hours: f64) -> String {
 
 fn machine(ui: &Ui, c: &mut Canvas, a: Area) {
     let t = ui.theme;
-    let facts = facts(ui);
-    let label = facts.iter().filter(|f| f.2.is_some()).map(|f| len(f.0) + 1).max().unwrap_or(0).max(10);
-    for ((name, value, share, color), y) in facts.into_iter().zip(a.y..a.end) {
-        c.put(a.x, y, name, t.dim);
-        if let Some(v) = share {
-            c.bar(a.x + label, y, a.w - label - 16, v, |p| t.rise(t.res[0], p), t.rule);
+    for ((name, mut value, color), y) in facts(ui).into_iter().zip(a.y..a.end) {
+        while len(name) + 1 + len(&value) > a.w && let Some((most, _)) = value.rsplit_once(" · ") {
+            value = most.into();
         }
+        c.put(a.x, y, name, t.dim);
         c.right_bold(a.x + a.w, y, &value, color);
     }
+}
+
+fn load(g: &Gpu) -> String {
+    match g.load {
+        Load::Busy(v) => whole(v * 100.0),
+        Load::Idle => "idle".into(),
+        Load::Asleep => "asleep".into(),
+        Load::Unread => "no reading".into(),
+        Load::Waiting => String::new(),
+    }
+}
+
+fn about_gpu(ui: &Ui, c: &mut Canvas, a: Area, m: Meter) -> i32 {
+    let t = ui.theme;
+    let Meter::Gpu(i) = m else { return a.end };
+    let Some(f) = ui.live.machine.gpus.get(i).map(|g| g.facts) else { return a.end };
+    let all = [
+        ("power", f.watts.map(|w| format!("{w:.1} W"))),
+        ("clock", f.mhz.map(|v| format!("{v} MHz"))),
+        ("heat", f.heat.map(|h| format!("{h:.0}°C"))),
+        ("memory", f.memory.map(|(used, total)| part(used, total))),
+    ];
+    let mut x = a.x;
+    for (name, value) in all.iter().filter_map(|(n, v)| Some((n, v.as_ref()?))) {
+        if x + len(name) + 1 + len(value) <= a.x + a.w {
+            x = c.put(x, a.end - 1, name, t.dim) + 1;
+            x = c.put(x, a.end - 1, value, t.text) + 2;
+        }
+    }
+    if x == a.x { a.end } else { a.end - 1 }
 }
 
 fn color(ui: &Ui, level: Level) -> Option<Rgb> {
@@ -213,6 +232,7 @@ fn name(ui: &Ui, m: Meter) -> String {
         Meter::Swap => "Swap".into(),
         Meter::Disk => "Disk".into(),
         Meter::Network => "Network".into(),
+        Meter::Gpu(i) => ui.live.machine.gpus.get(i).map_or(String::new(), |g| g.name.clone()),
         Meter::Space(i) => match ui.live.spaces.get(i) {
             Some(s) if ui.live.spaces.len() > 1 => format!("Storage {}", short_place(s)),
             _ => "Storage".into(),
@@ -231,7 +251,7 @@ fn peak(ui: &Ui, m: Meter) -> f64 {
 
 fn metric(m: Meter) -> usize {
     match m {
-        Meter::Cpu => 0,
+        Meter::Cpu | Meter::Gpu(_) => 0,
         Meter::Memory | Meter::Swap => 1,
         Meter::Disk | Meter::Space(_) => 2,
         Meter::Network => NET,
@@ -242,7 +262,7 @@ fn limit(m: Meter) -> (f64, f64) {
     match m {
         Meter::Memory | Meter::Swap => MEM_HIGH,
         Meter::Space(_) => DISK_HIGH,
-        Meter::Cpu | Meter::Disk | Meter::Network => (f64::MAX, f64::INFINITY),
+        Meter::Cpu | Meter::Disk | Meter::Network | Meter::Gpu(_) => (f64::MAX, f64::INFINITY),
     }
 }
 
@@ -254,7 +274,7 @@ fn full(ui: &Ui, m: Meter) -> f64 {
         Meter::Memory => of(machine.mem_used, machine.mem_total),
         Meter::Swap => of(machine.swap_used, machine.swap_total),
         Meter::Space(i) => ui.live.spaces.get(i).map_or(0.0, |s| s.share()),
-        Meter::Disk | Meter::Network => 0.0,
+        Meter::Disk | Meter::Network | Meter::Gpu(_) => 0.0,
     }
 }
 
@@ -352,6 +372,15 @@ fn meters(ui: &Ui, c: &mut Canvas, a: Area, rows: &[Meter], split: bool) {
                 let now = ui.live.now.as_ref().map(|r| both(r.secs, &r.sys, *m));
                 (now.map_or(String::new(), |v| bytes(v as u64) + "/s"), None)
             }
+            Meter::Gpu(i) => machine.gpus.get(i).map_or((String::new(), None), |g| {
+                let mut all = vec![load(g)];
+                all.extend(g.facts.memory.map(|(used, total)| part(used, total)));
+                all.extend(g.facts.heat.map(|h| format!("{h:.0}°C")));
+                while all.len() > 1 && len(&all.join("  ")) > a.w - label {
+                    all.pop();
+                }
+                (all.join("  "), g.busy())
+            }),
         };
         match full {
             Some(_) if !kinds.is_empty() => {
@@ -362,7 +391,10 @@ fn meters(ui: &Ui, c: &mut Canvas, a: Area, rows: &[Meter], split: bool) {
             }
             Some(v) => {
                 let own = bad.unwrap_or(tint(ui, metric(*m)));
-                c.bar(a.x + label, y, bar, v, |p| t.rise(own, p), t.rule);
+                let bar = bar.min(a.w - label - len(&text) - 2);
+                if bar >= 4 {
+                    c.bar(a.x + label, y, bar, v, |p| t.rise(own, p), t.rule);
+                }
             }
             None if matches!(m, Meter::Disk | Meter::Network) && bad.is_none() && a.w >= 45 => {
                 let peak = bytes(peak(ui, *m) as u64);
@@ -370,7 +402,8 @@ fn meters(ui: &Ui, c: &mut Canvas, a: Area, rows: &[Meter], split: bool) {
             }
             None => {}
         }
-        let ink = full.map_or(t.strong, |v| t.hot(t.strong, v, limit(*m)));
+        let quiet = matches!(m, Meter::Gpu(_)) && full.is_none();
+        let ink = full.map_or(if quiet { t.dim } else { t.strong }, |v| t.hot(t.strong, v, limit(*m)));
         c.right_bold(a.x + a.w, y, &text, bad.unwrap_or(ink));
         c.hit(a.x - 2, y, a.w + 3, next - y, Act::Meter(*m));
     }
@@ -384,7 +417,7 @@ fn graph(ui: &Ui, c: &mut Canvas, a: Area, over: i32, m: Meter, heat: Option<f64
         Meter::Cpu => 100.0,
         Meter::Memory => machine.mem_total.max(1) as f64,
         Meter::Swap => machine.swap_total.max(1) as f64,
-        Meter::Space(_) => 1.0,
+        Meter::Space(_) | Meter::Gpu(_) => 1.0,
         _ => peak(ui, m).max(LEAST),
     };
     let mut sums = vec![(0.0, 0.0f64); a.w as usize];
@@ -413,7 +446,11 @@ fn graph(ui: &Ui, c: &mut Canvas, a: Area, over: i32, m: Meter, heat: Option<f64
         let mut second = |ts: i64, secs: u32, v: f64| {
             (0..(secs as i64).min(TRAIL as i64)).for_each(|s| add(column(now) - column(ts + s), 1.0, v));
         };
-        if m == Meter::Swap {
+        if let Meter::Gpu(i) = m {
+            for (ts, secs, all) in &ui.live.gpus {
+                all.get(i).copied().flatten().into_iter().for_each(|v| second(*ts, *secs, v));
+            }
+        } else if m == Meter::Swap {
             ui.swap_trail().for_each(|(ts, secs, v)| second(ts, secs, v));
         } else {
             for (ts, secs, sys) in &ui.live.trail {
@@ -435,6 +472,7 @@ fn graph(ui: &Ui, c: &mut Canvas, a: Area, over: i32, m: Meter, heat: Option<f64
         Meter::Memory => part(machine.mem_used, machine.mem_total),
         Meter::Swap => part(machine.swap_used, machine.swap_total),
         Meter::Space(i) => ui.live.spaces.get(i).map_or(String::new(), |s| bytes(s.free) + " free"),
+        Meter::Gpu(i) => machine.gpus.get(i).map_or(String::new(), load),
         _ => format!("peak {}/s", bytes(peak(ui, m) as u64)),
     };
     let time = heat.map_or(time.into(), |h| format!("{h:.0}°C{}", if machine.slowed { " slowed" } else { "" }));

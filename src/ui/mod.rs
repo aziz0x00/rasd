@@ -142,6 +142,7 @@ pub enum Meter {
     Space(usize),
     Disk,
     Network,
+    Gpu(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -1152,6 +1153,7 @@ impl Ui {
         spaces.sort();
         all.extend(spaces.into_iter().map(Meter::Space));
         all.extend([Meter::Disk, Meter::Network]);
+        all.extend((0..self.live.machine.gpus.len()).map(Meter::Gpu));
         all
     }
 
@@ -2105,6 +2107,7 @@ impl Ui {
                 Meter::Swap => BY_SWAP,
                 Meter::Disk | Meter::Space(_) => 2,
                 Meter::Network => NET,
+                Meter::Gpu(_) => return,
             };
             (self.reverse, self.focus, self.cursor) = (false, 0, 0);
         } else if self.page() == Some(View::History) {
@@ -2699,6 +2702,31 @@ mod tests {
         ui.press(Key::Char('g'));
         ui.prepare();
         assert_eq!((ui.row, ui.task), (0, Some(ui.live.tasks[ui.lines[0].task].pid)));
+    }
+
+    #[test]
+    fn tells_of_each_gpu_and_of_a_draining_battery() {
+        use crate::gpu::{Facts, Gpu, Load};
+        use crate::sensors::{Battery, State};
+        let mut ui = ui(Store::open("/nonexistent"));
+        ui.size = (160, 40);
+        calm(&mut ui);
+        let facts = Facts { memory: Some((5 << 20, 8 << 20)), heat: Some(71.0), watts: Some(45.27), mhz: Some(1410) };
+        let gpu = |name: &str, load, facts| Gpu { name: name.into(), load, facts };
+        ui.live.machine.gpus = vec![gpu("Intel GPU", Load::Asleep, Facts::default()), gpu("NVIDIA GPU", Load::Busy(0.63), facts)];
+        let battery = |state| Some(Battery { level: 0.54, state, watts: Some(12.1), hours: Some(3.5) });
+        ui.live.machine.battery = battery(State::Draining);
+        let page = text(&mut ui);
+        assert!(page.contains("asleep") && page.contains("63%  5.0/8.0 GB  71°C") && !page.contains("1410 MHz"), "{page}");
+        assert!(page.contains("54% · 3h 30m left · 12.1 W"), "{page}");
+        ui.live.machine.battery = battery(State::Charging);
+        assert_eq!(text(&mut ui).contains("Battery"), console::here());
+        ui.act(Act::Meter(Meter::Gpu(1)));
+        let page = text(&mut ui);
+        assert!(page.contains("power 45.3 W  clock 1410 MHz  heat 71°C"), "{page}");
+        ui.live.machine.gpus.pop();
+        ui.prepare();
+        assert_eq!(ui.meter, Meter::Cpu);
     }
 
     #[test]
