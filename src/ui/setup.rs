@@ -251,7 +251,7 @@ impl Screen {
             .filter(|i| !(self.parts[*i].id == "programs" && matches!(self.parts[*i].state, State::Fixed(_))))
             .collect();
         all.sort_by_key(|i| heading(*i));
-        all.into_iter().map(|i| (["Recommended", "Optional, your call", "Alerts are read by"][heading(i)], i)).collect()
+        all.into_iter().map(|i| (["Recommended", "Optional", "Alerts are read by"][heading(i)], i)).collect()
     }
 
     fn chosen(&self) -> Option<&Offer> {
@@ -857,7 +857,7 @@ impl Screen {
             return;
         }
         if self.pick.is_some_and(|i| self.is_covered(i)) {
-            c.put(x, y, &cut("Hard to stop does this. Nothing else runs.", w), t.dim);
+            c.put(x, y, &cut("Hard to stop already does this.", w), t.dim);
             return;
         }
         if lines.is_empty() {
@@ -1004,7 +1004,7 @@ impl Screen {
             [
                 "It runs as you, and can read your files.",
                 "Each alert comes on its standard input.",
-                "Safer where only root writes: /usr/local/bin.",
+                "Safer if only root can change it.",
             ]
             .as_slice()
         } else if own {
@@ -1073,7 +1073,7 @@ impl Screen {
         let w = (c.w - 4).min(92);
         let failed = self.done.iter().filter(|d| d.2.is_err()).count();
         let title = match (self.busy, failed) {
-            (Some(_), _) => "One moment",
+            (Some(_), _) => "Applying",
             (None, 0) => "Rasd is set up",
             _ => "Not everything worked",
         };
@@ -1101,7 +1101,7 @@ impl Screen {
             };
             c.bold(24, y, word, color);
             if word == "scanning" {
-                c.put(36, y, &cut("goes on by itself, also if you leave", w - 34), t.dim);
+                c.put(36, y, &cut("keeps running if you leave", w - 34), t.dim);
             }
             if let Some((_, _, Err(why))) = done {
                 let said = wrap(&setup::explain(p.id, why), w - 34).into_iter().map(|l| (l, t.text));

@@ -521,7 +521,7 @@ fn own_program(program: &str, args: &[&str]) -> Done {
     let words: Vec<&str> = [program].iter().chain(args).copied().collect();
     let choice = Choice::own(&words, &std::env::var("HOME").unwrap_or_default())?;
     if choice.changeable() {
-        println!("Safer where only root writes, such as /usr/local/bin.");
+        println!("Safer if only root can change it, as in /usr/local/bin.");
     }
     choose(choice, None)
 }

@@ -739,7 +739,7 @@ impl Place {
             name: "Your agent",
             gives: "investigates each alert for you",
             question: "Let an agent look at alerts?",
-            what: "Safety, off your plate. Your agent investigates each alert and, if you allow it, deals with real \
+            what: "Your agent investigates each alert and, if you allow it, deals with real \
                    threats on its own: it can end programs, and change or remove files. Rasd keeps a record, and copies \
                    of startup, shell and alerted files that you can restore. What it looks at goes to the company behind \
                    its model.",
@@ -838,7 +838,7 @@ pub fn choose_agent(choice: &Choice, act: Option<bool>) -> Result<(), String> {
 pub fn plain() -> Result<(), Box<dyn Error>> {
     let place = Place::find()?;
     let parts = place.parts();
-    println!("Rasd works without any of this. Each part adds something, and you choose which.");
+    println!("Each part is optional. Rasd works without them.");
     let mut chosen: Vec<(&Part, bool)> = Vec::new();
     let mut agent_work = Vec::new();
     for (i, p) in parts.iter().enumerate() {
