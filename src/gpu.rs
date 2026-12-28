@@ -1,15 +1,15 @@
 use std::collections::HashMap;
-use std::ffi::{CStr, CString};
 use std::fs;
+use std::io::{ErrorKind, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
-use std::time::Duration;
+use std::process::{Child, ChildStdout, Command, Stdio};
 
 const LOOK: f64 = 10.0;
 const QUIET: f64 = 10.0;
 const REST: f64 = 20.0;
-const WAIT: Duration = Duration::from_millis(50);
+const SILENT: f64 = 10.0;
 
 type Engine = (String, String);
 
@@ -26,65 +26,26 @@ struct Card {
     device: PathBuf,
     slot: String,
     vendor: Option<&'static str>,
-    nvml: Option<usize>,
+    smi: Option<Smi>,
+    ended: Option<Child>,
     worked: Option<f64>,
     resting: f64,
-    told: Load,
+    told: Option<Load>,
 }
 
 type Loads = Vec<(String, Load)>;
 
-pub struct Watch {
-    ask: Sender<f64>,
-    answers: Receiver<Loads>,
-    waiting: bool,
-    last: Loads,
-}
-
-impl Watch {
-    pub fn start() -> Self {
-        let (ask, asked) = mpsc::channel();
-        let (answer, answers) = mpsc::channel();
-        let _ = thread::Builder::new().name("gpu".into()).spawn(move || {
-            let mut gpus = Gpus::new();
-            while let Ok(now) = asked.recv() {
-                if answer.send(gpus.look(now)).is_err() {
-                    return;
-                }
-            }
-        });
-        Watch { ask, answers, waiting: false, last: Vec::new() }
-    }
-
-    // NVIDIA's library can take seconds to start, and the screen must not stand still for it.
-    pub fn look(&mut self, now: f64) -> Loads {
-        let wait = if self.waiting { Duration::ZERO } else { WAIT };
-        if !self.waiting {
-            self.waiting = self.ask.send(now).is_ok();
-        }
-        if let Ok(loads) = self.answers.recv_timeout(wait) {
-            (self.last, self.waiting) = (loads, false);
-        }
-        self.last.clone()
-    }
-}
-
 #[derive(Default)]
-struct Gpus {
+pub struct Gpus {
     cards: Vec<Card>,
-    nvml: Option<Nvml>,
     open: Vec<PathBuf>,
     looked: Option<f64>,
     before: Option<(f64, HashMap<Engine, u64>)>,
 }
 
 impl Gpus {
-    fn new() -> Self {
-        let mut gpus = Self::of(Path::new("/sys/class/drm"));
-        if gpus.cards.iter().any(|c| c.vendor == Some("NVIDIA")) {
-            gpus.nvml = Nvml::load();
-        }
-        gpus
+    pub fn new() -> Self {
+        Self::of(Path::new("/sys/class/drm"))
     }
 
     fn of(drm: &Path) -> Self {
@@ -101,7 +62,7 @@ impl Gpus {
             };
             let real = fs::canonicalize(&device).unwrap_or_else(|_| device.clone());
             let slot = real.file_name().and_then(|n| n.to_str()).filter(|n| n.contains(':')).unwrap_or_default().to_string();
-            Card { name: String::new(), device, slot, vendor, nvml: None, worked: None, resting: 0.0, told: Load::Unread }
+            Card { name: String::new(), device, slot, vendor, smi: None, ended: None, worked: None, resting: 0.0, told: None }
         }).collect();
         let vendors: Vec<_> = cards.iter().map(|c| c.vendor).collect();
         for (i, card) in cards.iter_mut().enumerate() {
@@ -116,7 +77,7 @@ impl Gpus {
         Gpus { cards, ..Gpus::default() }
     }
 
-    fn look(&mut self, now: f64) -> Loads {
+    pub fn look(&mut self, now: f64) -> Loads {
         let worked = self.programs(now);
         let mut all = Vec::new();
         for card in &mut self.cards {
@@ -124,21 +85,21 @@ impl Gpus {
             let told = card.device.join("gpu_busy_percent");
             let load = if asleep {
                 (card.worked, card.resting) = (None, 0.0);
-                card.close(self.nvml.as_ref());
-                Load::Asleep
+                card.stop();
+                Some(Load::Asleep)
             } else if told.exists() {
-                card.ask(now, |_| number(&told).map(|v| v as f64 / 100.0))
-            } else if card.vendor == Some("NVIDIA") && self.nvml.is_some() {
-                let nvml = self.nvml.as_ref();
-                let load = card.ask(now, |card| nvml?.busy(card));
-                // An open session can hold the card awake by itself.
+                card.ask(now, |_| Some(number(&told).map(|v| v as f64 / 100.0)))
+            } else if fs::read_link(card.device.join("driver")).is_ok_and(|d| d.ends_with("nvidia")) {
+                let load = card.ask(now, |card| card.hear(now));
+                // A running nvidia-smi can hold the card awake by itself.
                 if card.resting > now {
-                    card.close(nvml);
+                    card.stop();
                 }
                 load
             } else {
-                worked.get(&card.slot).map_or(Load::Unread, |v| Load::Busy(*v))
+                Some(worked.get(&card.slot).map_or(Load::Unread, |v| Load::Busy(*v)))
             };
+            let Some(load) = load else { continue };
             if card.vendor.is_some() || load != Load::Unread {
                 all.push((card.name.clone(), load));
             }
@@ -166,22 +127,23 @@ impl Gpus {
 
 impl Card {
     // Asking keeps a card awake, so one that may sleep is left alone for a while once it does nothing.
-    fn ask(&mut self, now: f64, read: impl FnOnce(&mut Card) -> Option<f64>) -> Load {
+    fn ask(&mut self, now: f64, read: impl FnOnce(&mut Card) -> Option<Option<f64>>) -> Option<Load> {
         if now < self.resting {
             return self.told;
         }
-        let busy = read(self);
+        let Some(busy) = read(self) else { return self.told };
         let since = *self.worked.get_or_insert(now);
-        self.told = match busy {
+        let told = match busy {
             None => Load::Unread,
             Some(0.0) if now - since >= QUIET && self.may_sleep() => Load::Idle,
             Some(busy) => Load::Busy(busy.min(1.0)),
         };
-        match self.told {
+        match told {
             Load::Busy(busy) if busy > 0.0 => self.worked = Some(now),
             Load::Busy(_) => {}
             _ => self.resting = now + REST,
         }
+        self.told = Some(told);
         self.told
     }
 
@@ -190,64 +152,81 @@ impl Card {
         is("power/control", "auto") && !is("boot_vga", "1")
     }
 
-    fn close(&mut self, nvml: Option<&Nvml>) {
-        if let (Some(_), Some(nvml)) = (self.nvml.take(), nvml) {
-            unsafe { (nvml.shutdown)() };
+    fn hear(&mut self, now: f64) -> Option<Option<f64>> {
+        if self.smi.is_none() {
+            // One that hangs in the driver cannot be killed, so no other is started until it is gone.
+            if self.ended.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) {
+                return Some(None);
+            }
+            self.ended = None;
+            self.smi = Smi::start(&self.slot, now);
+        }
+        self.smi.as_mut().map_or(Some(None), |smi| smi.hear(now))
+    }
+
+    fn stop(&mut self) {
+        if let Some(smi) = self.smi.take() {
+            let mut child = smi.child;
+            let _ = child.kill();
+            self.ended = Some(child);
+        }
+        if self.ended.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None))) {
+            self.ended = None;
         }
     }
 }
 
-#[repr(C)]
-struct Rates {
-    gpu: u32,
-    memory: u32,
+impl Drop for Card {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
-struct Nvml {
-    init: unsafe extern "C" fn() -> i32,
-    shutdown: unsafe extern "C" fn() -> i32,
-    handle: unsafe extern "C" fn(*const libc::c_char, *mut usize) -> i32,
-    rates: unsafe extern "C" fn(usize, *mut Rates) -> i32,
+struct Smi {
+    child: Child,
+    out: ChildStdout,
+    text: Vec<u8>,
+    heard: f64,
 }
 
-impl Nvml {
-    fn load() -> Option<Nvml> {
-        unsafe {
-            let library = libc::dlopen(c"libnvidia-ml.so.1".as_ptr(), libc::RTLD_NOW);
-            if library.is_null() {
-                return None;
-            }
-            let symbol = |name: &CStr| Some(libc::dlsym(library, name.as_ptr())).filter(|s| !s.is_null());
-            Some(Nvml {
-                init: std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn() -> i32>(symbol(c"nvmlInit_v2")?),
-                shutdown: std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn() -> i32>(symbol(c"nvmlShutdown")?),
-                handle: std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn(*const libc::c_char, *mut usize) -> i32>(
-                    symbol(c"nvmlDeviceGetHandleByPciBusId_v2")?,
-                ),
-                rates: std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn(usize, *mut Rates) -> i32>(
-                    symbol(c"nvmlDeviceGetUtilizationRates")?,
-                ),
-            })
-        }
+impl Smi {
+    fn start(slot: &str, now: f64) -> Option<Smi> {
+        let mut command = Command::new("nvidia-smi");
+        command.args(["-i", slot, "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits", "-l", "1"]);
+        Self::run(command, now)
     }
 
-    fn busy(&self, card: &mut Card) -> Option<f64> {
-        let slot = CString::new(card.slot.as_str()).ok()?;
+    fn run(mut command: Command, now: f64) -> Option<Smi> {
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         unsafe {
-            if card.nvml.is_none() {
-                if (self.init)() != 0 {
-                    return None;
-                }
-                let mut handle = 0;
-                if (self.handle)(slot.as_ptr(), &mut handle) != 0 {
-                    (self.shutdown)();
-                    return None;
-                }
-                card.nvml = Some(handle);
-            }
-            let mut rates = Rates { gpu: 0, memory: 0 };
-            ((self.rates)(card.nvml?, &mut rates) == 0).then(|| rates.gpu as f64 / 100.0)
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
         }
+        let mut child = command.spawn().ok()?;
+        let out = child.stdout.take()?;
+        unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        Some(Smi { child, out, text: Vec::new(), heard: now })
+    }
+
+    fn hear(&mut self, now: f64) -> Option<Option<f64>> {
+        let mut part = [0; 512];
+        let open = loop {
+            match self.out.read(&mut part) {
+                Ok(0) => break false,
+                Ok(n) => self.text.extend(&part[..n]),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => break e.kind() == ErrorKind::WouldBlock,
+            }
+        };
+        let Some(end) = self.text.iter().rposition(|b| *b == b'\n').filter(|_| open) else {
+            return (!open || now - self.heard >= SILENT).then_some(None);
+        };
+        let lines: Vec<u8> = self.text.drain(..=end).collect();
+        self.heard = now;
+        let last = String::from_utf8_lossy(&lines).lines().last().and_then(|l| l.trim().parse::<u32>().ok());
+        Some(last.map(|v| v as f64 / 100.0))
     }
 }
 
@@ -323,6 +302,30 @@ mod tests {
         assert!((busy[a] - 0.5).abs() < 1e-9 && (busy[b] - 0.9).abs() < 1e-9);
         assert_eq!(busiest(&before, &now, 0.1)[a], 1.0);
         assert!(engines("pos:\t0\nflags:\t02\n").is_empty());
+    }
+
+    #[test]
+    fn hears_whole_lines_and_gives_up_on_silence() {
+        let run = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            Smi::run(command, 0.0).unwrap()
+        };
+        let wait = |smi: &mut Smi| (0..500).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            smi.hear(1.0)
+        });
+        let mut smi = run("printf '12\\n40\\n7'; exec sleep 20");
+        assert_eq!(wait(&mut smi), Some(Some(0.4)));
+        assert_eq!(smi.hear(10.0), None);
+        assert_eq!(smi.hear(11.0), Some(None));
+        let _ = (smi.child.kill(), smi.child.wait());
+        let mut smi = run("echo '[N/A]'; exec sleep 20");
+        assert_eq!(wait(&mut smi), Some(None));
+        let _ = (smi.child.kill(), smi.child.wait());
+        let mut smi = run("exit 9");
+        assert_eq!(wait(&mut smi), Some(None));
+        let _ = smi.child.wait();
     }
 
     #[test]

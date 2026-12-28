@@ -1,4 +1,4 @@
-use crate::gpu::{self, Load};
+use crate::gpu::{Gpus, Load};
 use crate::procfs::{arc_kib, fields, page_kib, value};
 use crate::sensors::{Battery, self};
 use std::sync::mpsc::Receiver;
@@ -44,7 +44,7 @@ pub struct Machinist {
     sensors: Vec<PathBuf>,
     throttle: Vec<PathBuf>,
     slowed: VecDeque<(f64, u64)>,
-    gpus: gpu::Watch,
+    gpus: Gpus,
     fans: Vec<PathBuf>,
     battery: Option<Battery>,
     batteries: Receiver<Option<Battery>>,
@@ -68,7 +68,7 @@ impl Machinist {
             sensors: heat(),
             throttle: packages,
             slowed: VecDeque::new(),
-            gpus: gpu::Watch::start(),
+            gpus: Gpus::new(),
             fans: sensors::fans(),
             battery: None,
             batteries: sensors::watch_battery(sensors::POWER_EVERY),
