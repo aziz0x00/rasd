@@ -112,7 +112,8 @@ impl Supply {
         self.stores(g);
         self.deb_scripts(g);
         self.rpm_scripts(g);
-        let due = self.projects.iter().find(|(_, p)| now - p.looked >= PROJECT_EVERY && p.used >= p.looked);
+        let due = self.projects.iter().filter(|(_, p)| now - p.looked >= PROJECT_EVERY && p.used >= p.looked);
+        let due = due.min_by(|a, b| a.1.looked.total_cmp(&b.1.looked));
         if let Some(dir) = due.map(|p| p.0.clone()) {
             let mut p = self.projects.remove(&dir).unwrap_or_default();
             p.looked = now;
@@ -1089,6 +1090,25 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn looks_first_at_what_waited_longest() {
+        let mut g = Guard::for_test("turns");
+        let top = g.log.dir().parent().unwrap().to_path_buf();
+        let mut s = Supply::new(&top.join("root"), &top.join("home"));
+        let now = time::awake();
+        let seen = |ago: f64| Project { looked: now - ago, used: now, ..Default::default() };
+        s.projects.extend((0..40).map(|i| (top.join(format!("old{i}")), seen(PROJECT_EVERY + 1.0))));
+        s.projects.insert(top.join("waits"), seen(PROJECT_EVERY + 60.0));
+        s.projects.insert(top.join("new"), Project { used: now, ..Default::default() });
+        let mut turn = || {
+            let before: HashMap<PathBuf, f64> = s.projects.iter().map(|(d, p)| (d.clone(), p.looked)).collect();
+            s.look(&mut g);
+            let looked = s.projects.iter().filter(|(d, p)| before[*d] != p.looked);
+            looked.map(|(d, _)| d.file_name().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!([turn(), turn()], [["new"], ["waits"]]);
     }
 
     fn look(s: &mut Supply, g: &mut Guard) -> Vec<String> {
