@@ -412,7 +412,7 @@ impl Default for Sweep {
     }
 }
 
-fn exists(pid: i32) -> bool {
+pub fn exists(pid: i32) -> bool {
     let r = unsafe { libc::kill(pid, 0) };
     r == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }

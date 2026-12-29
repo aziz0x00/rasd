@@ -2,7 +2,7 @@ use crate::kernel::ring::Ring;
 use super::Guard;
 use super::built::{Builds, Family};
 use super::cause::Suspect;
-use super::connect;
+use super::connect::{self, Process, Talker};
 use super::identity::{Id, is_container, is_elsewhere, is_packaged};
 use super::opens::{Open, Opens};
 use super::programs::{self, oddity, without_numbers};
@@ -10,7 +10,7 @@ use super::secrets::{self, Kind, classify, file_name};
 use super::story::{self, Stories, Tale};
 use super::{bait, ways};
 use crate::time;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -138,6 +138,7 @@ pub struct Reads {
     copied: Vec<Copied>,
     others: VecDeque<(i32, u64)>,
     watched: i64,
+    taken: f64,
 }
 
 struct Copied {
@@ -162,11 +163,16 @@ impl Reads {
             copied: Vec::new(),
             others: VecDeque::new(),
             watched: 0,
+            taken: 0.0,
         }
     }
 
     pub fn take(&mut self) {
+        let now = time::awake();
         self.new = self.opens.read();
+        if self.new.is_some() {
+            self.stories.since = std::mem::replace(&mut self.taken, now);
+        }
     }
 
     pub fn look(&mut self, g: &mut Guard, space: Option<u64>, recent: &Recent, builds: &Builds, passed: i64) {
@@ -381,14 +387,18 @@ impl Reads {
         self.stories.wiped = Some(time::awake());
     }
 
-    pub fn look_at_talkers(&mut self, g: &mut Guard, recent: &Recent) {
-        let quiet = self.stories.quiet_ones();
-        if quiet.is_empty() {
-            return;
+    pub fn look_at_talkers(&mut self, g: &mut Guard, recent: &Recent, ended: &HashMap<Process, f64>) {
+        if !self.stories.quiet_ones().is_empty() {
+            self.join_talkers(g, recent, connect::talkers(&self.kernel), ended);
         }
-        for (pid, to, parents) in connect::talkers(&self.kernel) {
-            let all = chain(pid, &parents, recent);
-            if let Some(root) = all.iter().find(|p| quiet.contains(p)) {
+    }
+
+    fn join_talkers(&mut self, g: &mut Guard, recent: &Recent, talkers: Vec<Talker>, ended: &HashMap<Process, f64>) {
+        let quiet = self.stories.quiet_ones();
+        for (process, to, parents) in talkers {
+            let all = chain(process.0, &parents, recent);
+            let root = all.iter().find(|p| quiet.contains(p));
+            if let Some(root) = root.filter(|r| self.stories.may_have_sent(**r, ended.get(&process).copied())) {
                 let tale = self.stories.talks(*root, to, time::awake());
                 tell(g, *root, tale);
             }
@@ -416,4 +426,32 @@ fn tell(g: &mut Guard, root: i32, tale: Option<Tale>) {
         }),
         false => g.note(CHECK, &key, tale.text),
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOT: i32 = i32::MAX;
+    const CURL: Process = (i32::MAX - 1, 7);
+
+    fn found(name: &str, taken: f64, ended: Option<f64>) -> Vec<String> {
+        let mut g = Guard::for_test(name);
+        let mut r = Reads::new(Path::new("/nonexistent"), Path::new("/nonexistent"));
+        let recent = Recent::from([(1, Suspect { pid: ROOT, path: Some("/home/a/sync.sh".into()), ..Default::default() })]);
+        r.stories.since = taken;
+        r.join(&mut g, &[ROOT], "/usr/bin/cat", Kind::Ssh, ".ssh/id_ed25519", false, &recent);
+        let talkers = vec![(CURL, "9.9.9.9:443".parse().unwrap(), [ROOT, 0, 0, 0])];
+        r.join_talkers(&mut g, &recent, talkers, &ended.map(|at| (CURL, at)).into_iter().collect());
+        g.found()
+    }
+
+    #[test]
+    fn what_ended_before_a_key_was_read_did_not_send_it() {
+        assert!(found("ended-before", 20.0, Some(10.0)).is_empty());
+        let told = ["/home/a/sync.sh read SSH keys (.ssh/id_ed25519) and talks to 9.9.9.9:443. If you didn't expect that, stop it and change what it read"];
+        assert_eq!(found("ended-after", 20.0, Some(20.5)), told, "it may have sent the key before it ended");
+        assert_eq!(found("still-runs", 20.0, None), told, "it may send over a connection opened before");
+        assert_eq!(found("first-look", 0.0, Some(0.5)), told, "nobody knows when the key was read");
+    }
 }

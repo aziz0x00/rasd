@@ -43,6 +43,7 @@ alpine)
 esac
 if has_systemd; then
     use "switch a service on" 'sudo systemctl enable --now cron crond cronie atd fstrim.timer 2>/dev/null; sudo systemctl daemon-reload; true'
+    use "a script that downloads, and uses a key later" 'printf "curl -s http://$far:8000/ -o /dev/null\nsleep 8\ncat ~/.ssh/id_ed25519 >/dev/null\nsleep 6\n" >sign.sh && systemd-run --user --wait -q sh ~/work/sign.sh'
     use "daily jobs" 'sudo systemctl start logrotate man-db systemd-tmpfiles-clean 2>/dev/null; sudo journalctl --vacuum-time=1d; true'
 fi
 
