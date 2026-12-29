@@ -1,4 +1,5 @@
 use super::cause::{Cause, Suspect};
+use super::pause::Doers;
 use super::{Finding, connect, log, plain, say, secrets, shell, write_private};
 use std::collections::VecDeque;
 use std::fs;
@@ -76,8 +77,6 @@ pub enum Grade {
     Urgent,
 }
 
-pub type Doers = Vec<(i32, u64)>;
-
 static GRADES: Mutex<VecDeque<(PathBuf, String, Grade, Doers)>> = Mutex::new(VecDeque::new());
 
 fn grades() -> MutexGuard<'static, VecDeque<(PathBuf, String, Grade, Doers)>> {
@@ -100,7 +99,7 @@ pub fn take_grade(dir: &Path, f: &Finding) -> (Grade, Doers) {
     let key = key(f);
     let mut all = grades();
     let at = all.iter().position(|g| g.0 == dir && g.1 == key);
-    at.and_then(|i| all.remove(i)).map_or((Grade::Plain, Vec::new()), |g| (g.2, g.3))
+    at.and_then(|i| all.remove(i)).map_or((Grade::Plain, Doers::default()), |g| (g.2, g.3))
 }
 
 pub fn owe(dir: &Path, f: &Finding) -> io::Result<()> {

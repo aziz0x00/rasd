@@ -48,15 +48,11 @@ pub struct Looked {
     pub note: String,
 }
 
-pub fn bare(line: &str) -> &str {
-    line.trim().trim_start_matches(['*', '#', '-', ' '])
-}
-
 pub fn read_answer(answer: &str, numbers: &[u64]) -> HashMap<u64, (Verdict, String)> {
     let mut all: HashMap<u64, (Verdict, String)> = HashMap::new();
     let mut at = None;
     for line in answer.lines() {
-        let line = bare(line);
+        let line = line.trim().trim_start_matches(['*', '#', '-', ' ']);
         let head = line.strip_prefix("Alert ").and_then(|rest| {
             let (n, rest) = rest.split_once(':')?;
             Some((n.trim_matches('*').parse::<u64>().ok()?, Verdict::known(rest).unwrap_or(Verdict::NeedsYou)))

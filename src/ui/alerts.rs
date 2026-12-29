@@ -41,10 +41,10 @@ impl Alert {
         self.facts.iter().find(|f| f.0 == name).map(|f| &*f.1)
     }
 
-    fn waits(&mut self, h: &guard::pause::Held) {
+    fn waits(&mut self, h: &guard::pause::Held, held: &[guard::pause::Held]) {
         (self.held, self.serious) = (Some(h.id.clone()), true);
         let (n, by) = (h.all.len(), h.asked());
-        let (reason, paused) = match h.still_running() {
+        let (reason, paused) = match h.still_running(held) {
             Some(still) => ("only partly paused", format!("{n} of its processes{by}. {still}")),
             None => ("paused, waits for you", format!("all {n} of its processes{by}")),
         };
@@ -139,15 +139,15 @@ impl Alerts {
                 a.cleared |= decided.as_ref().is_some_and(|d| d.1.verdict == Some(Verdict::FalseAlarm));
                 a.looked = decided;
                 if let Some(at) = held.iter().position(|h| h.is_about(&f)) {
-                    a.waits(&held.remove(at));
+                    a.waits(&held.remove(at), &paused);
                 } else if let Some(h) = paused.iter().find(|h| a.cause.as_ref().is_some_and(|c| h.has(c))) {
-                    a.waits(h);
+                    a.waits(h, &paused);
                 }
             }
         }
         for h in held {
             let mut a = read(&Finding { ts: h.ts, check: h.check.clone(), text: h.text.clone() });
-            a.waits(&h);
+            a.waits(&h, &paused);
             self.all.push(a);
         }
         self.sort();

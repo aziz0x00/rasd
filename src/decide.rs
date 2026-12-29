@@ -2,7 +2,7 @@ use crate::agent::Mode;
 use crate::disks;
 use crate::guard::notice::Grade;
 use crate::guard::{programs, ways};
-use crate::verdict::{self, Verdict};
+use crate::verdict::Verdict;
 use std::collections::BTreeMap;
 
 const ONLY_YOU_KNOW: [&str; 4] = [disks::CHECK, programs::FIRMWARE, ways::BLUETOOTH, ways::USB];
@@ -89,26 +89,33 @@ pub enum Named {
     Step(Step),
     Leave,
     Unfit,
+    Quoted,
 }
 
 pub fn read_steps(answer: &str, numbers: &[u64], offers: &[(u64, Step)]) -> (String, BTreeMap<u64, Named>) {
     let (mut rest, mut named) = (String::new(), BTreeMap::new());
+    let mut only_quoted = Vec::new();
+    let about = |said: &str| -> Vec<u64> { said.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).filter(|n| numbers.contains(n)).collect() };
     let fences = || answer.lines().enumerate().filter(|(_, l)| ["```", "~~~"].iter().any(|f| l.trim_start().starts_with(f))).map(|l| l.0);
     let (first, last) = (fences().min(), fences().max());
     let shown = |i: usize| first.is_some_and(|f| i >= f && (first == last || last.is_some_and(|l| i <= l)));
     for (i, line) in answer.lines().enumerate() {
         let quoted = shown(i) || line.starts_with("    ") || line.starts_with('\t');
-        let bare = verdict::bare(line).trim_end_matches(['*', '.', ' ']);
+        let bare = line.trim().trim_start_matches(['*', '#', '-', ' ']).trim_end_matches(['*', '.', ' ']);
         let Some(said) = bare.strip_prefix("STEP ").filter(|_| !quoted) else {
+            only_quoted.extend(bare.trim_start_matches(['>', '`', '"', '\'', '*', '#', '-', ' ']).strip_prefix("STEP ").map(about).unwrap_or_default());
             rest += &format!("{line}\n");
             continue;
         };
         let (what, of) = said.split_once(' ').unwrap_or((said, ""));
-        for n in said.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).filter(|n| numbers.contains(n)) {
+        for n in about(said) {
             let step = offers.iter().find(|o| o.0 == n && word(o.1) == Some(what)).map(|o| Named::Step(o.1));
             let new = step.or((what == LEAVE).then_some(Named::Leave)).filter(|_| of.parse() == Ok(n)).unwrap_or(Named::Unfit);
             named.entry(n).and_modify(|old| if *old != new { *old = Named::Unfit }).or_insert(new);
         }
+    }
+    for n in only_quoted {
+        named.entry(n).or_insert(Named::Quoted);
     }
     (rest, named)
 }
@@ -161,7 +168,7 @@ mod tests {
             "  ```\nx\n```\nSTEP leave 3\n```\ny\n  ```",
         ] {
             let alone = read_steps(quote, &[3], &[(3, Step::Pause)]);
-            assert!(alone.1.is_empty(), "{quote}: {alone:?}");
+            assert_eq!(alone.1.into_iter().collect::<Vec<_>>(), [(3, Named::Quoted)], "{quote}");
             assert_eq!(alone.0, format!("{quote}\n"), "you still read it");
             for answer in [format!("{quote}\nSTEP pause 3"), format!("STEP pause 3\n{quote}")] {
                 let named = read_steps(&answer, &[3], &[(3, Step::Pause)]).1;
@@ -169,7 +176,9 @@ mod tests {
             }
         }
         let never_closed = read_steps("```\nSTEP leave 3\nSTEP pause 3", &[3], &[(3, Step::Pause)]);
-        assert!(never_closed.1.is_empty());
+        assert_eq!(never_closed.1.into_iter().collect::<Vec<_>>(), [(3, Named::Quoted)]);
+        let between = read_steps("```\nx\n```\nSTEP leave 3\n```\ny\n```\nSTEP leave 4\n> STEP leave 9\n> It has STEP 3", &[3, 4], &[]);
+        assert_eq!(between.1.into_iter().collect::<Vec<_>>(), [(3, Named::Quoted), (4, Named::Leave)]);
     }
 
     #[test]

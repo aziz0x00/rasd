@@ -105,6 +105,7 @@ struct Before {
     note: Option<String>,
     did: BTreeMap<u64, Did>,
     left: BTreeSet<u64>,
+    quoted: BTreeSet<u64>,
 }
 
 struct Did {
@@ -141,7 +142,7 @@ pub struct Teller {
     runs: Vec<f64>,
     acts: bool,
     pauses: bool,
-    doers: BTreeMap<u64, notice::Doers>,
+    doers: BTreeMap<u64, pause::Doers>,
     fresh: bool,
 }
 
@@ -252,26 +253,33 @@ impl Teller {
         }
         let of = |(n, f): (u64, Finding)| {
             let doers = self.doers.get(&n);
-            let runs = doers.is_some_and(|d| pause::agent_may(&self.dir, &f.check, d));
+            let runs = doers.is_some_and(|d| pause::agent_may(&self.dir, &f.check, &d.all));
             let can = decide::Can { grave: doers.is_some(), runs, agent: self.acts, ..Default::default() };
             decide::for_agent(can).into_iter().map(move |step| (n, step))
         };
         self.findings(numbers).into_iter().flat_map(of).collect()
     }
 
-    fn take_steps(&self, named: BTreeMap<u64, Named>, decided: &mut HashMap<u64, (Verdict, String)>, before: &mut Before) {
+    fn take_steps(&self, named: BTreeMap<u64, Named>, offers: &[(u64, Step)], decided: &mut HashMap<u64, (Verdict, String)>, before: &mut Before) {
         let by = self.choice.name();
         for (n, step) in named {
+            if step == Named::Quoted {
+                before.quoted.insert(n);
+                before.did.entry(n).or_insert(Did { text: format!("{by} named a step only in a quote, so Rasd did nothing."), paused: false });
+                continue;
+            }
+            before.quoted.remove(&n);
             let entry = decided.entry(n).or_insert((Verdict::NeedsYou, String::new()));
             let twofold = entry.0 == Verdict::FalseAlarm && step != Named::Unfit;
             entry.0 = Verdict::NeedsYou;
             let nothing = match step {
                 _ if twofold => format!("{by} called this a false alarm and named a step for it too, so Rasd did nothing."),
                 Named::Unfit => format!("{by} named a step that Rasd can't take here, so Rasd did nothing."),
-                Named::Leave => String::new(),
+                Named::Leave | Named::Quoted => String::new(),
                 Named::Step(Step::Pause) => {
-                    if !before.did.get(&n).is_some_and(|d| d.paused) {
-                        before.did.insert(n, self.pause(n, &by));
+                    let did = offers.contains(&(n, Step::Pause)).then(|| self.pause(n, &by));
+                    if let Some(did) = did.filter(|d| d.paused || !before.did.get(&n).is_some_and(|old| old.paused)) {
+                        before.did.insert(n, did);
                     }
                     continue;
                 }
@@ -381,7 +389,7 @@ impl Teller {
         let causes = self.child.as_ref().map(|c| (c.child.id(), guard::causes(&self.dir)));
         for (n, f) in all.iter().filter(|a| a.0 > self.last) {
             let (grade, doers) = notice::take_grade(&self.dir, f);
-            if grade == Grade::Urgent && !doers.is_empty() {
+            if grade == Grade::Urgent && !doers.all.is_empty() {
                 self.doers.insert(*n, doers);
                 if self.doers.len() > DOERS {
                     self.doers.pop_first();
@@ -457,7 +465,8 @@ impl Teller {
         self.keep(numbers, before.said, session, agent::desk(&self.dir.join("guard")), note, &before.did);
     }
 
-    fn take_over(&mut self, mut numbers: Vec<u64>, before: Before, now: f64) {
+    fn take_over(&mut self, mut numbers: Vec<u64>, mut before: Before, now: f64) {
+        before.quoted.clear();
         let graver = self.take_waiting(PER_RUN.saturating_sub(numbers.len()), Grade::Strong);
         if !graver.is_empty() {
             self.rush = None;
@@ -501,12 +510,14 @@ impl Teller {
         };
         let folder = own_folder.unwrap_or_else(|| agent::desk(&self.dir.join("guard")));
         let mut before = run.before;
-        let mut offers = run.offers;
+        let mut offers = run.offers.clone();
         offers.extend(before.did.iter().filter(|d| d.1.paused).map(|d| (*d.0, Step::Pause)));
         let (answer, named) = if self.pauses { decide::read_steps(&answer, &run.numbers, &offers) } else { (answer, BTreeMap::new()) };
         let mut decided = std::mem::take(&mut before.said);
         decided.extend(verdict::read_answer(&answer, &run.numbers));
-        self.take_steps(named, &mut decided, &mut before);
+        self.take_steps(named, &run.offers, &mut decided, &mut before);
+        let closed = |n: &&u64| decided.get(n).is_some_and(|d| d.0 != Verdict::NeedsYou);
+        before.left.extend(before.quoted.iter().filter(closed));
         for n in &before.left {
             decided.entry(*n).or_insert((Verdict::NeedsYou, String::new())).0 = Verdict::NeedsYou;
         }
@@ -582,7 +593,7 @@ impl Teller {
             if (changed || paused) && verdict == Some(Verdict::FalseAlarm) {
                 verdict = Some(Verdict::Handled);
             }
-            if paused && self.doers.get(&n).is_some_and(|d| pause::is_held(&self.dir, d)) {
+            if paused && self.doers.get(&n).is_some_and(|d| pause::is_held(&self.dir, &d.all)) {
                 verdict = Some(Verdict::NeedsYou);
             }
             if let Some(did) = did {
@@ -722,7 +733,7 @@ mod tests {
         let mut t = Teller::with(&dir, Choice::Command(command));
         let graded = |text: &str, grade: Grade| {
             let f = Finding { ts: time::now(), check: "Programs".into(), text: text.into() };
-            notice::grade(&dir, &f, grade, Vec::new());
+            notice::grade(&dir, &f, grade, Default::default());
             guard::note(&dir, &f).unwrap();
         };
         let ran = |t: &mut Teller, at: f64| {
@@ -872,7 +883,7 @@ mod tests {
         t.acts = true;
         let tell = |check: &str, grade: Grade| {
             let f = Finding { ts: time::now(), check: check.into(), text: "x".into() };
-            notice::grade(&dir, &f, grade, Vec::new());
+            notice::grade(&dir, &f, grade, Default::default());
             guard::note(&dir, &f).unwrap();
         };
         let mut runs = |at: f64| {
@@ -936,7 +947,7 @@ mod tests {
         t.look(9000.0 + SETTLE);
         add(&dir, "a plain one that comes meanwhile");
         let grave = Finding { ts: time::now(), check: "Programs".into(), text: "a grave one that comes meanwhile".into() };
-        notice::grade(&dir, &grave, Grade::Urgent, Vec::new());
+        notice::grade(&dir, &grave, Grade::Urgent, Default::default());
         guard::note(&dir, &grave).unwrap();
         wait(&mut t);
         t.look(9001.0 + SETTLE);
@@ -991,7 +1002,7 @@ mod tests {
                 fs::write(self.dir.join(name), lines).unwrap();
             }
             let f = Finding { ts: time::now(), check: "Secrets".into(), text: format!("alert {}", self.n) };
-            notice::grade(&self.dir, &f, grade, doers.to_vec());
+            notice::grade(&self.dir, &f, grade, pause::Doers { all: doers.to_vec(), more: 0 });
             guard::note(&self.dir, &f).unwrap();
             let at = 1000.0 * self.n as f64;
             self.t.look(at);
@@ -1060,6 +1071,8 @@ mod tests {
             ("Alert N: false alarm|STEP end N", "Claude Code named a step that Rasd can't take here, so Rasd did nothing."),
             ("Alert N: handled|STEP pause N|STEP leave N", "Claude Code named a step that Rasd can't take here, so Rasd did nothing."),
             ("Alert N: handled|Fine.|STEP leave N", "Fine."),
+            ("Alert N: false alarm|```|x|```|STEP pause N|```|y|```", "Claude Code named a step only in a quote, so Rasd did nothing."),
+            ("Alert N: false alarm|> STEP leave N", "Claude Code named a step only in a quote, so Rasd did nothing."),
         ] {
             let l = a.goes(Grade::Urgent, &[doer], said, "");
             assert!(a.read("args").contains("STEP pause N") && !a.read("args").contains("STEP tools"));
@@ -1124,6 +1137,8 @@ mod tests {
             ("Alert N: needs you|STEP clear N", 1, Verdict::NeedsYou),
             ("Alert N: needs you|STEP tools N", 2, Verdict::Handled),
             ("Alert N: needs you", 2, Verdict::Handled),
+            ("Alert N: needs you|> STEP leave N", 2, Verdict::Handled),
+            ("Alert N: false alarm|> STEP leave N", 1, Verdict::NeedsYou),
         ] {
             let l = a.goes(Grade::Plain, &[], said, "Alert N: handled");
             assert!(a.read("args").contains("STEP tools N") && !a.read("args").contains("STEP pause"));

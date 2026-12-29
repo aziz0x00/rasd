@@ -13,8 +13,10 @@ pub const SWITCH: &str = "/etc/rasd/pause";
 pub const ON: &str = "# While this is here, Rasd pauses what deletes or encrypts files in masses, and asks.\non\n";
 pub const HELD: &str = "held";
 const LET_GO: &str = "let-go";
-pub const MOST: usize = 32;
+const MOST: usize = 32;
+const KNOWN: usize = 256;
 const NAMED: usize = 4;
+const ABOVE: usize = 64;
 const DESKTOP: &[&str] = &[
     "systemd", "dbus-daemon", "dbus-broker", "dbus-broker-launch", "Xorg", "Xwayland", "gnome-shell", "plasmashell", "kwin_wayland", "kwin_x11",
     "Hyprland", "sway", "niri", "river", "labwc", "cosmic-comp", "pipewire", "wireplumber", "dunst", "mako", "swaync", "quickshell", "qs",
@@ -22,6 +24,24 @@ const DESKTOP: &[&str] = &[
 ];
 const ASK_AGAIN: f64 = 600.0;
 const ROUNDS: usize = 20;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Doers {
+    pub all: Vec<(i32, u64)>,
+    pub more: usize,
+}
+
+impl Doers {
+    fn of(these: &[i32]) -> Self {
+        let mut all: Vec<(i32, u64)> = these.iter().filter_map(|p| Some((*p, programs::started(*p)?))).collect();
+        if all.len() > KNOWN {
+            highest_first(&mut all);
+        }
+        let more = all.len().saturating_sub(KNOWN);
+        all.truncate(KNOWN);
+        Doers { all, more }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held {
@@ -32,6 +52,7 @@ pub struct Held {
     pub all: Vec<(i32, u64)>,
     pub by: String,
     pub rest: Vec<(i32, u64)>,
+    pub more: usize,
 }
 
 impl Held {
@@ -43,15 +64,16 @@ impl Held {
         }
         let (ts, check, text) = (lines.next()?.parse().ok()?, lines.next()?.into(), lines.next()?.into());
         let who = |l: &str| l.split_once(' ').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
-        let (mut all, mut by, mut rest) = (Vec::new(), String::new(), Vec::new());
+        let mut h = Held { id: id.into(), ts, check, text, all: Vec::new(), by: String::new(), rest: Vec::new(), more: 0 };
         for line in lines {
-            match (line.strip_prefix("by "), line.strip_prefix("rest ")) {
-                (Some(agent), _) => by = agent.into(),
-                (_, Some(left)) => rest.extend(who(left)),
-                _ => all.extend(who(line)),
+            match line.split_once(' ') {
+                Some(("by", agent)) => h.by = agent.into(),
+                Some(("rest", left)) => h.rest.extend(who(left)),
+                Some(("more", n)) => h.more = n.parse().unwrap_or(0),
+                _ => h.all.extend(who(line)),
             }
         }
-        Some(Held { id: id.into(), ts, check, text, all, by, rest })
+        Some(h)
     }
 
     fn save(&self, dir: &Path) -> io::Result<()> {
@@ -63,6 +85,9 @@ impl Held {
             text += &format!("by {}\n", log::plain(&self.by));
         }
         self.rest.iter().for_each(|(pid, start)| text += &format!("rest {pid} {start}\n"));
+        if self.more > 0 {
+            text += &format!("more {}\n", self.more);
+        }
         write_private(&folder.join(&self.id), &text)
     }
 
@@ -96,13 +121,16 @@ impl Held {
         if self.by.is_empty() { String::new() } else { format!(", as {} asked", self.by) }
     }
 
-    pub fn still_running(&self) -> Option<String> {
-        let rest: Vec<(i32, u64)> = there(&self.rest).into_iter().filter(|p| !self.all.contains(p)).collect();
-        (!rest.is_empty()).then(|| format!("Still running: {}", listed(&rest)))
+    pub fn still_running(&self, held: &[Held]) -> Option<String> {
+        let rest = outside(held, &self.rest);
+        let known = (!rest.is_empty()).then(|| format!("Still running: {}", listed(&rest)));
+        let more = (self.more > 0).then(|| format!("{} more may still run", self.more));
+        let all: Vec<String> = known.into_iter().chain(more).collect();
+        (!all.is_empty()).then(|| all.join(". "))
     }
 
-    pub fn told(&self) -> String {
-        self.still_running().map_or_else(|| self.text.clone(), |still| format!("{}. {still}", self.text))
+    pub fn told(&self, held: &[Held]) -> String {
+        self.still_running(held).map_or_else(|| self.text.clone(), |still| format!("{}. {still}", self.text))
     }
 
     pub fn runs(&self) -> bool {
@@ -123,7 +151,7 @@ fn hold(dir: &Path, check: &str, text: &str, these: &[i32]) -> Result<Held, Stri
     if was_let_go(dir, check, &these) {
         return Err("Left to run, as you let it go on before".into());
     }
-    hold_for(dir, &Finding { ts: time::now(), check: check.into(), text: text.into() }, these, "", Vec::new())
+    hold_for(dir, &Finding { ts: time::now(), check: check.into(), text: text.into() }, these, None)
 }
 
 fn was_let_go(dir: &Path, check: &str, these: &[(i32, u64)]) -> bool {
@@ -133,6 +161,20 @@ fn was_let_go(dir: &Path, check: &str, these: &[(i32, u64)]) -> bool {
 
 fn there(whom: &[(i32, u64)]) -> Vec<(i32, u64)> {
     whom.iter().copied().filter(|p| programs::started(p.0) == Some(p.1)).collect()
+}
+
+fn above(whom: &[(i32, u64)]) -> impl Fn(&(i32, u64)) -> usize + use<> {
+    let pids: HashSet<i32> = whom.iter().map(|p| p.0).collect();
+    move |p| std::iter::successors(programs::parent(p.0), |p| programs::parent(*p)).take(ABOVE).filter(|p| pids.contains(p)).count()
+}
+
+fn highest_first(whom: &mut [(i32, u64)]) {
+    let above = above(whom);
+    whom.sort_by_cached_key(above);
+}
+
+fn outside(held: &[Held], whom: &[(i32, u64)]) -> Vec<(i32, u64)> {
+    there(whom).into_iter().filter(|p| !held.iter().any(|h| h.all.contains(p))).collect()
 }
 
 fn listed(whom: &[(i32, u64)]) -> String {
@@ -145,11 +187,6 @@ pub fn is_held(dir: &Path, whom: &[(i32, u64)]) -> bool {
     held(dir).iter().any(|h| h.runs() && whom.iter().any(|p| h.all.contains(p)))
 }
 
-fn not_held(dir: &Path, whom: &[(i32, u64)]) -> Vec<(i32, u64)> {
-    let held = held(dir);
-    there(whom).into_iter().filter(|p| !held.iter().any(|h| h.all.contains(p))).collect()
-}
-
 fn left_to_run(dir: &Path, check: &str, who: (i32, u64)) -> Option<&'static str> {
     if was_let_go(dir, check, &[who]) {
         return Some("Left to run, as you let it go on before");
@@ -158,32 +195,43 @@ fn left_to_run(dir: &Path, check: &str, who: (i32, u64)) -> Option<&'static str>
 }
 
 pub fn agent_may(dir: &Path, check: &str, whom: &[(i32, u64)]) -> bool {
-    not_held(dir, whom).into_iter().any(|p| left_to_run(dir, check, p).is_none())
+    outside(&held(dir), whom).into_iter().any(|p| left_to_run(dir, check, p).is_none())
 }
 
-pub fn by_agent(dir: &Path, f: &Finding, whom: &[(i32, u64)], agent: &str) -> Result<String, String> {
-    let (mut take, mut rest, mut why) = (Vec::new(), Vec::new(), "");
-    for who in not_held(dir, whom) {
-        match left_to_run(dir, &f.check, who) {
-            Some(reason) => {
-                why = reason;
-                rest.push(who);
-            }
-            None => take.push(who),
+pub fn by_agent(dir: &Path, f: &Finding, whom: &Doers, agent: &str) -> Result<String, String> {
+    let mut left = outside(&held(dir), &whom.all);
+    highest_first(&mut left);
+    let (mut take, mut covered, mut why) = (Vec::new(), HashSet::new(), None);
+    for who in &left {
+        if covered.contains(&who.0) {
+            continue;
         }
+        let refused = if take.len() < MOST { left_to_run(dir, &f.check, *who) } else { Some("Rasd pauses at most 32 at once") };
+        if refused.is_none() {
+            covered.extend(family(&[who.0]));
+            take.push(*who);
+        }
+        why = refused.or(why);
     }
-    let (n, names) = (take.len(), listed(&take));
-    let held = match () {
-        _ if n > 0 => hold_for(dir, f, take, agent, rest),
-        _ if !rest.is_empty() => Err(why.into()),
-        _ if there(whom).is_empty() => Err("Too late to pause".into()),
-        _ => Err("It was paused already".into()),
+    let done = match why {
+        _ if !take.is_empty() => hold_for(dir, f, take, Some((agent, whom))),
+        Some(why) => Err(why.into()),
+        None if there(&whom.all).is_empty() => Err("Too late to pause".into()),
+        None => Err("It was paused already".into()),
     };
-    let still = held.as_ref().ok().and_then(Held::still_running);
-    let what = held.as_ref().map_or_else(String::clone, |h| format!("Paused {}", count(h.all.len()))) + &still.as_ref().map_or_else(String::new, |s| format!(". {s}"));
+    let held = held(dir);
+    let still = done.as_ref().ok().and_then(|h| h.still_running(&held));
+    let what = done.as_ref().map_or_else(String::clone, |h| format!("Paused {}", count(h.all.len()))) + &still.as_ref().map_or_else(String::new, |s| format!(". {s}"));
     let _ = log::add_pause(dir, &Finding { ts: time::now(), check: f.check.clone(), text: format!("{what}. {agent} asked for it: {}", f.text) });
-    held.map(|_| match still {
-        Some(still) => format!("{agent} had Rasd pause only a part, until you answer. Paused: {names}. {still}. {why}."),
+    let rest = outside(&held, &whom.all);
+    let paused: Vec<(i32, u64)> = there(&whom.all).into_iter().filter(|p| !rest.contains(p)).collect();
+    let above = above(&paused);
+    let n = paused.iter().filter(|p| above(p) == 0).count();
+    done.map(|_| match still {
+        Some(still) => {
+            let why = why.map_or_else(String::new, |w| format!(" {w}."));
+            format!("{agent} had Rasd pause only a part, until you answer: {n} of {} programs. {still}.{why}", n + rest.len() + whom.more)
+        }
         None if n > 1 => format!("{agent} had Rasd pause {n} programs and all that they started, until you answer."),
         None => format!("{agent} had Rasd pause this program and all that it started, until you answer."),
     })
@@ -193,13 +241,13 @@ pub fn by_hand(dir: &Path, f: &Finding, cause: &Cause) -> Result<Held, String> {
     if !cause.runs() {
         return Err("Too late to pause".into());
     }
-    let held = hold_for(dir, f, vec![(cause.pid, cause.start)], "", Vec::new())?;
+    let held = hold_for(dir, f, vec![(cause.pid, cause.start)], None)?;
     let text = format!("You paused {}: {}", count(held.all.len()), f.text);
     let _ = log::add_pause(dir, &Finding { ts: time::now(), check: f.check.clone(), text });
     Ok(held)
 }
 
-fn hold_for(dir: &Path, f: &Finding, all: Vec<(i32, u64)>, by: &str, rest: Vec<(i32, u64)>) -> Result<Held, String> {
+fn hold_for(dir: &Path, f: &Finding, all: Vec<(i32, u64)>, asked: Option<(&str, &Doers)>) -> Result<Held, String> {
     let Some((pid, start)) = all.first().copied() else { return Err("Too late to pause".into()) };
     if let Some(why) = refusal(&family(&all.iter().map(|p| p.0).collect::<Vec<_>>())) {
         return Err(why.into());
@@ -207,10 +255,16 @@ fn hold_for(dir: &Path, f: &Finding, all: Vec<(i32, u64)>, by: &str, rest: Vec<(
     if let Some(h) = held(dir).into_iter().find(|h| all.iter().all(|p| h.all.contains(p))) {
         return Ok(h);
     }
-    let mut h = Held { id: format!("{pid}-{start}"), ts: f.ts, check: f.check.clone(), text: f.text.clone(), all, by: by.into(), rest };
+    let mut h = Held { id: format!("{pid}-{start}"), ts: f.ts, check: f.check.clone(), text: f.text.clone(), all, by: String::new(), rest: Vec::new(), more: 0 };
+    if let Some((by, doers)) = asked {
+        (h.by, h.more) = (by.into(), doers.more);
+    }
     // First, so that it can't be left paused with nobody who knows of it.
     h.save(dir).map_err(|e| format!("Couldn't pause, as that can't be written down: {e}"))?;
     h.stop();
+    if let Some((_, doers)) = asked {
+        h.rest = outside(std::slice::from_ref(&h), &outside(&held(dir), &doers.all));
+    }
     let _ = h.save(dir);
     Ok(h)
 }
@@ -387,14 +441,14 @@ fn ask(dir: &Path, h: &Held, asked: Arc<Mutex<HashMap<String, f64>>>) {
     let _ = std::thread::Builder::new().spawn(move || {
         let said = super::notifier()
             .args(["-a", "Rasd", "-u", "critical", "-A", "continue=Let it go on", "-A", "end=End it", "--"])
-            .args([&format!("Rasd paused a program{}", h.asked()), &super::markup(&h.told())])
+            .args([&format!("Rasd paused a program{}", h.asked()), &super::markup(&h.told(&held(&dir)))])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output();
         let answered = match &said {
             Ok(said) if said.status.success() => String::from_utf8_lossy(&said.stdout).trim().to_string(),
             _ => {
-                let text = format!("Rasd paused a program{}. Answer in Rasd, on the page of alerts: {}", h.asked(), h.told());
+                let text = format!("Rasd paused a program{}. Answer in Rasd, on the page of alerts: {}", h.asked(), h.told(&held(&dir)));
                 super::notify(&Finding { ts: h.ts, check: h.check.clone(), text });
                 String::new()
             }
@@ -422,7 +476,7 @@ impl Guard {
 
     pub(super) fn pause(&mut self, check: &str, text: &str, these: &[i32]) -> bool {
         self.urgent = true;
-        self.doers = these.iter().filter_map(|p| Some((*p, programs::started(*p)?))).collect();
+        self.doers = Doers::of(these);
         let first = these.iter().find_map(|p| Some((*p, programs::started(*p)?)));
         let who = first.or(self.suspect.as_ref().map(|s| (s.pid, s.start.unwrap_or(0)))).unwrap_or_default();
         let key = format!("{check} {} {}", who.0, who.1);
@@ -488,7 +542,7 @@ mod tests {
 
         let me = std::process::id() as i32;
         let start = programs::started(me).unwrap();
-        for (i, (noted, doer)) in [(None, vec![(me, start)]), (Some(start + 1), vec![(me, start)]), (Some(start + 2), Vec::new())].into_iter().enumerate() {
+        for (i, (noted, doer)) in [(None, vec![(me, start)]), (Some(start + 1), vec![(me, start)]), (Some(start + 2), Vec::new())].map(|(noted, all)| (noted, Doers { all, more: 0 })).into_iter().enumerate() {
             let suspect = Suspect { start: noted, ..Suspect::of(me) };
             let text = format!("who {i}");
             g.blaming(suspect, |g| {
@@ -501,14 +555,14 @@ mod tests {
         let mut child = Command::new("sleep").arg("60").spawn().unwrap();
         let other = child.id() as i32;
         let both = vec![(me, start), (other, programs::started(other).unwrap())];
-        for (i, (these, doers)) in [(vec![me, other, 0], both), (vec![me; MOST + 1], Vec::new()), (Vec::new(), vec![(me, start)])].into_iter().enumerate() {
+        for (i, (these, all, more)) in [(vec![me, other, 0], both, 0), (vec![me; KNOWN + 5], vec![(me, start); KNOWN], 5), (Vec::new(), vec![(me, start)], 0)].into_iter().enumerate() {
             let text = format!("several {i}");
             g.blaming(Suspect::of(me), |g| {
                 g.pause("x", &text, &these);
                 g.report("x", &text, text.clone())
             });
             let f = super::super::findings(&dir).unwrap().pop().unwrap();
-            assert_eq!(take_grade(&dir, &f), (Grade::Urgent, doers), "{these:?}");
+            assert_eq!(take_grade(&dir, &f), (Grade::Urgent, Doers { all, more }), "{these:?}");
         }
         child.kill().unwrap();
         child.wait().unwrap();
@@ -546,7 +600,7 @@ mod tests {
     }
 
     fn holds(g: &Guard, all: &[i32]) -> Held {
-        let mut h = Held { id: "a".into(), ts: 1, check: "x".into(), text: "t".into(), all: vec![(all[0], programs::started(all[0]).unwrap())], by: "Codex".into(), rest: vec![(1, 1)] };
+        let mut h = Held { id: "a".into(), ts: 1, check: "x".into(), text: "t".into(), all: vec![(all[0], programs::started(all[0]).unwrap())], by: "Codex".into(), rest: vec![(1, 1)], more: 3 };
         let dir = g.log.dir().parent().unwrap();
         h.stop();
         h.save(dir).unwrap();
@@ -596,6 +650,10 @@ mod tests {
         (pid as i32, programs::started(pid as i32).unwrap())
     }
 
+    fn these(all: &[(i32, u64)]) -> Doers {
+        Doers { all: all.to_vec(), more: 0 }
+    }
+
     fn end(mut child: Child) {
         for (pid, start) in family(&[child.id() as i32]).into_iter().rev().filter_map(|p| Some((p, programs::started(p)?))) {
             let _ = signal(pid, start, libc::SIGKILL);
@@ -610,17 +668,17 @@ mod tests {
         let (child, _) = some();
         let f = Finding { ts: time::now(), check: "x".into(), text: "t".into() };
         let it = who(child.id());
-        assert_eq!(by_agent(dir, &f, &[(it.0, it.1 + 1)], "Codex").unwrap_err(), "Too late to pause");
-        assert!(by_agent(dir, &f, &[who(std::process::id())], "Codex").unwrap_err().starts_with("Left to run"));
+        assert_eq!(by_agent(dir, &f, &these(&[(it.0, it.1 + 1)]), "Codex").unwrap_err(), "Too late to pause");
+        assert!(by_agent(dir, &f, &these(&[who(std::process::id())]), "Codex").unwrap_err().starts_with("Left to run"));
         assert!(!agent_may(dir, "x", &[(it.0, it.1 + 1)]) && !agent_may(dir, "x", &[]) && held(dir).is_empty() && !is_stopped(it.0));
         if agent_may(dir, "x", &[it]) {
-            assert_eq!(by_agent(dir, &f, &[it], "Codex").unwrap(), "Codex had Rasd pause this program and all that it started, until you answer.");
+            assert_eq!(by_agent(dir, &f, &these(&[it]), "Codex").unwrap(), "Codex had Rasd pause this program and all that it started, until you answer.");
             let h = held(dir).remove(0);
-            assert_eq!((h.all.len(), h.asked().as_str(), h.still_running()), (4, ", as Codex asked", None));
-            assert_eq!(by_agent(dir, &f, &[it], "Codex").unwrap_err(), "It was paused already");
+            assert_eq!((h.all.len(), h.asked().as_str(), h.still_running(&held(dir))), (4, ", as Codex asked", None));
+            assert_eq!(by_agent(dir, &f, &these(&[it]), "Codex").unwrap_err(), "It was paused already");
             answer(dir, &h.id, true).unwrap();
             assert!(!agent_may(dir, "x", &[it]) && agent_may(dir, "y", &[it]));
-            assert_eq!(by_agent(dir, &f, &[it], "Codex").unwrap_err(), "Left to run, as you let it go on before");
+            assert_eq!(by_agent(dir, &f, &these(&[it]), "Codex").unwrap_err(), "Left to run, as you let it go on before");
             assert!(paused(dir).unwrap().iter().any(|p| p.text == "Paused 4 processes. Codex asked for it: t"));
         }
         end(child);
@@ -641,25 +699,80 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
             is_stopped(p.0)
         });
-        assert_eq!(by_agent(dir, &f, &[a, b], "Codex").unwrap(), "Codex had Rasd pause 2 programs and all that they started, until you answer.");
+        assert_eq!(by_agent(dir, &f, &these(&[a, b]), "Codex").unwrap(), "Codex had Rasd pause 2 programs and all that they started, until you answer.");
         assert!(stopped(a) && stopped(b) && !agent_may(dir, "x", &[a, b]));
         assert_eq!(held(dir).len(), 1, "one answer is for both");
         answer(dir, &held(dir)[0].id, true).unwrap();
 
         let gone = (c.0, c.1 + 1);
-        assert_eq!(by_agent(dir, &f, &[gone, d], "Codex").unwrap(), "Codex had Rasd pause this program and all that it started, until you answer.");
+        assert_eq!(by_agent(dir, &f, &these(&[gone, d]), "Codex").unwrap(), "Codex had Rasd pause this program and all that it started, until you answer.");
         assert!(stopped(d) && !is_stopped(c.0));
         answer(dir, &held(dir)[0].id, false).unwrap();
 
         assert!(agent_may(dir, "x", &[a, c]), "one that is left to run doesn't cover the rest");
-        let text = by_agent(dir, &f, &[a, c], "Codex").unwrap();
-        assert_eq!(text, format!("Codex had Rasd pause only a part, until you answer. Paused: sleep {}. Still running: sleep {}. Left to run, as you let it go on before.", c.0, a.0));
+        let text = by_agent(dir, &f, &these(&[a, c]), "Codex").unwrap();
+        assert_eq!(text, format!("Codex had Rasd pause only a part, until you answer: 1 of 2 programs. Still running: sleep {}. Left to run, as you let it go on before.", a.0));
         assert!(stopped(c) && !is_stopped(a.0) && !agent_may(dir, "x", &[a, c]));
         let h = held(dir).remove(0);
-        assert_eq!((&h.rest, h.still_running()), (&vec![a], Some(format!("Still running: sleep {}", a.0))));
+        assert_eq!((&h.rest, h.still_running(&held(dir))), (&vec![a], Some(format!("Still running: sleep {}", a.0))));
+        assert_eq!(h.still_running(&[Held { all: vec![a], ..h.clone() }]), None, "it was paused later");
         assert!(paused(dir).unwrap().last().unwrap().text.starts_with(&format!("Paused 1 process. Still running: sleep {}. Codex", a.0)));
         children.into_iter().for_each(end);
-        assert_eq!(h.still_running(), None);
+        assert_eq!(h.still_running(&[]), None);
+    }
+
+    #[test]
+    fn many_programs_are_no_way_out() {
+        let g = Guard::for_test("many");
+        let dir = g.log.dir().parent().unwrap();
+        let f = Finding { ts: time::now(), check: "x".into(), text: "t".into() };
+        let children: Vec<Child> = (0..=MOST).map(|_| Command::new("sleep").arg("60").spawn().unwrap()).collect();
+        let ids: Vec<i32> = children.iter().map(|c| c.id() as i32).collect();
+        let whom = Doers::of(&ids);
+        assert_eq!((whom.all.len(), whom.more), (MOST + 1, 0));
+        if agent_may(dir, "x", &whom.all) {
+            let last = ids[MOST];
+            assert_eq!(by_agent(dir, &f, &whom, "Codex").unwrap(), format!("Codex had Rasd pause only a part, until you answer: 32 of 33 programs. Still running: sleep {last}. Rasd pauses at most 32 at once."));
+            assert!(agent_may(dir, "x", &whom.all), "the rest can be paused next");
+            assert_eq!(by_agent(dir, &f, &whom, "Codex").unwrap(), "Codex had Rasd pause 33 programs and all that they started, until you answer.");
+            assert!(held(dir).iter().all(|h| h.still_running(&held(dir)).is_none()));
+            held(dir).iter().for_each(|h| answer(dir, &h.id, false).unwrap());
+        }
+        children.into_iter().for_each(end);
+
+        let parent = Command::new("sh").args(["-c", "for i in $(seq 40); do sleep 60 & done; wait"]).spawn().unwrap();
+        let all = || family(&[parent.id() as i32]);
+        assert!((0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let all = all();
+            all.len() == 41 && all[1..].iter().all(|p| programs::name(*p) == "sleep")
+        }));
+        let mut ids = all();
+        ids.reverse();
+        let whom = Doers::of(&ids);
+        if agent_may(dir, "x", &whom.all) {
+            let part = by_agent(dir, &f, &Doers { more: 7, ..whom.clone() }, "Codex").unwrap();
+            assert_eq!(part, "Codex had Rasd pause only a part, until you answer: 1 of 8 programs. 7 more may still run.");
+            assert_eq!(held(dir)[0].all.len(), 41);
+            answer(dir, &held(dir)[0].id, true).unwrap();
+            fs::remove_file(dir.join("guard").join(LET_GO)).unwrap();
+            assert_eq!(by_agent(dir, &f, &whom, "Codex").unwrap(), "Codex had Rasd pause this program and all that it started, until you answer.", "a parent with many children is one");
+            answer(dir, &held(dir)[0].id, true).unwrap();
+            fs::remove_file(dir.join("guard").join(LET_GO)).unwrap();
+
+            let top = who(parent.id());
+            signal(top.0, top.1, libc::SIGKILL).unwrap();
+            end(parent);
+            let part = by_agent(dir, &f, &whom, "Codex").unwrap();
+            assert!(part.starts_with("Codex had Rasd pause only a part, until you answer: 32 of 40 programs. Still running: sleep ") && part.contains(" and 4 more. Rasd"), "its children don't get away when it ends: {part}");
+            by_agent(dir, &f, &whom, "Codex").unwrap();
+            held(dir).iter().for_each(|h| answer(dir, &h.id, false).unwrap());
+        } else {
+            end(parent);
+        }
+        for (pid, start) in there(&whom.all) {
+            let _ = signal(pid, start, libc::SIGKILL);
+        }
     }
 
     #[test]
@@ -668,7 +781,10 @@ mod tests {
         let dir = g.log.dir().parent().unwrap();
         fs::create_dir_all(dir.join("guard/held")).unwrap();
         fs::write(dir.join("guard/held/a"), format!("{}\n5\nx\nt\n7 8\n", boot())).unwrap();
-        assert_eq!(held(dir), [Held { id: "a".into(), ts: 5, check: "x".into(), text: "t".into(), all: vec![(7, 8)], by: String::new(), rest: Vec::new() }]);
+        assert_eq!(held(dir), [Held { id: "a".into(), ts: 5, check: "x".into(), text: "t".into(), all: vec![(7, 8)], by: String::new(), rest: Vec::new(), more: 0 }]);
+        let whole = Held { by: "Codex".into(), rest: vec![(5, 6)], more: 9, ..held(dir).remove(0) };
+        whole.save(dir).unwrap();
+        assert_eq!(held(dir), [whole]);
     }
 
     #[test]
