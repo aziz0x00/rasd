@@ -251,7 +251,9 @@ impl Holding {
                 let slipped = h.all.iter().any(|p| before.contains(p) && programs::started(p.0) == Some(p.1));
                 let text = format!("Something let a paused program go on without your answer, and it was paused again: {}", h.text);
                 if slipped {
+                    g.urgent = true;
                     g.report(&h.check.clone(), &format!("let go {} {}", boot(), h.id), text);
+                    g.urgent = false;
                 }
             }
             self.still.extend(h.all.iter().filter(|p| is_stopped(p.0)));
@@ -293,6 +295,7 @@ fn ask(dir: &Path, h: &Held, asked: Arc<Mutex<HashMap<String, f64>>>) {
 
 impl Guard {
     pub(super) fn would_pause(&mut self, check: &str, text: &str) {
+        self.urgent = true;
         let Some(suspect) = &self.suspect else { return };
         let (pid, start) = (suspect.pid, suspect.start);
         let now = programs::started(pid);
@@ -302,6 +305,7 @@ impl Guard {
     }
 
     pub(super) fn pause(&mut self, check: &str, text: &str, these: &[i32]) -> bool {
+        self.urgent = true;
         let first = these.iter().find_map(|p| Some((*p, programs::started(*p)?)));
         let who = first.or(self.suspect.as_ref().map(|s| (s.pid, s.start.unwrap_or(0)))).unwrap_or_default();
         let key = format!("{check} {} {}", who.0, who.1);
@@ -344,6 +348,27 @@ mod tests {
     use super::super::paused;
     use super::*;
     use std::process::{Child, Command};
+
+    #[test]
+    fn what_it_would_pause_is_urgent() {
+        use super::super::notice::{Grade, take_grade};
+        let mut g = Guard::for_test("urgent");
+        let dir = g.log.dir().parent().unwrap().to_path_buf();
+        let tell = |g: &mut Guard, text: &str, urgent: bool| {
+            g.blaming(Suspect::of(std::process::id() as i32), |g| {
+                if urgent {
+                    g.would_pause("x", text);
+                }
+                g.report("x", text, text.into())
+            });
+        };
+        tell(&mut g, "a", true);
+        tell(&mut g, "a", true);
+        tell(&mut g, "b", false);
+        g.strongly(true, |g| tell(g, "c", false));
+        let grades: Vec<Grade> = super::super::findings(&dir).unwrap().iter().map(|f| take_grade(&dir, f)).collect();
+        assert_eq!(grades, [Grade::Urgent, Grade::Plain, Grade::Strong]);
+    }
 
     #[test]
     fn writes_down_what_it_would_have_paused() {
