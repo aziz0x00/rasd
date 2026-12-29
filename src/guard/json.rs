@@ -1,8 +1,8 @@
 const MAX_DEPTH: usize = 32;
 
-pub fn walk(text: &str, found: &mut dyn FnMut(&[String], &str)) {
+pub fn walk(text: &str, found: &mut dyn FnMut(&[String], &str)) -> bool {
     let mut r = Reader { s: text.as_bytes(), i: 0, way: Vec::new() };
-    r.value(found);
+    r.value(found) && r.peek() == 0
 }
 
 struct Reader<'a> {

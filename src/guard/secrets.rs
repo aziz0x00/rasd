@@ -165,13 +165,12 @@ pub fn holds_secret(name: &str, text: &str) -> bool {
     }
     let signs_in = |value: &str| value.split("://").skip(1).any(|at| at.split(['/', ' ']).next().is_some_and(|host| host.contains('@')));
     if name.ends_with(".json") {
-        let text = text.trim();
-        let mut holds = !text.is_empty() && !(text.starts_with('{') && text.ends_with('}'));
-        json::walk(text, &mut |way, value| {
-            let key = way.last().map(String::as_str);
-            holds |= signs_in(value) || !value.is_empty() && matches!(key, Some("auth" | "identitytoken" | "registrytoken" | "password" | "Authorization"));
+        let mut holds = false;
+        let whole = json::walk(text, &mut |way, value| {
+            let is = |key: &String| ["auth", "identitytoken", "registrytoken", "password", "httpheaders"].iter().any(|k| key.eq_ignore_ascii_case(k));
+            holds |= signs_in(value) || !value.is_empty() && way.iter().rev().take(2).any(is);
         });
-        return holds;
+        return holds || !whole && !text.trim().is_empty();
     }
     text.lines().map(str::trim).filter(|l| !l.starts_with(['#', ';'])).any(|line| {
         if signs_in(line) {
@@ -180,6 +179,9 @@ pub fn holds_secret(name: &str, text: &str) -> bool {
         let split = if name == ".pypirc" { line.split_once(['=', ':']) } else { line.split_once('=') };
         let (key, value) = split.unwrap_or((line, ""));
         let key = key.trim().to_ascii_lowercase();
+        if name == ".my.cnf" {
+            return key.trim_start_matches("loose").trim_start_matches(['-', '_']).starts_with("pass") && !value.trim().is_empty();
+        }
         let secret = ["_auth", "password", "token", "secret"].iter().any(|k| key.contains(k)) || key.ends_with("key");
         let value = value.trim().trim_matches(['"', '\'']);
         let elsewhere = value.starts_with("${") && value.find('}') == Some(value.len() - 1);
@@ -336,7 +338,13 @@ mod tests {
             ("config.json", r#"{"auths": {"a.example": {"auth": "", "identitytoken": "abc"}}}"#, true),
             ("config.json", r#"{"HttpHeaders": {"Authorization": "Basic YTpi"}}"#, true),
             ("config.json", r#"{"proxies": {"default": {"httpProxy": "http://a:b@proxy.example:80"}}}"#, true),
+            (".my.cnf", "[client]\npass = b\n", true),
+            (".my.cnf", "[client]\nloose_password=${b}\n", true),
+            (".my.cnf", "[client]\npassword\nssl-key = /a/b.pem\n", false),
             ("config.json", "auth = YTpi\n", true),
+            ("config.json", r#"{"auths": {"a.example": {"Auth": "YTpi"}}}"#, true),
+            ("config.json", r#"{"HttpHeaders": {"X-Meta-Token": "abc"}}"#, true),
+            ("config.json", r#"{"auths": {"a.example": {"auth" "YTpi"}}}"#, true),
             ("config.json", "", false),
             ("auth.json", r#"{"auths": {}}"#, false),
             ("auth.json", r#"{"auths": {"a.example": {"auth": "YTpi"}}}"#, true),
