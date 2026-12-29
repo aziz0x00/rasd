@@ -10,6 +10,10 @@ pub fn agent_can_judge(check: &str) -> bool {
     !ONLY_YOU_KNOW.contains(&check)
 }
 
+pub fn notice_waits(check: &str, strong: bool, agent: bool, too_many: bool) -> bool {
+    agent && !strong && (too_many || agent_can_judge(check))
+}
+
 pub fn starts_as(gravest: Grade, may_act: bool) -> Mode {
     if may_act && gravest > Grade::Plain { Mode::Acts } else { Mode::Reads }
 }
@@ -26,6 +30,9 @@ mod tests {
     fn who_deals_with_an_alert() {
         assert_eq!(["Disks", "USB devices", "Bluetooth", "Firmware"].map(agent_can_judge), [false; 4]);
         assert_eq!(["Secrets", "Connections", "Startup", "Guard", "Network", "a new check"].map(agent_can_judge), [true; 6]);
+        assert!(notice_waits("Startup", false, true, false) && !notice_waits("USB devices", false, true, false));
+        assert!(notice_waits("USB devices", false, true, true), "it comes late rather than never");
+        assert!(!notice_waits("Startup", true, true, true) && !notice_waits("Startup", false, false, true));
         assert_eq!([Grade::Plain, Grade::Strong, Grade::Urgent].map(|g| starts_as(g, true)), [Mode::Reads, Mode::Acts, Mode::Acts]);
         assert_eq!([Grade::Plain, Grade::Strong, Grade::Urgent].map(|g| starts_as(g, false)), [Mode::Reads; 3]);
         let all = [Some(Verdict::NeedsYou), None, Some(Verdict::Handled), Some(Verdict::FalseAlarm)];

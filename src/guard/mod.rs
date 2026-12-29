@@ -230,8 +230,9 @@ impl Guard {
         let now = time::awake();
         self.shown.retain(|t| now - t < 60.0);
         if room && self.notify && !self.asks {
-            let held = !strong && notice::holds() && decide::agent_can_judge(check) && notice::owe(&dir, &finding).is_ok();
-            if !held && (strong || self.shown.len() < NOTIFY_PER_MINUTE) {
+            let too_many = self.shown.len() >= NOTIFY_PER_MINUTE;
+            let held = decide::notice_waits(check, strong, notice::holds(), too_many) && notice::owe(&dir, &finding).is_ok();
+            if !held && (strong || !too_many) {
                 self.shown.push_back(now);
                 notify(&finding);
             }
