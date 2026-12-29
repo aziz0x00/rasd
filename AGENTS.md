@@ -23,7 +23,7 @@ commands, where things are, and the first tasks.
 - `src/guard/mod.rs` runs the checks, a file for each.
 - `Guard::report` raises an alert. `Guard::note` puts a weak sign on the quiet list. Both tell of the same key only once.
 - What a check has seen is kept between runs. The first look learns what is there and tells of nothing.
-- `src/ui/alerts.rs` turns an alert's sentence into the short name and reason on the Alerts page. Change both together.
+- `src/ui/alerts.rs` turns an alert's sentence into the program and what it did, for the Alerts page. Change both together.
 
 For a new or changed check:
 

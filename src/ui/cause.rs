@@ -102,10 +102,10 @@ impl Ui {
         let cleared = self.cleared;
         self.show(View::History as usize);
         self.go(alert.ts);
-        self.origin = Some((alert.ts, alert.name.clone(), cleared));
+        self.origin = Some((alert.key().to_string(), cleared));
         self.prepare();
         let cause = alert.cause.as_ref();
-        let names = [cause.and_then(|c| c.app.as_deref()), Some(&*alert.name), alert.fact("Started by")];
+        let names = [cause.and_then(|c| c.app.as_deref()), Some(&*alert.who), alert.fact("Started by")];
         let parents = cause.into_iter().flat_map(|c| &c.parents).map(|p| &*p.name);
         let place = |name: &str| self.list.iter().position(|a| &*a.0 == name || pages::split_name(&a.0).0 == name);
         if let Some(at) = names.into_iter().flatten().chain(parents).find_map(place) {

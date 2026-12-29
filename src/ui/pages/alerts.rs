@@ -15,7 +15,8 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
     }
     c.region(left.x - 1, left.y, left.w + 1, left.tall());
     c.region(right.x, right.y, right.w, right.tall());
-    let names = ((left.w - 23) * 2 / 5).clamp(8, 26);
+    let longest = list.iter().flatten().map(|i| alerts.all[*i].name.chars().count() as i32).max().unwrap_or(0);
+    let names = longest.clamp(8, ((left.w - 23) * 2 / 5).clamp(8, 26));
     if ui.sieve(0).is_some() || ui.mode == Mode::Filter {
         let n = list.iter().flatten().filter(|i| !alerts.all[**i].cleared).count();
         title(ui, c, Area { y: left.y - 1, ..left }, 0, "Alerts", "", (n, alerts.open()));
