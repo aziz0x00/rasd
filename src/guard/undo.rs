@@ -1,4 +1,4 @@
-use super::Finding;
+use super::{Finding, startup};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -11,9 +11,6 @@ const LIST: &str = "list";
 const BIGGEST: u64 = 16 << 20;
 const FILES: usize = 400;
 const RUNS: usize = 20;
-const HOMES: [&str; 8] =
-    [".bashrc", ".bash_profile", ".bash_logout", ".profile", ".zshrc", ".zprofile", ".zshenv", ".config/fish/config.fish"];
-const FOLDERS: [&str; 4] = [".config/systemd/user", ".config/autostart", ".config/fish/conf.d", ".config/environment.d"];
 
 fn walk(path: &Path, depth: u32, out: &mut BTreeSet<PathBuf>) {
     let Ok(meta) = fs::symlink_metadata(path) else { return };
@@ -43,11 +40,8 @@ fn places(findings: &[Finding], programs: &[String]) -> BTreeSet<PathBuf> {
             walk(&path, 0, &mut all);
         }
     }
-    for file in HOMES {
-        walk(&home.join(file), 0, &mut all);
-    }
-    for folder in FOLDERS {
-        walk(&home.join(folder), 0, &mut all);
+    for (place, _) in startup::AT_HOME {
+        walk(&home.join(place), 0, &mut all);
     }
     all
 }

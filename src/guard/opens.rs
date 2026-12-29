@@ -20,12 +20,14 @@ const PREFIX: &[u8; 4] = b".env";
 
 const STARTS: &[&str] = &[
     ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases", ".profile", ".zshrc", ".zshenv",
-    ".zprofile", ".zlogin", "config.fish", ".xprofile", ".xinitrc", "bash.bashrc", "profile", "authorized_keys",
+    ".zprofile", ".zlogin", ".zlogout", "config.fish", ".xprofile", ".xinitrc", ".xsession", ".xsessionrc", "bash.bashrc",
+    "bashrc", "zshrc", "zshenv", "zprofile", "zlogin", "zlogout", "profile", "authorized_keys",
     "crontab", "rc.local", "ld.so.preload", "rc.common", "randomize_va_space", "sudoers", "environment",
 ];
 const START_FOLDERS: &[&str] = &[
     "autostart", "systemd", "conf.d", "cron.d", "profile.d", ".ssh", "cron", "crontabs", "cron.hourly", "cron.daily",
-    "cron.weekly", "cron.monthly", "sudoers.d", "pam.d", "environment.d", "rules.d", "security",
+    "cron.weekly", "cron.monthly", "sudoers.d", "pam.d", "environment.d", "rules.d", "security", "dispatcher.d", "dbus-1",
+    "plasma-workspace",
 ];
 
 const FLEETING: &[&str] = &[

@@ -10,7 +10,7 @@ const SHOWN: usize = 6;
 const ENDED: &str = "a process that ended";
 const SHELL_FILES: &[&str] = &[
     ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases", ".profile", ".zshrc", ".zshenv",
-    ".zprofile", ".zlogin",
+    ".zprofile", ".zlogin", ".zlogout",
 ];
 
 pub struct Trail {

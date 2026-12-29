@@ -90,6 +90,12 @@ impl Memory {
         self.map.keys().filter(|k| k.0 == kind).map(|k| k.1.clone()).collect()
     }
 
+    pub fn names_in(&self, kind: &str, place: &str) -> Vec<String> {
+        let start = (kind.to_string(), plain(place));
+        let all = self.map.range(start.clone()..).map(|(k, _)| k);
+        all.take_while(|k| k.0 == start.0 && k.1.starts_with(&start.1)).map(|k| k.1.clone()).collect()
+    }
+
     pub fn set_reported(&mut self, key: &str, ts: i64) {
         self.remember("reported", key, ts);
     }

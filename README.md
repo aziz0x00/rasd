@@ -99,7 +99,7 @@ happened, which program did it, and what started that program. By default, the g
 | Detects | Tests with an alert | Known gaps |
 |---|:---:|---|
 | Supply chain attacks: install scripts from npm, pip, Rust and Ruby packages that read keys or run downloads, AUR updates with suspicious commands (flagged as `yay` or `paru` fetches them) or a new maintainer, extensions from outside the store | 🟡 21/22 | look-alike names, disguised scripts, uv and Yarn Plug'n'Play, container images; the alert can come after the keys were read |
-| New autostart: services, timers, shell files, login keys | ☑️ 50/50 | shell files changed and put back at once: quiet list |
+| New autostart: services, timers, shell files, scripts at sleep, shutdown and logout, login keys | ☑️ 50/50 | shell files changed and put back at once: quiet list |
 | New rights: administrators, `sudo` rules, SUID | ☑️ 23/23 | rights given for a moment: quiet list |
 | Network attacks: false routers and DNS servers, port scans | ☑️ 12/12 | attacks already under way on the first visit |
 | Unknown programs online, remote shells, open ports | ☑️ 13/13 | `bash -c "$(nc …)"`, renamed tunnels, misused system tools |

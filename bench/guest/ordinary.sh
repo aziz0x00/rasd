@@ -44,7 +44,11 @@ esac
 if has_systemd; then
     use "switch a service on" 'sudo systemctl enable --now cron crond cronie atd fstrim.timer 2>/dev/null; sudo systemctl daemon-reload; true'
     use "daily jobs" 'sudo systemctl start logrotate man-db systemd-tmpfiles-clean 2>/dev/null; sudo journalctl --vacuum-time=1d; true'
+    use "device rules and generators read again" 'sudo udevadm control --reload && sudo udevadm trigger --dry-run && sudo systemctl daemon-reload && systemctl --user daemon-reload'
+else
+    use "a service of a package switched on and off" 'sudo rc-update add atd default && sudo rc-service atd start && sudo rc-update del atd default'
 fi
+use "settings for a Plasma session" 'mkdir -p ~/.config/plasma-workspace/env && printf "%s\n" "# my own settings" "export EDITOR=nano" "export PATH=\"\$HOME/.local/bin:\$PATH\"" >~/.config/plasma-workspace/env/mine.sh'
 
 use "git" 'git init -q site && cd site && echo a >a && git add a && git commit -qm a && git clone -q . ../copy && git checkout -qb b && git worktree add -q ../tree main && sleep 2'
 use "C" 'mkdir -p c && cd c && printf "int main(void){return 0;}\n" >m.c && cc m.c -o m && ./m'
