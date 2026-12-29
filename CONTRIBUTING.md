@@ -67,7 +67,6 @@ Before starting one, say so in an issue.
 
 | Task | Size | Start in | Done when |
 |---|---|---|---|
-| **Name key thefts on the Alerts page.** They show only "Secrets" and a long sentence | small | `understand` in `src/ui/alerts.rs`. The sentences come from `src/guard/reads.rs` | the alert shows the program and a reason such as "read SSH keys", with a test |
 | **Watch what starts programs without systemd:** `/etc/sv`, `/etc/runit`, `/etc/runlevels`, `/etc/conf.d`, `/etc/inittab` | small | `places` in `src/guard/startup.rs` | a new service there raises an alert, one from a package doesn't, and the benchmark has a case |
 | **Make every bait file different.** The two fake keys are the same everywhere, so malware can learn them | medium | `src/guard/bait.rs` | each install makes its own, `rasd bait off` removes only those, old ones keep working |
 | **Run the recorder without systemd,** OpenRC first | medium | `Place::parts` in `src/setup.rs` | setup turns it on, it survives a restart, `rasd remove` takes it away, `bench/run alpine` passes |

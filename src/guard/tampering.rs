@@ -257,6 +257,7 @@ mod tests {
         t.look_at_firewall(&mut g, rules("accept"), &links, 400.0);
         let found = g.found();
         assert!(found.len() == 3 && found[2].starts_with("The firewall"), "{found:?}");
+        assert_eq!(g.unnamed(), [""; 0]);
         fs::remove_dir_all(top).unwrap();
     }
 }

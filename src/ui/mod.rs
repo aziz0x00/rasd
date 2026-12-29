@@ -1,4 +1,4 @@
-mod alerts;
+pub(crate) mod alerts;
 mod brand;
 mod canvas;
 mod cause;

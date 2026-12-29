@@ -150,6 +150,7 @@ mod tests {
         folders.look(&mut g);
         assert_eq!(g.found().len(), 1);
         assert!(g.found()[0].contains(".local/bin/git is new, and has the name of the system's git"));
+        assert_eq!(g.unnamed(), [""; 0]);
         assert_eq!(g.noted().len(), 1);
         assert!(g.noted()[0].ends_with(".local/bin: ls, todo"));
     }

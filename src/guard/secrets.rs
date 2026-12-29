@@ -17,6 +17,10 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub const ALL: [Kind; 10] = [
+        Kind::Ssh, Kind::Cloud, Kind::Token, Kind::Agent, Kind::Browser, Kind::Extensions, Kind::Vault, Kind::Wallet, Kind::Hashes, Kind::Env,
+    ];
+
     pub fn what(self) -> &'static str {
         match self {
             Kind::Ssh => "SSH keys",

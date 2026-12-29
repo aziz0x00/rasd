@@ -1,10 +1,12 @@
 use super::data::midnight;
 use crate::disks;
+use crate::guard::secrets::Kind;
 use crate::guard::{self, Cause, Finding};
 use crate::verdict::{self, Looked, Verdict};
 use std::collections::HashSet;
 use std::fs;
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -215,6 +217,11 @@ impl Alerts {
     }
 }
 
+#[cfg(test)]
+pub fn is_named(f: &Finding) -> bool {
+    read(f).fact("Text").is_none()
+}
+
 fn line(f: &Finding) -> String {
     format!("{}\t{}\t{}", f.ts, f.check, f.text)
 }
@@ -248,6 +255,7 @@ fn sign(text: &str) -> (&'static str, bool) {
         ("a server without a name", "unnamed server", false),
         ("hides its output", "hides its output", false),
         ("uses the network", "uses the network", false),
+        ("an install script, which it didn't have before", "new install script", false),
     ]
     .into_iter()
     .find(|s| text.contains(s.0))
@@ -255,20 +263,26 @@ fn sign(text: &str) -> (&'static str, bool) {
 }
 
 fn understand(f: &Finding, a: &mut Alert) -> Option<()> {
+    let (whole, origin) = guard::origin::apart(&f.text);
+    let again = whole.strip_prefix("Something let a paused program go on without your answer, and it was paused again: ");
+    let whole = again.unwrap_or(whole);
     let (text, by) = match f.check.as_str() {
-        "Startup" | "Commands" => f.text.split_once(", written by ").map_or((f.text.as_str(), None), |(t, by)| (t, Some(by))),
-        _ => (f.text.as_str(), None),
+        "Startup" | "Commands" => whole.split_once(", written by ").map_or((whole, None), |(t, by)| (t, Some(by))),
+        _ => (whole, None),
     };
     a.facts.extend(by.map(|b| ("Written by", b.to_string())));
     let check = f.check.as_str();
     match check {
         "Lost files" | "Programs" | "Hidden processes" | "Kernel modules" | "Firmware" | "Containers" => about_programs(check, text, a)?,
         "Installs" | "Piped scripts" | "Packages" | "Projects" | "AI tools" | "Extensions" => about_supply(check, text, a)?,
-        "Connections" | "Open ports" | "Bluetooth" | "Network" | "USB devices" => about_ways(check, text, a)?,
+        "Connections" | "Open ports" | "Bluetooth" | "Network" | "USB devices" | "Logins from outside" => about_ways(check, text, a)?,
+        "Guard" => about_guard(text, a)?,
         _ => about_system(check, text, a)?,
     }
     let reason = ("Reason", a.reason.clone());
     a.facts.insert(0, reason);
+    a.facts.extend(origin.map(|o| ("Origin", o.to_string())));
+    a.facts.extend(again.map(|_| ("Paused", "again, after something let it go on without your answer".to_string())));
     Some(())
 }
 
@@ -283,7 +297,6 @@ fn last(path: &str) -> String {
 fn about_programs(check: &str, text: &str, a: &mut Alert) -> Option<()> {
     match check {
         "Lost files" => {
-            let text = text.strip_prefix("Something let a paused program go on without your answer, and it was paused again: ").unwrap_or(text);
             let (at, reason, serious) = [(" overwrote ", "encrypts your files", true), (" deleted ", "deletes your files", true), (" changed ", "changes your files", false)]
                 .into_iter()
                 .find_map(|(verb, reason, serious)| Some((text.find(verb)?, reason, serious)))?;
@@ -356,8 +369,70 @@ fn about_programs(check: &str, text: &str, a: &mut Alert) -> Option<()> {
     Some(())
 }
 
+fn about_guard(text: &str, a: &mut Alert) -> Option<()> {
+    if let Some((path, claimed)) = text.strip_suffix(", like a part of the kernel").and_then(|t| t.rsplit_once(" goes by the name ")) {
+        set(a, last(path), "borrowed name", true);
+        a.facts.push(("Program", path.into()));
+        a.facts.push(("Passed as", claimed.into()));
+    } else if let Some((path, _)) = text.split_once(" was replaced without Rasd being restarted") {
+        set(a, last(path), "replaced, not restarted", false);
+        a.facts.push(("Program", path.into()));
+    } else if let Some(rest) = text.strip_prefix("Something is mounted over /proc/") {
+        let pid = rest.split(',').next()?;
+        set(a, format!("process {pid}"), "hidden by a mount", true);
+        a.facts.push(("PID", pid.into()));
+    } else {
+        let (_, name, reason, serious) = [
+            ("The guard was ended without warning", "guard", "ended without warning", true),
+            ("The guard was switched off", "guard", "switched off", true),
+            ("Rasd's part in the kernel was switched off", "kernel part", "switched off", true),
+            ("The list of alerts was changed", "list of alerts", "changed from outside", true),
+            ("The guard stood still", "guard", "stood still", false),
+            ("The guard fell behind", "guard", "missed something", false),
+            ("More ", "guard", "missed something", false),
+        ]
+        .into_iter()
+        .find(|s| text.starts_with(s.0))?;
+        set(a, name.into(), reason, serious);
+        a.facts.push(("Detail", text.into()));
+    }
+    Some(())
+}
+
 fn about_system(check: &str, text: &str, a: &mut Alert) -> Option<()> {
     match check {
+        "Secrets" => {
+            let advice = [". If you didn't expect that, stop it and change what it read", ". If that wasn't you searching your files, stop it"];
+            let text = advice.iter().find_map(|end| text.strip_suffix(end)).unwrap_or(text);
+            let bait = text.strip_suffix(", a fake key").and_then(|t| Some((t.rfind(" read ")?, "read a fake key".to_string())));
+            let read = || Kind::ALL.iter().filter_map(|k| Some((text.rfind(&format!(" read {} (", k.what()))?, format!("read {}", k.what())))).max();
+            let looked = || Some((text.split_once(" commands that inspect this computer (")?.0.rfind(" ran ")?, "inspects this computer".to_string()));
+            let (at, reason) = bait.or_else(read).or_else(looked)?;
+            let (who, did) = text.split_at(at);
+            let loaded = who.strip_suffix(" was loaded,").and_then(|w| w.split_once(", into which "));
+            let path = match loaded {
+                Some((path, _)) => path,
+                None if who.ends_with(',') => [", started by ", ", which "].iter().fold(who, |w, middle| w.rsplit_once(middle).map_or(w, |w| w.0)).trim_end_matches(','),
+                None => who,
+            };
+            set(a, last(path), &reason, true);
+            a.facts.push(("Program", path.into()));
+            a.facts.extend(loaded.map(|l| ("Loaded", l.1.to_string())));
+            a.facts.push(("Detail", text[path.len()..].trim_start_matches([',', ' ']).into()));
+            let to = did.rsplit_once(" talks to ").and_then(|t| t.1.split(' ').next()).filter(|to| to.parse::<SocketAddr>().is_ok());
+            a.facts.extend(to.map(|to| ("Address", to.to_string())));
+        }
+        "Settings" => {
+            let (file, value) = text.strip_suffix('`')?.split_once(" now sets `")?;
+            set(a, last(file), "new setting", false);
+            a.facts.push(("File", file.into()));
+            a.facts.push(("Setting", value.into()));
+        }
+        "Commands" if text.contains(" is new, and has the name of the system's ") => {
+            let path = text.split_once(" is new, and has the name of the system's ")?.0;
+            set(a, last(path), "stands in for a system program", false);
+            a.facts.push(("Program", path.into()));
+        }
         "Startup" if text.contains(" was written to and holds what it held before") => {
             let (what, path) = text.strip_suffix(" was written to and holds what it held before")?.split_once(" /")?;
             set(a, last(path), "changed and put back", true);
@@ -402,11 +477,16 @@ fn about_system(check: &str, text: &str, a: &mut Alert) -> Option<()> {
                 ("control Docker", "gets root's rights"),
                 ("runs as root for", "runs as root for anyone"),
                 ("runs with the rights of", "gives a group's rights"),
+                ("a new account that can log in: ", "new account"),
+                (" was added to the group ", "new administrator"),
+                ("everyone can read ", "others can read it"),
+                (" was made to run with ", "gives extra rights"),
                 (" may ", "gives extra rights"),
             ]
             .into_iter()
             .find(|r| text.contains(r.0))?;
-            let name = path.map(last).or_else(|| text.strip_prefix("account ").unwrap_or(text).split(' ').next().map(String::from))?;
+            let who = ["account ", "a new account that can log in: "].iter().find_map(|s| text.strip_prefix(s)).unwrap_or(text);
+            let name = path.map(last).or_else(|| who.split(' ').next().map(String::from))?;
             set(a, name, reason.1, true);
             a.facts.extend(path.map(|p| ("File", p.to_string())));
             a.facts.push(("Detail", text.into()));
@@ -418,6 +498,9 @@ fn about_system(check: &str, text: &str, a: &mut Alert) -> Option<()> {
                 a.facts.push(("Detail", rest.into()));
             } else if text.starts_with("The firewall ") {
                 set(a, "firewall".into(), "switched off", true);
+            } else if let Some(path) = text.strip_suffix(" has a second name, through which it can be changed unnoticed") {
+                set(a, last(path), "has a second name", true);
+                a.facts.push(("File", path.into()));
             } else {
                 let path = text.strip_suffix(" was emptied or removed")?.split(' ').find(|w| w.starts_with('/'))?;
                 set(a, last(path), "emptied", false);
@@ -444,14 +527,15 @@ fn about_supply(check: &str, text: &str, a: &mut Alert) -> Option<()> {
         "Installs" => {
             let (name, rest) = text.split_once(": ")?;
             let command = rest.split_once('`').and_then(|r| Some(r.1.rsplit_once('`')?.0));
-            let root = rest.contains("runs as root");
+            let root = rest.contains(" as root, runs `");
             let downloads = command.is_some_and(|c| {
                 ["curl", "wget", "http:", "https:", "ftp:", "git clone", "aria2c"].iter().any(|d| c.contains(d))
             });
             let reason = [
-                ("runs as root", if downloads { "install script downloads" } else { "install script" }),
+                (" as root, runs `", if downloads { "install script downloads" } else { "install script" }),
                 ("can't tell which file", "install script not found"),
                 ("build script now runs", "build script changed"),
+                ("now contains a ready-made program", "ready-made program"),
                 ("build script now names", "new server"),
                 ("took over this package", "new maintainer"),
                 ("maintainer changed", "maintainer changed"),
@@ -481,6 +565,9 @@ fn about_supply(check: &str, text: &str, a: &mut Alert) -> Option<()> {
                 set(a, last(path), "runs with Python", false);
                 a.facts.push(("File", path.into()));
                 a.facts.push(("Command", code.into()));
+            } else if let Some(path) = text.strip_suffix(" runs each time Python starts") {
+                set(a, last(path), "runs with Python", false);
+                a.facts.push(("File", path.into()));
             } else {
                 let (first, rest) = text.split_once(": ")?;
                 let (reason, serious) = sign(rest);
@@ -489,7 +576,7 @@ fn about_supply(check: &str, text: &str, a: &mut Alert) -> Option<()> {
                         a.facts.push(("Directory", first.into()));
                         package.split(' ').take(2).collect::<Vec<_>>().join(" ")
                     }
-                    None => first.trim_start_matches("Rust crate ").trim_start_matches("Ruby gem ").into(),
+                    None => ["Rust crate ", "Ruby gem ", "Python package "].iter().find_map(|s| first.strip_prefix(s)).unwrap_or(first).into(),
                 };
                 a.facts.insert(0, ("Package", name.clone()));
                 set(a, name, reason, serious);
@@ -569,6 +656,18 @@ fn about_supply(check: &str, text: &str, a: &mut Alert) -> Option<()> {
 
 fn about_ways(check: &str, text: &str, a: &mut Alert) -> Option<()> {
     match check {
+        "Connections" if text.ends_with(": another computer may be in control of this one") => {
+            let text = text.strip_suffix(": another computer may be in control of this one")?;
+            let (shell, to, how) = text.match_indices(" takes its commands from ").find_map(|(at, words)| {
+                let (to, how) = text[at + words.len()..].split_once(", ")?;
+                to.parse::<SocketAddr>().is_ok().then_some((&text[..at], to, how))
+            })?;
+            let by = ["through ", "its input is that connection, started by "].iter().find_map(|s| how.strip_prefix(s))?;
+            set(a, last(shell), "takes commands from outside", true);
+            a.facts.push(("Program", shell.into()));
+            a.facts.push(("Through", by.into()));
+            a.facts.push(("Address", to.into()));
+        }
         "Connections" if text.contains(", which has no business on the internet, ") => {
             let (path, rest) = text.split_once(", which has no business on the internet, ")?;
             set(a, last(path), "should never be online", true);
@@ -619,6 +718,22 @@ fn about_ways(check: &str, text: &str, a: &mut Alert) -> Option<()> {
             }
             None => set(a, "Bluetooth".into(), "discoverable", false),
         },
+        "Logins from outside" => {
+            let (user, rest) = text.strip_suffix(", for the first time from there")?.split_once(" logged in from ")?;
+            let (from, service) = rest.rsplit_once(" with ")?;
+            set(a, user.into(), "login from a new place", false);
+            a.facts.push(("From", from.into()));
+            a.facts.push(("Service", service.into()));
+        }
+        "Network" if text.ends_with(" addresses that nobody has") => {
+            let (who, what) = text.rsplit_once(" searches the network for computers: ")?;
+            set(a, who.into(), "searches the network", false);
+            a.facts.push(("Detail", what.into()));
+        }
+        "Network" if text.ends_with(", as when another computer tries many ports of this one") => {
+            set(a, "Network".into(), "looks like a port scan", false);
+            a.facts.push(("Detail", text.into()));
+        }
         "Network" => {
             let (name, rest) = text.rsplit_once(": ")?;
             let (reason, serious) = [
@@ -626,10 +741,10 @@ fn about_ways(check: &str, text: &str, a: &mut Alert) -> Option<()> {
                 ("Wi-Fi with WEP", "WEP", false),
                 ("new DNS server", "new DNS server", false),
                 ("new gateway", "new gateway", false),
-                ("gateway ", "gateway replaced", true),
             ]
             .into_iter()
-            .find_map(|r| rest.starts_with(r.0).then_some((r.1, r.2)))?;
+            .find_map(|r| rest.starts_with(r.0).then_some((r.1, r.2)))
+            .or(rest.ends_with(" while connected").then_some(("address moved", true)))?;
             set(a, name.into(), reason, serious);
             match rest.strip_prefix("new DNS server ") {
                 Some(server) => a.facts.push(("Server", server.into())),
@@ -705,17 +820,75 @@ mod tests {
             ("Open ports", "cloudflared opened a tunnel from the internet to localhost:80", "cloudflared", "tunnel opened", false),
             ("Bluetooth", "New paired keyboard: K (380) (AA:BB)", "K (380)", "keyboard paired", false),
             ("Bluetooth", "This computer has been visible to every device nearby for 5 minutes", "Bluetooth", "discoverable", false),
-            ("Network", "a: b: gateway 10.0.0.1 moved from aa:1 to bb:2 while connected", "a: b", "gateway replaced", true),
             ("Network", "cafe: Wi-Fi with no encryption", "cafe", "no encryption", false),
             ("USB devices", "New device as keyboard, storage: Stick (1:2)", "Stick", "new keyboard", false),
             ("Weak spots", "you can change /opt/a, and so /opt/a/b, which x.service runs as root", "a", "others can change it", true),
             ("Weak spots", "account toor has user ID 0, so it is root under another name", "toor", "is root by another name", true),
             ("Weak spots", "me is in the group docker, which is as good as being root", "me", "in a risky group", true),
             ("Root programs", "/opt/a/x runs as root for whoever starts it, and no package installed it", "x", "runs as root for anyone", true),
+            ("Secrets", "/tmp/cat, which was started from a folder for temporary files, read cloud keys (.aws/credentials)", "cat", "read cloud keys", true),
+            ("Secrets", "/usr/bin/cat, started by npm, read SSH keys (.ssh/id_rsa)", "cat", "read SSH keys", true),
+            ("Secrets", "/usr/bin/cat read .ssh/id_rsa.old, a fake key. If that wasn't you searching your files, stop it", "cat", "read a fake key", true),
+            ("Secrets", "/usr/bin/ssh, into which /home/a/own.so was loaded, read SSH keys (.ssh/id_rsa)", "ssh", "read SSH keys", true),
+            ("Secrets", "/home/a/x read SSH keys (.ssh/id_rsa) and talks to 9.9.9.9:443. If you didn't expect that, stop it and change what it read", "x", "read SSH keys", true),
+            ("Secrets", "/home/a/x read an .env file (w/.env) and a wallet (a/wallet.dat), ran 9 commands that inspect this computer (id, ip, ps…) and talks to 9.9.9.9:443. If you didn't expect that, stop it and change what it read", "x", "read an .env file", true),
+            ("Secrets", "/tmp/x ran 9 commands that inspect this computer (id, ip, ps…). If you didn't expect that, stop it and change what it read", "x", "inspects this computer", true),
+            ("Connections", "/usr/bin/bash takes its commands from 1.2.3.4:4444, through /usr/bin/nc: another computer may be in control of this one", "bash", "takes commands from outside", true),
+            ("Connections", "/usr/bin/sh takes its commands from [2001:db8::1]:4444, its input is that connection, started by /usr/bin/python3: another computer may be in control of this one", "sh", "takes commands from outside", true),
+            ("Network", "a: b: 10.0.0.1 moved from aa:1 to bb:2 while connected", "a: b", "address moved", true),
+            ("Network", "210 connections from outside were refused within seconds, as when another computer tries many ports of this one", "Network", "looks like a port scan", false),
+            ("Network", "nmap searches the network for computers: 40 addresses that nobody has", "nmap", "searches the network", false),
+            ("Logins from outside", "me logged in from 2001:db8::4 with sshd, for the first time from there", "me", "login from a new place", false),
+            ("Guard", "The guard was ended without warning. What happened meanwhile may have gone unnoticed", "guard", "ended without warning", true),
+            ("Guard", "The guard was switched off for 90 s, without a restart of the computer", "guard", "switched off", true),
+            ("Guard", "/usr/local/lib/rasd/rasd-recorder was replaced without Rasd being restarted. If you updated it, restart Rasd", "rasd-recorder", "replaced, not restarted", false),
+            ("Guard", "/home/a/x goes by the name [kworker/0:1], like a part of the kernel", "x", "borrowed name", true),
+            ("Guard", "Something is mounted over /proc/12, which hides what process 12 is", "process 12", "hidden by a mount", true),
+            ("Guard", "The list of alerts was changed or emptied by something other than Rasd. The journal still has them", "list of alerts", "changed from outside", true),
+            ("Guard", "Rasd's part in the kernel was switched off. Until it is back, short programs and connections go unseen", "kernel part", "switched off", true),
+            ("Guard", "The guard stood still for 40 s, and what happened meanwhile may have gone unnoticed", "guard", "stood still", false),
+            ("Guard", "The guard fell behind and missed some of what was started, read or changed", "guard", "missed something", false),
+            ("Guard", "More files were written at once than the guard can keep track of", "guard", "missed something", false),
+            ("Settings", "~/.gitconfig now sets `core.hookspath /home/a/hooks`", ".gitconfig", "new setting", false),
+            ("Commands", "/home/a/.local/bin/git is new, and has the name of the system's git. Typing git may run it instead", "git", "stands in for a system program", false),
+            ("Installs", "x: its install script, which dpkg ran as root, runs `curl https://a.b | sh`", "x", "install script downloads", true),
+            ("Installs", "x: its install script, which rpm ran as root, runs `npm install`", "x", "install script", false),
+            ("Packages", "/a/b/usercustomize.py runs each time Python starts", "usercustomize.py", "runs with Python", false),
+            ("Packages", "Python package x-1.0: its setup.py runs what it downloads: curl x | sh", "x-1.0", "runs a download", true),
+            ("Weak spots", "a new account that can log in: eve", "eve", "new account", true),
+            ("Weak spots", "eve was added to the group wheel, which can become root", "eve", "new administrator", true),
+            ("Weak spots", "everyone can read /etc/shadow, which holds password hashes", "shadow", "others can read it", true),
+            ("Root programs", "/mnt/x was made to run with its owner's or group's rights. It lies where Rasd can't look at it", "x", "gives extra rights", true),
+            ("Tampering", "/home/a/.ssh/authorized_keys has a second name, through which it can be changed unnoticed", "authorized_keys", "has a second name", true),
+            ("Programs", "/tmp/sshd has the name of a program of the system, and isn't it (sshd was downloaded from a.b)", "sshd", "borrowed name", true),
+            ("Connections", "/home/a/x.py, which /usr/bin/python3 runs, connected to the internet for the first time, to 1.2.3.4:4444, on an unusual port (x.py lies in a copy of a.b/c)", "x.py", "script on an unusual port", true),
+            ("Secrets", "Something let a paused program go on without your answer, and it was paused again: /usr/bin/cat, started by npm, read SSH keys (.ssh/id_rsa)", "cat", "read SSH keys", true),
+            ("Secrets", "/tmp/a, b/x, which was started from a folder for temporary files,, started by npm, read SSH keys (.ssh/id_rsa)", "x", "read SSH keys", true),
+            ("Secrets", "/tmp/a ran b/x read SSH keys (.ssh/id_rsa)", "x", "read SSH keys", true),
+            ("Secrets", "/tmp/a read nothing (ok)/b read SSH keys (.ssh/id_rsa)", "b", "read SSH keys", true),
+            ("Connections", "/tmp/a takes its commands from b/x, which no package installed, was started from a folder for temporary files and connected to the internet for the first time, to 1.2.3.4:443", "x", "online from an odd place", true),
+            ("Connections", "/tmp/a takes its commands from b, c/sh takes its commands from 1.2.3.4:4444, through /usr/bin/nc: another computer may be in control of this one", "sh", "takes commands from outside", true),
+            ("Network", "a searches the network for computers: b: 10.0.0.1 moved from aa:1 to bb:2 while connected", "a searches the network for computers: b", "address moved", true),
+            ("Installs", "x: it now contains a ready-made program, bin/tool", "x", "ready-made program", false),
+            ("Packages", "/home/a/p: an update gave left-pad an install script, which it didn't have before", "/home/a/p", "new install script", false),
             ("Programs", "Too many findings of this kind.", "Programs", "Too many findings of this kind.", false),
         ] {
             assert_eq!(of(check, text), (name.into(), reason.into(), serious), "{text}");
         }
+    }
+
+    #[test]
+    fn keeps_the_details_of_a_theft() {
+        let of = |check: &str, text: &str| read(&Finding { ts: 5, check: check.into(), text: text.into() });
+        let a = of("Secrets", "/home/a/x read SSH keys (.ssh/id_rsa) and talks to 9.9.9.9:443. If you didn't expect that, stop it and change what it read (x was downloaded from a.b)");
+        assert_eq!((a.fact("Program"), a.fact("Address")), (Some("/home/a/x"), Some("9.9.9.9:443")));
+        assert_eq!(a.fact("Detail"), Some("read SSH keys (.ssh/id_rsa) and talks to 9.9.9.9:443"));
+        assert_eq!(a.fact("Origin"), Some("x was downloaded from a.b"));
+        let a = of("Secrets", "/usr/bin/ssh, into which /home/a/own.so was loaded, read SSH keys (.ssh/id_rsa)");
+        assert_eq!((a.fact("Program"), a.fact("Loaded"), a.fact("Origin")), (Some("/usr/bin/ssh"), Some("/home/a/own.so"), None));
+        assert_eq!(a.fact("Detail"), Some("into which /home/a/own.so was loaded, read SSH keys (.ssh/id_rsa)"));
+        let a = of("Connections", "/usr/bin/bash takes its commands from 1.2.3.4:4444, through /usr/bin/nc: another computer may be in control of this one");
+        assert_eq!((a.fact("Address"), a.fact("Through")), (Some("1.2.3.4:4444"), Some("/usr/bin/nc")));
     }
 
     #[test]

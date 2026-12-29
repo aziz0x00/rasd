@@ -337,6 +337,7 @@ mod tests {
         n.compare(&mut g, taken, &[near]);
         found.push("home: new gateway ee with address 10.0.0.1, before aa");
         assert_eq!(g.found(), found);
+        assert_eq!(g.unnamed(), [""; 0]);
         done(g);
     }
 
@@ -355,6 +356,7 @@ mod tests {
         login("4", "2001:db8:1:2:9::9");
         look_at_logins(&mut g, &run);
         assert_eq!(g.found(), ["me logged in from 2001:db8:1:2:3::4 with sshd, for the first time from there"]);
+        assert_eq!(g.unnamed(), [""; 0]);
         done(g);
     }
 }
