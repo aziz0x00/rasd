@@ -26,8 +26,7 @@ fn walk(path: &Path, depth: u32, out: &mut BTreeSet<PathBuf>) {
     }
 }
 
-fn places(findings: &[Finding], programs: &[String]) -> BTreeSet<PathBuf> {
-    let home = PathBuf::from(env::var_os("HOME").unwrap_or_default());
+fn places(home: &Path, findings: &[Finding], programs: &[String]) -> BTreeSet<PathBuf> {
     let mut all = BTreeSet::new();
     let words = findings.iter().flat_map(|f| f.text.split_whitespace()).chain(programs.iter().map(String::as_str));
     for word in words {
@@ -40,8 +39,9 @@ fn places(findings: &[Finding], programs: &[String]) -> BTreeSet<PathBuf> {
             walk(&path, 0, &mut all);
         }
     }
-    for (place, _) in startup::AT_HOME {
-        walk(&home.join(place), 0, &mut all);
+    let (folders, files): (Vec<_>, Vec<_>) = startup::AT_HOME.iter().map(|p| home.join(p.0)).partition(|p| p.is_dir());
+    for path in files.iter().chain(&folders) {
+        walk(path, 0, &mut all);
     }
     all
 }
@@ -54,7 +54,8 @@ pub fn keep(dir: &Path, id: &str, findings: &[Finding], programs: &[String]) -> 
     let into = folder(dir, id);
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&into)?;
     let mut list = String::new();
-    for (i, path) in places(findings, programs).into_iter().enumerate() {
+    let home = PathBuf::from(env::var_os("HOME").unwrap_or_default());
+    for (i, path) in places(&home, findings, programs).into_iter().enumerate() {
         let Some(name) = path.to_str().filter(|p| !p.contains(['\t', '\n'])) else { continue };
         let Ok(meta) = fs::symlink_metadata(&path) else { continue };
         if crate::evidence::closed(&path) {
@@ -139,6 +140,20 @@ pub fn restore(dir: &Path, id: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_folder_crowds_out_no_shell_file() {
+        let home = env::temp_dir().join(format!("rasd-undo-full-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join(".config/autostart")).unwrap();
+        (0..FILES + 9).for_each(|i| fs::write(home.join(format!(".config/autostart/{i}.desktop")), "").unwrap());
+        fs::write(home.join(".bashrc"), "").unwrap();
+        fs::write(home.join(".xsessionrc"), "").unwrap();
+        let all = places(&home, &[], &[]);
+        let _ = fs::remove_dir_all(&home);
+        assert!(all.contains(&home.join(".bashrc")) && all.contains(&home.join(".xsessionrc")));
+        assert_eq!(all.len(), FILES);
+    }
 
     #[test]
     fn puts_back_what_was_changed_and_removed() {

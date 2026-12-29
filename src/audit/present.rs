@@ -18,7 +18,9 @@ const ONE_BY_ONE: &[&str] = &[
     "system service", "service for every user", "service of yours", "systemd generator", "scheduled job",
     "program started at login", "library loaded into every program", "pacman hook", "device rule",
     "sudo rule", "rule for rights (polkit)", "login rule (PAM)", "login module (PAM)",
+    "script run at sleep", "script run at logout",
 ];
+const UNITS: &[&str] = &["system service", "service for every user", "service of yours"];
 const SYSTEM_UNITS: &[(&str, &str)] = &[
     ("rasd-guard@.service", include_str!("../../contrib/rasd-guard@.service")),
     ("rasd-setup@.service", include_str!("../../contrib/rasd-setup@.service")),
@@ -68,7 +70,10 @@ pub fn startup(s: &System, packages: &Packages) -> Vec<Weak> {
         for (path, print) in startup::scan(&place.path).unwrap_or_default() {
             let mut file = path.clone();
             if print.starts_with("link ") {
-                let Ok(target) = fs::canonicalize(&path) else { continue };
+                let Ok(mut target) = fs::canonicalize(&path) else { continue };
+                if place.what == startup::SWITCHED_ON && target.is_dir() {
+                    target.push("run");
+                }
                 let system = target.starts_with("/usr") && !target.starts_with("/usr/local") || target.starts_with("/dev");
                 if system || !target.is_file() || real.iter().any(|p| target.starts_with(p)) {
                     continue;
@@ -108,12 +113,13 @@ fn startup_file(what: &str, path: &Path, file: &Path, print: &str, packages: &Pa
         }
         return;
     }
-    if !ONE_BY_ONE.contains(&what) {
+    if !ONE_BY_ONE.contains(&what) && !(packages.known() && startup::SCRIPTS.contains(&what)) {
         return;
     }
     let program = startup::started_by(file);
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    if extension == "conf" && program.is_none() || ["timer", "socket", "path"].contains(&extension) && path.with_extension("service").exists() {
+    let settings = extension == "conf" && program.is_none();
+    if UNITS.contains(&what) && (settings || ["timer", "socket", "path"].contains(&extension) && path.with_extension("service").exists()) {
         return;
     }
     let home = std::env::var("HOME").unwrap_or_default();
@@ -352,6 +358,33 @@ mod tests {
         fs::write(&guard, format!("{}ExecStartPre=/dev/shm/x\n", SYSTEM_UNITS[0].1)).unwrap();
         assert_eq!(startup(&s, &Packages::default()).len(), 1);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lists_scripts_where_packages_are_known() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("audit-scripts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let s = System { root: dir.join("root"), home: dir.join("home"), uid: 1000 };
+        let anywhere = ["root/usr/lib/systemd/system-sleep/x.conf", "home/.config/plasma-workspace/shutdown/x"];
+        let known = ["root/etc/inittab", "root/etc/sv/x/run", "root/etc/runit/3", "root/etc/rc.local", "root/etc/NetworkManager/dispatcher.d/x"];
+        for file in anywhere.iter().chain(&known) {
+            fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+            fs::write(dir.join(file), "#!/bin/sh\ntrue\n").unwrap();
+        }
+        let set = dir.join("root/etc/runit/runsvdir/default");
+        fs::create_dir_all(&set).unwrap();
+        fs::create_dir_all(dir.join("far")).unwrap();
+        fs::write(dir.join("far/run"), "#!/bin/sh\ntrue\n").unwrap();
+        std::os::unix::fs::symlink(dir.join("far"), set.join("far")).unwrap();
+        std::os::unix::fs::symlink(dir.join("root/etc/sv/x"), set.join("x")).unwrap();
+        let known = [&known[..], &["root/etc/runit/runsvdir/default/far"]].concat();
+        let listed = |packages: &Packages, files: &[&str]| {
+            let all = startup(&s, packages);
+            all.len() == files.len() && files.iter().all(|f| all.iter().any(|w| w.what.contains(&*dir.join(f).to_string_lossy())))
+        };
+        let (some, all) = (listed(&Packages::default(), &anywhere), listed(&Packages::none_installed(), &[&anywhere[..], &known].concat()));
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!((some, all), (true, true));
     }
 
     #[test]

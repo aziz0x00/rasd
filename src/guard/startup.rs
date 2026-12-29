@@ -17,7 +17,7 @@ const LOGIN_KEYS: &str = "list of keys that can log in";
 const MADE_TIMER: &str = "timer made on the fly";
 const STARTERS: &[&str] = &[".timer", ".path", ".socket"];
 const SHELL_FILE: &str = "shell startup file";
-const SWITCHED_ON: &str = "service switched on";
+pub const SWITCHED_ON: &str = "service switched on";
 const SERVICES: &[&str] = &["init.d", "sv", "runit/sv"];
 const RUNS_ALL: &[&str] = &[
     "usr/lib/systemd/system-sleep", "usr/lib/systemd/system-shutdown", "usr/lib/NetworkManager/dispatcher.d", "plasma-workspace/shutdown",
@@ -741,6 +741,10 @@ const STRONG: &[&str] = &[
     "system service", "service for every user", "system service until the next restart", "systemd generator", "scheduled job",
     "library loaded into every program", "sudo rule", "rule for rights (polkit)", "login rule (PAM)", "login module (PAM)",
 ];
+pub const SCRIPTS: &[&str] = &[
+    "service script", SWITCHED_ON, "list of programs run at start", "script run at start", "script run at sleep",
+    "script run at shutdown", "script run when the network changes",
+];
 
 pub fn tell_gone(g: &mut Guard, place: &Place, path: &Path, by: &str) {
     let plain = path.file_name().is_some_and(|n| n.as_encoded_bytes().iter().all(u8::is_ascii_digit));
@@ -748,7 +752,7 @@ pub fn tell_gone(g: &mut Guard, place: &Place, path: &Path, by: &str) {
         return;
     }
     let text = format!("A {} came and went within a moment: {}{by}", place.what, path.display());
-    match STRONG.contains(&place.what) && !plain {
+    match SCRIPTS.contains(&place.what) || STRONG.contains(&place.what) && !plain {
         true => g.report_again(CHECK, text),
         false => g.note(CHECK, &format!("gone {}", path.display()), text),
     };
@@ -763,7 +767,7 @@ fn tell_undone(g: &mut Guard, place: &Place, path: &Path, changes: bool) {
     let by = written(writer.as_ref().map(|w| (&w.0, w.1.as_str())));
     let text = format!("The {} {} was written to and holds what it held before{by}", place.what, path.display());
     let key = format!("undone {} {}", path.display(), writer.as_ref().and_then(|w| w.0.start).unwrap_or_default());
-    let keys = changes && (place.what == LOGIN_KEYS || twice && STRONG.contains(&place.what));
+    let keys = changes && (place.what == LOGIN_KEYS || twice && (STRONG.contains(&place.what) || SCRIPTS.contains(&place.what)));
     match writer {
         Some(w) if keys => g.blaming(w.0, |g| g.report(CHECK, &key, text)),
         _ => g.note(CHECK, &key, text),
@@ -981,7 +985,7 @@ mod tests {
     fn look(g: &mut Guard, [root, home]: &[PathBuf; 2]) -> Vec<String> {
         let before = g.found().len();
         for p in places(root, home) {
-            check(g, &p, false);
+            while matches!(check(g, &p, false), Outcome::Later) {}
         }
         let near = |f: &String| f.replace(&format!("{}/", root.display()), "/").replace(&format!("{}/", home.display()), "~/");
         g.found()[before..].iter().map(near).collect()
@@ -993,6 +997,8 @@ mod tests {
         let all = [
             ("systemd generator", "/usr/lib/systemd/user-generators/new"),
             ("systemd generator", "/etc/systemd/user-generators/new"),
+            ("system service", "/usr/local/lib/systemd/system-generators/new"),
+            ("system service", "/usr/local/lib/systemd/user-generators/new"),
             ("script run at sleep", "/usr/lib/systemd/system-sleep/new"),
             ("script run at shutdown", "/usr/lib/systemd/system-shutdown/new"),
             ("shell startup file", "/etc/bashrc"),
@@ -1094,6 +1100,30 @@ mod tests {
         fs::set_permissions(etc.join("sv/shut"), fs::Permissions::from_mode(0o755)).unwrap();
         if unsafe { libc::getuid() } != 0 {
             assert_eq!(found, ["New service switched on: /etc/runit/runsvdir/default/shut"]);
+        }
+    }
+
+    #[test]
+    fn a_service_for_a_moment_is_an_alert() {
+        let (mut g, [root, home]) = made_up("moment");
+        let all = places(&root, &home);
+        for (at, file, alert) in [
+            ("etc/init.d", "x", true),
+            ("etc/sv", "x/run", true),
+            ("etc/runlevels", "default/x", true),
+            ("usr/lib/systemd/system-sleep", "x", true),
+            ("etc/runit/shutdown.d", "x.sh", true),
+            ("etc/local.d", "x.start", true),
+            ("etc/inittab", "", true),
+            ("usr/lib/NetworkManager/dispatcher.d", "x", true),
+            ("etc/init.d", "4913", true),
+            ("etc/cron.d", "4913", false),
+            ("etc/conf.d", "x", false),
+        ] {
+            let before = g.found().len();
+            let place = all.iter().find(|p| p.path == root.join(at)).unwrap();
+            tell_gone(&mut g, place, &place.path.join(file), "");
+            assert_eq!(g.found().len() > before, alert, "{at}/{file}");
         }
     }
 
