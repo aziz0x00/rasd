@@ -42,7 +42,7 @@ impl Id {
 fn mounted_device(file: &File, who: &str) -> Option<u32> {
     let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).ok()?;
     let id = info.lines().find_map(|l| l.strip_prefix("mnt_id:"))?.trim().to_string();
-    mounts(who).into_iter().find(|m| m.id == id).map(|m| m.device)
+    [who, "self"].into_iter().find_map(|w| mounts(w).into_iter().find(|m| m.id == id)).map(|m| m.device)
 }
 
 struct Mount {
@@ -110,10 +110,11 @@ pub fn exe(pid: i32) -> Option<String> {
         return Some(link);
     }
     let plain = Path::new(link.trim_end_matches(" (deleted)"));
-    let Some(id) = Id::of_process(pid) else { return Some(format!("{ELSEWHERE}{link}")) };
-    if Id::of(plain) == Some(id) {
+    let file = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    if file(Path::new(&format!("/proc/{pid}/exe"))).is_some_and(|its| file(plain) == Some(its)) {
         return Some(link);
     }
+    let Some(id) = Id::of_process(pid) else { return Some(format!("{ELSEWHERE}{link}")) };
     let real = places(plain, &mounts(&pid.to_string()), &mounts("self")).into_iter().find(|p| Id::of(p) == Some(id));
     Some(real.map_or_else(|| format!("{ELSEWHERE}{link}"), |p| p.to_string_lossy().into_owned()))
 }
@@ -180,6 +181,47 @@ mod tests {
         let pid = std::process::id() as i32;
         assert!(Id::of(&me).is_some() && Id::of(&me) == Id::of_process(pid));
         assert_eq!(exe(pid).as_deref(), me.to_str());
+    }
+
+    #[test]
+    #[ignore]
+    fn sits_in_a_sandbox() {
+        if std::env::var_os("SIT").is_some() {
+            unsafe { libc::chroot(c"/proc/self/fdinfo".as_ptr()) };
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+
+    #[test]
+    fn knows_a_program_that_shut_itself_in() {
+        use std::os::unix::process::CommandExt;
+        let me = std::env::current_exe().unwrap();
+        let map = format!("0 {} 1", unsafe { libc::getuid() });
+        let sit = ["--ignored", "--exact", "guard::identity::tests::sits_in_a_sandbox", "--test-threads=1"];
+        let mut c = Command::new(&me);
+        c.args(sit).env("SIT", "yes").stdout(std::process::Stdio::null());
+        unsafe {
+            c.pre_exec(move || {
+                if libc::unshare(libc::CLONE_NEWUSER) == 0 {
+                    let _ = fs::write("/proc/self/uid_map", &map);
+                }
+                Ok(())
+            });
+        }
+        let mut child = c.spawn().unwrap();
+        let inside = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            fs::read_to_string(format!("/proc/{}/mountinfo", child.id())).is_ok_and(|m| m.is_empty())
+        });
+        let apart = users(&child.id().to_string()) != own_users();
+        let (found, id) = (exe(child.id() as i32), Id::of_process(child.id() as i32));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        if inside && apart {
+            assert_eq!((found.as_deref(), id), (me.to_str(), Id::of(&me)));
+        } else {
+            println!("skipped: this computer allows no sandbox");
+        }
     }
 
     #[test]

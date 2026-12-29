@@ -114,12 +114,11 @@ impl Ways {
 
     fn look_at_ports(&mut self, g: &mut Guard, recent: &Recent) {
         let ports = match ports::open() {
-            Ok(ports) => ports,
+            Ok(ports) => ports.into_iter().filter(|p| p.reach == Reach::Network).collect::<Vec<_>>(),
             Err(e) => return g.log.status(PORTS, format!("not checked: {e}")),
         };
         self.owners.refresh(&ports);
-        let ports = ports.iter().filter(|p| p.reach == Reach::Network);
-        let owned = ports.map(|p| (p, self.owners.of(p)));
+        let owned = ports.iter().map(|p| (p, self.owners.of(p)));
         let ports = owned.filter(|(_, o)| !o.path.as_deref().is_some_and(|p| g.allowed(p)));
         let (rules, links) = (Firewall::read(), firewall::links());
         let mut open: Vec<Open> = ports
