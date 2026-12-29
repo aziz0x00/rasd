@@ -1959,16 +1959,13 @@ impl Ui {
                     self.report(done);
                 }
             }
-            Key::Char(k @ ('c' | 'E')) if self.page() == Some(View::Alerts) => {
-                if let Some(i) = self.alert_at(self.alert).filter(|i| self.alerts.all[*i].held.is_some()) {
+            Key::Char(k @ ('c' | 'E' | 'P' | 'a')) if self.page() == Some(View::Alerts) => {
+                let Some(i) = self.alert_at(self.alert) else { return };
+                if let Some(step) = self.alerts.steps(i, self.history.recording).into_iter().find(|s| s.key() == k) {
                     let dir = self.history.store.dir().to_path_buf();
-                    let done = self.alerts.answer(&dir, i, k == 'c');
+                    let done = self.alerts.take(&dir, i, step);
                     self.alerts.refresh(&dir, crate::time::now());
-                    self.say(&match done {
-                        Ok(()) if k == 'c' => "It goes on".into(),
-                        Ok(()) => "It was ended".into(),
-                        Err(e) => format!("Not done: {e}"),
-                    });
+                    self.say(&done.unwrap_or_else(|e| format!("Not done: {e}")));
                 }
             }
             Key::Char('X') if self.page() == Some(View::Alerts) => {
@@ -2985,6 +2982,7 @@ mod tests {
         ui.alerts.refresh(&dir, ui.clock);
         let page = text(&mut ui);
         assert!(page.contains(&format!("{} {pid}, running", cause.name)), "{page}");
+        assert!(page.contains("You can") && page.contains(&format!("P  pause {} {pid}", cause.name)) && page.contains("x  clear it"), "{page}");
         ui.press(Key::Enter);
         assert_eq!(ui.process(), Some(pid));
         ui.press(Key::Esc);

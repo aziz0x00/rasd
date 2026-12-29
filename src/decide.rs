@@ -22,9 +22,62 @@ pub fn takes_over(looked: Mode, said: Option<Verdict>, may_act: bool) -> bool {
     may_act && looked != Mode::Acts && said.is_none_or(|v| v == Verdict::NeedsYou)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    End,
+    GoOn,
+    Pause,
+    Agent,
+    Clear,
+}
+
+impl Step {
+    pub fn key(self) -> char {
+        match self {
+            Step::End => 'E',
+            Step::GoOn => 'c',
+            Step::Pause => 'P',
+            Step::Agent => 'a',
+            Step::Clear => 'x',
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Can {
+    pub held: bool,
+    pub grave: bool,
+    pub runs: bool,
+    pub agent: bool,
+    pub cleared: bool,
+}
+
+pub fn steps(can: Can) -> Vec<Step> {
+    let pause = can.runs && !can.held;
+    let all = [
+        (Step::End, can.held),
+        (Step::GoOn, can.held),
+        (Step::Pause, pause && can.grave),
+        (Step::Agent, can.agent),
+        (Step::Pause, pause && !can.grave),
+        (Step::Clear, !can.held && !can.cleared),
+    ];
+    all.into_iter().filter(|s| s.1).map(|s| s.0).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offers_the_steps_that_fit() {
+        let all = Can { grave: true, runs: true, agent: true, held: false, cleared: false };
+        assert_eq!(steps(all), [Step::Pause, Step::Agent, Step::Clear]);
+        assert_eq!(steps(Can { grave: false, ..all }), [Step::Agent, Step::Pause, Step::Clear]);
+        assert_eq!(steps(Can { held: true, ..all }), [Step::End, Step::GoOn, Step::Agent]);
+        assert_eq!(steps(Can { cleared: true, ..all }), [Step::Pause, Step::Agent], "a fooled agent can't take the pause away");
+        assert_eq!(steps(Can::default()), [Step::Clear], "there is always a way to do nothing");
+    }
 
     #[test]
     fn who_deals_with_an_alert() {

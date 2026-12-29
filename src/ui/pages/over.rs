@@ -35,7 +35,7 @@ const KEYS: [(&str, &[(&str, &str)]); 7] = [
         ("/ @", "one user"),
     ]),
     ("Process", &[("tab", "tree, or the rest"), ("←→", "switch the rest")]),
-    ("Alerts", &[("x", "clear"), ("X", "clear all"), ("c", "let a paused one go on"), ("E", "end a paused one")]),
+    ("Alerts", &[("x", "clear"), ("X", "clear all"), ("P", "pause its program"), ("c", "let a paused one go on"), ("E", "end a paused one"), ("a", "pass to your agent")]),
 ];
 const FIRST: usize = 3;
 

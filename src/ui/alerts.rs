@@ -1,4 +1,6 @@
 use super::data::midnight;
+use crate::agent::{self, Choice};
+use crate::decide::{self, Can, Step};
 use crate::disks;
 use crate::guard::{self, Cause, Finding};
 use crate::verdict::{self, Looked, Verdict};
@@ -27,8 +29,9 @@ pub struct Alerts {
     pub all: Vec<Alert>,
     pub checks: Vec<(String, String)>,
     pub seen: i64,
+    pub agent: String,
     cleared: HashSet<String>,
-    changed: Option<[Option<SystemTime>; 6]>,
+    changed: Option<[Option<SystemTime>; 7]>,
 }
 
 const STATE: &str = "seen";
@@ -41,7 +44,7 @@ impl Alert {
     fn waits(&mut self, h: &guard::pause::Held) {
         (self.held, self.serious) = (Some(h.id.clone()), true);
         self.reason = "paused, waits for you".into();
-        self.facts.insert(0, ("Paused", format!("all {} of its processes. Press c to let it go on, or E to end it", h.all.len())));
+        self.facts.insert(0, ("Paused", format!("all {} of its processes", h.all.len())));
     }
 
     pub fn key(&self) -> &str {
@@ -100,13 +103,15 @@ impl Alerts {
     }
 
     pub fn refresh(&mut self, dir: &Path, now: i64) {
-        let time = |name| fs::metadata(dir.join("guard").join(name)).and_then(|m| m.modified()).ok();
-        let changed = Some(["findings", "status", guard::CAUSES, STATE, verdict::FILE, guard::pause::HELD].map(time));
+        let time = |path: PathBuf| fs::metadata(path).and_then(|m| m.modified()).ok();
+        let of = |name| dir.join("guard").join(name);
+        let changed = Some([of("findings"), of("status"), of(guard::CAUSES), of(STATE), of(verdict::FILE), of(guard::pause::HELD), agent::SETTINGS.into()].map(time));
         if self.changed == changed {
             return;
         }
         self.changed = changed;
         self.checks = guard::status(dir).unwrap_or_default();
+        self.agent = Choice::current().name();
         (self.seen, self.cleared) = (now - 24 * 3600, HashSet::new());
         for line in fs::read_to_string(dir.join("guard").join(STATE)).unwrap_or_default().lines() {
             match line.split_once('\t') {
@@ -119,6 +124,7 @@ impl Alerts {
         let mut causes = guard::causes(dir);
         let mut looked = verdict::all(dir);
         let mut held = guard::pause::held(dir);
+        let paused = held.clone();
         for (n, f) in guard::numbered(dir).unwrap_or_default() {
             let cause = causes.remove(&line(&f));
             self.add(&f, cause);
@@ -129,6 +135,8 @@ impl Alerts {
                 a.looked = decided;
                 if let Some(at) = held.iter().position(|h| h.is_about(&f)) {
                     a.waits(&held.remove(at));
+                } else if let Some(h) = paused.iter().find(|h| a.cause.as_ref().is_some_and(|c| h.has(c))) {
+                    a.waits(h);
                 }
             }
         }
@@ -198,11 +206,52 @@ impl Alerts {
         self.save(dir)
     }
 
-    pub fn answer(&mut self, dir: &Path, i: usize, go_on: bool) -> io::Result<()> {
-        let Some(id) = self.all.get(i).and_then(|a| a.held.as_deref()) else { return Ok(()) };
-        let done = guard::pause::answer(dir, id, go_on);
+    pub fn steps(&self, i: usize, watched: bool) -> Vec<Step> {
+        let Some(a) = self.all.get(i) else { return Vec::new() };
+        let user = unsafe { libc::getuid() };
+        decide::steps(Can {
+            held: a.held.is_some(),
+            grave: a.serious,
+            runs: a.cause.as_ref().is_some_and(|c| c.uid == Some(user) && c.runs()),
+            agent: watched && !self.agent.is_empty() && a.fact("Number").is_some(),
+            cleared: a.cleared,
+        })
+    }
+
+    pub fn told(&self, i: usize, step: Step) -> String {
+        let cause = self.all.get(i).and_then(|a| a.cause.as_ref()).map_or("it".into(), |c| format!("{} {}", c.name, c.pid));
+        match step {
+            Step::End => "end it and all it started".into(),
+            Step::GoOn => "let it go on".into(),
+            Step::Pause => format!("pause {cause} and all it started"),
+            Step::Agent => format!("pass it to {}", self.agent),
+            Step::Clear => "clear it".into(),
+        }
+    }
+
+    pub fn take(&mut self, dir: &Path, i: usize, step: Step) -> Result<String, String> {
+        let gone = || "it is gone".to_string();
+        let a = self.all.get(i).ok_or_else(gone)?;
         self.changed = None;
-        done
+        match step {
+            Step::End | Step::GoOn => {
+                let go_on = step == Step::GoOn;
+                guard::pause::answer(dir, a.held.as_deref().ok_or_else(gone)?, go_on).map_err(|e| e.to_string())?;
+                Ok(if go_on { "It goes on" } else { "It was ended" }.into())
+            }
+            Step::Pause => {
+                let (check, text) = a.key().split_once('\t').and_then(|k| k.1.split_once('\t')).ok_or_else(gone)?;
+                let f = Finding { ts: a.ts, check: check.into(), text: text.into() };
+                guard::pause::by_hand(dir, &f, a.cause.as_ref().ok_or_else(gone)?)?;
+                Ok("Paused until you answer".into())
+            }
+            Step::Agent => {
+                let number = a.fact("Number").and_then(|n| n.parse().ok()).ok_or_else(gone)?;
+                guard::notice::ask(dir, number, a.ts).map_err(|e| e.to_string())?;
+                Ok(format!("Passed to {}", self.agent))
+            }
+            Step::Clear => self.clear(dir, i).map(|_| "Cleared".into()).map_err(|e| e.to_string()),
+        }
     }
 
     fn save(&mut self, dir: &Path) -> io::Result<()> {
@@ -731,10 +780,74 @@ mod tests {
         assert_eq!((alerts.all[0].name.as_str(), alerts.all[0].held.as_deref()), ("x.py", Some("a")));
         alerts.clear(&dir, 0).unwrap();
         assert!(!alerts.all[0].cleared && alerts.all[1].held.is_none());
-        alerts.answer(&dir, 0, true).unwrap();
+        assert_eq!(alerts.steps(0, false), [Step::End, Step::GoOn]);
+        alerts.take(&dir, 0, Step::GoOn).unwrap();
         alerts.refresh(&dir, 10);
         assert!(alerts.all.iter().all(|a| a.held.is_none()) && alerts.all[1].reason == "deletes your files");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    struct Ends(std::process::Child);
+
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            let _ = (self.0.kill(), self.0.wait());
+        }
+    }
+
+    #[test]
+    fn takes_the_steps_that_fit() {
+        let dir = std::env::temp_dir().join(format!("rasd-steps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("guard")).unwrap();
+        let mut child = Ends(std::process::Command::new("sleep").arg("60").spawn().unwrap());
+        let pid = child.0.id() as i32;
+        let now = crate::time::now();
+        let of = |ago: i64, check: &str, text: &str| line(&Finding { ts: now - ago, check: check.into(), text: text.into() });
+        let (old, new, usb) = (of(3600, "Programs", "a"), of(60, "Programs", "b"), of(30, "USB devices", "New device: x (1:2)"));
+        fs::write(dir.join("guard/findings"), format!("{old}\t1\n{new}\t2\n{usb}\t3\n")).unwrap();
+        let cause = guard::cause_of(pid).unwrap();
+        fs::write(dir.join("guard/causes"), cause.line(&old) + &cause.line(&new)).unwrap();
+        let mut alerts = Alerts::default();
+        let look = |alerts: &mut Alerts| {
+            alerts.changed = None;
+            alerts.refresh(&dir, now);
+            alerts.agent = "Claude Code".into();
+            let at = |n: &str| alerts.all.iter().position(|a| a.fact("Number") == Some(n)).unwrap();
+            (at("1"), at("2"), at("3"))
+        };
+        let (a, b, c) = look(&mut alerts);
+        assert_eq!(alerts.steps(a, true), [Step::Agent, Step::Pause, Step::Clear]);
+        assert_eq!(alerts.steps(a, false), [Step::Pause, Step::Clear], "nobody would pass it on");
+        assert_eq!(alerts.steps(c, true), [Step::Agent, Step::Clear], "you may ask an agent about anything");
+        assert_eq!(alerts.told(b, Step::Pause), format!("pause sleep {pid} and all it started"));
+        alerts.take(&dir, a, Step::Agent).unwrap();
+        assert_eq!(guard::notice::take_asked(&dir), [(1, now - 3600)]);
+        let stopped = || fs::read_to_string(format!("/proc/{pid}/stat")).unwrap().contains(") T ");
+        let paused = alerts.take(&dir, a, Step::Pause);
+        if !paused.as_ref().is_err_and(|e| e.contains("system service")) {
+            paused.unwrap();
+            assert!((0..100).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                stopped()
+            }));
+            let (a, b, c) = look(&mut alerts);
+            assert_eq!([a, b].map(|i| alerts.steps(i, false)), [[Step::End, Step::GoOn]; 2], "both alerts are about it");
+            assert_eq!((alerts.all.len(), alerts.steps(c, false)), (3, vec![Step::Clear]));
+            alerts.take(&dir, b, Step::GoOn).unwrap();
+            let (_, b, _) = look(&mut alerts);
+            alerts.take(&dir, b, Step::Pause).unwrap();
+            let (a, _, _) = look(&mut alerts);
+            alerts.take(&dir, a, Step::End).unwrap();
+            assert!(!child.0.wait().unwrap().success());
+            let (a, _, _) = look(&mut alerts);
+            assert_eq!(alerts.steps(a, false), [Step::Clear]);
+        }
+        let (a, _, _) = look(&mut alerts);
+        alerts.take(&dir, a, Step::Clear).unwrap();
+        let (a, _, _) = look(&mut alerts);
+        assert!(alerts.all[a].cleared && alerts.steps(a, false) != [Step::Clear]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

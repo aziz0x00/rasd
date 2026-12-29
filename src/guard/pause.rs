@@ -1,5 +1,5 @@
 use super::log::{self, write_private};
-use super::{Finding, Guard, boot, programs};
+use super::{Cause, Finding, Guard, boot, programs};
 use crate::{say, time};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -72,6 +72,10 @@ impl Held {
         f.check == self.check && f.text.starts_with(&log::plain(&self.text)) && f.ts.abs_diff(self.ts) < 60
     }
 
+    pub fn has(&self, cause: &Cause) -> bool {
+        self.all.contains(&(cause.pid, cause.start))
+    }
+
     pub fn runs(&self) -> bool {
         self.all.iter().any(|(pid, start)| programs::started(*pid) == Some(*start))
     }
@@ -85,20 +89,34 @@ pub fn held(dir: &Path) -> Vec<Held> {
     all
 }
 
-pub fn hold(dir: &Path, check: &str, text: &str, these: &[i32]) -> Result<Held, String> {
-    let all: Vec<(i32, u64)> = these.iter().filter_map(|p| Some((*p, programs::started(*p)?))).collect();
-    let Some((pid, start)) = all.first().copied() else { return Err("Too late to pause".into()) };
-    if let Some(why) = refusal(&family(these)) {
-        return Err(why.into());
-    }
+fn hold(dir: &Path, check: &str, text: &str, these: &[i32]) -> Result<Held, String> {
+    let these: Vec<(i32, u64)> = these.iter().filter_map(|p| Some((*p, programs::started(*p)?))).collect();
     let known = let_go(dir);
-    if all.iter().any(|p| known.contains(p)) {
+    if these.iter().any(|p| known.contains(&(p.0, p.1, check.into()))) {
         return Err("Left to run, as you let it go on before".into());
+    }
+    hold_for(dir, &Finding { ts: time::now(), check: check.into(), text: text.into() }, these)
+}
+
+pub fn by_hand(dir: &Path, f: &Finding, cause: &Cause) -> Result<Held, String> {
+    if !cause.runs() {
+        return Err("Too late to pause".into());
+    }
+    let held = hold_for(dir, f, vec![(cause.pid, cause.start)])?;
+    let text = format!("You paused {}: {}", count(held.all.len()), f.text);
+    let _ = log::add_pause(dir, &Finding { ts: time::now(), check: f.check.clone(), text });
+    Ok(held)
+}
+
+fn hold_for(dir: &Path, f: &Finding, all: Vec<(i32, u64)>) -> Result<Held, String> {
+    let Some((pid, start)) = all.first().copied() else { return Err("Too late to pause".into()) };
+    if let Some(why) = refusal(&family(&all.iter().map(|p| p.0).collect::<Vec<_>>())) {
+        return Err(why.into());
     }
     if let Some(h) = held(dir).into_iter().find(|h| all.iter().all(|p| h.all.contains(p))) {
         return Ok(h);
     }
-    let mut h = Held { id: format!("{pid}-{start}"), ts: time::now(), check: check.into(), text: text.into(), all };
+    let mut h = Held { id: format!("{pid}-{start}"), ts: f.ts, check: f.check.clone(), text: f.text.clone(), all };
     // First, so that it can't be left paused with nobody who knows of it.
     h.save(dir).map_err(|e| format!("Couldn't pause, as that can't be written down: {e}"))?;
     h.stop();
@@ -106,13 +124,17 @@ pub fn hold(dir: &Path, check: &str, text: &str, these: &[i32]) -> Result<Held, 
     Ok(h)
 }
 
-fn let_go(dir: &Path) -> HashSet<(i32, u64)> {
+fn let_go(dir: &Path) -> HashSet<(i32, u64, String)> {
     let text = fs::read_to_string(dir.join("guard").join(LET_GO)).unwrap_or_default();
     let mut lines = text.lines();
     if lines.next() != Some(boot()) {
         return HashSet::new();
     }
-    lines.filter_map(|l| l.split_once(' ')).filter_map(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).collect()
+    let read = |line: &str| {
+        let mut parts = line.splitn(3, ' ');
+        Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.into()))
+    };
+    lines.filter_map(read).collect()
 }
 
 /// Lets a paused program go on, or ends it, with all that it started. Only for the person's own
@@ -124,11 +146,14 @@ pub fn answer(dir: &Path, id: &str, go_on: bool) -> io::Result<()> {
     if go_on {
         let mut known = let_go(dir);
         known.retain(|p| programs::started(p.0) == Some(p.1));
-        known.extend(&family);
-        let lines: String = known.iter().map(|(pid, start)| format!("{pid} {start}\n")).collect();
+        known.extend(family.iter().map(|p| (p.0, p.1, held.check.clone())));
+        let lines: String = known.iter().map(|(pid, start, check)| format!("{pid} {start} {check}\n")).collect();
         write_private(&dir.join("guard").join(LET_GO), &format!("{}\n{lines}", boot()))?;
     }
     fs::remove_file(dir.join("guard").join(HELD).join(id)).map_err(|_| answered())?;
+    for inside in self::held(dir).iter().filter(|h| h.all.iter().all(|p| family.contains(p))) {
+        let _ = fs::remove_file(dir.join("guard").join(HELD).join(&inside.id));
+    }
     // Children first, so that no parent sees one of them stopped, or starts another in its place.
     for (pid, start) in family.iter().rev() {
         let _ = signal(*pid, *start, if go_on { libc::SIGCONT } else { libc::SIGKILL });
@@ -433,9 +458,14 @@ mod tests {
         assert!(all.iter().all(|p| !is_stopped(*p)) && held(&dir).is_empty());
         assert!(answer(&dir, "a", false).is_err() && child.try_wait().unwrap().is_none());
         let again = hold(&dir, "x", "t", &[all[1]]).unwrap_err();
-        assert!(again.starts_with("Left to run"), "{again}");
-        holds(&g, &all);
+        assert!(again.starts_with("Left to run, as you let"), "{again}");
+        let known = let_go(&dir);
+        assert!(!known.is_empty() && known.iter().all(|p| p.2 == "x"), "what you let go for one reason may be paused for another");
+        let h = holds(&g, &all);
+        Held { id: "b".into(), all: vec![h.all[1]], ..h.clone() }.save(&dir).unwrap();
+        Held { id: "c".into(), all: vec![(1, 1)], ..h }.save(&dir).unwrap();
         answer(&dir, "a", false).unwrap();
+        assert_eq!(held(&dir).iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), ["c"], "an answer is for all that it covers");
         child.wait().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(all.iter().all(|p| programs::started(*p).is_none()));

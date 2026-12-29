@@ -2,8 +2,8 @@ use super::cause::{Cause, Suspect};
 use super::{Finding, connect, log, plain, say, secrets, shell, write_private};
 use std::collections::VecDeque;
 use std::fs;
-use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -11,6 +11,7 @@ use std::sync::{Mutex, MutexGuard};
 const OWED: &str = "owed";
 const PINS: &str = "pins";
 const LEARNED: &str = "learned";
+const ASKED: &str = "asked";
 const KEPT: usize = 200;
 
 static HOLDING: AtomicBool = AtomicBool::new(false);
@@ -43,6 +44,19 @@ fn add(dir: &Path, name: &str, line: String) -> io::Result<()> {
     let mut all = lines(dir, name);
     all.push(line);
     put(dir, name, &all)
+}
+
+pub fn ask(dir: &Path, number: u64, ts: i64) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new().append(true).create(true).mode(0o600).open(dir.join("guard").join(ASKED))?;
+    file.write_all(format!("{number}\t{ts}\n").as_bytes())
+}
+
+pub fn take_asked(dir: &Path) -> Vec<(u64, i64)> {
+    let taken = format!("{ASKED}.taken");
+    if fs::rename(dir.join("guard").join(ASKED), dir.join("guard").join(&taken)).is_err() {
+        return Vec::new();
+    }
+    lines(dir, &taken).iter().filter_map(|l| l.split_once('\t')).filter_map(|(n, ts)| Some((n.parse().ok()?, ts.parse().ok()?))).collect()
 }
 
 fn key(f: &Finding) -> String {
