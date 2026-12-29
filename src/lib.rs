@@ -3,6 +3,7 @@ pub mod app;
 pub mod audit;
 pub mod codec;
 pub mod container;
+pub mod decide;
 pub mod disks;
 pub mod evidence;
 pub mod forecast;

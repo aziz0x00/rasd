@@ -113,8 +113,8 @@ happened, which program did it, and what started that program. By default, the g
 
 | Responds | Status | Known gaps |
 |---|:---:|---|
-| Agent investigates | ☑️ | not measured by the tests |
-| Agent defends | 🟡 if you allow it | it uses its own tools as you, without root; copies for undo only of startup, shell and alerted files; Claude and OpenCode each stopped a harmless stand-in for malware and moved it aside, one sandboxed run each; not measured |
+| Agent investigates | ☑️ | alerts about USB, Bluetooth, firmware and disks go straight to you, as only you can judge them; not measured by the tests |
+| Agent defends | 🟡 if you allow it | it uses its own tools as you, without root, at once for a strong alert, and for others only when a first look without tools doesn't settle it; copies for undo only of startup, shell and alerted files; Claude and OpenCode each stopped a harmless stand-in for malware and moved it aside, one sandboxed run each; not measured |
 | Agent learns from false alarms | 🟡 | only the same files doing the same; never bait, the story of an app or lost files; not measured |
 | Agent tells you when a real problem is resolved | 🟡 | a notification waits up to 3 minutes for the agent; a fooled agent can keep one quiet; not measured |
 | Guard stops `curl … \| bash` when the script looks bad | 🟡 off by default | fixed signs, so a careful attacker gets around it |
