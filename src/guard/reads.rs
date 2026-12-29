@@ -50,6 +50,19 @@ pub(super) fn chain(pid: i32, known: &[i32], recent: &Recent) -> Vec<i32> {
     all
 }
 
+// Anyone can have an editor run a script as plain Node. Only the editor itself, and what it
+// started that way, counts as the editor.
+fn is_itself(path: &str, parents: &[i32]) -> bool {
+    for pid in parents {
+        let same = programs::exe(*pid).is_some_and(|p| p.trim_end_matches(" (deleted)") == path);
+        let Some(env) = fs::read(format!("/proc/{pid}/environ")).ok().filter(|e| same && !e.is_empty()) else { return false };
+        if !env.split(|b| *b == 0).any(|v| v.starts_with(b"ELECTRON_RUN_AS_NODE=")) {
+            return true;
+        }
+    }
+    false
+}
+
 fn terminal(pid: i32) -> bool {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
     stat.rsplit_once(')').and_then(|s| s.1.split_whitespace().nth(4)).is_some_and(|tty| tty != "0")
@@ -230,7 +243,7 @@ impl Reads {
     fn holds_nothing(&self, o: &Open) -> bool {
         const MOST: u64 = 1 << 16;
         let name = o.names[0].as_str();
-        if !secrets::may_be_empty(name) {
+        if !secrets::may_be_empty(&o.names) {
             return false;
         }
         let is_it = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.ino() == o.inode && m.is_file() && m.len() <= MOST);
@@ -238,7 +251,8 @@ impl Reads {
             let cwd = fs::read_link(format!("/proc/{}/cwd", o.pid)).ok()?;
             cwd.ancestors().map(|folder| folder.join(name)).find(is_it)
         };
-        let Some(path) = self.at_home(o).filter(is_it).or_else(near) else { return false };
+        let on_top = || Some(self.home.join(name)).filter(is_it);
+        let Some(path) = self.at_home(o).filter(is_it).or_else(near).or_else(on_top) else { return false };
         fs::read_to_string(path).is_ok_and(|text| !secrets::holds_secret(name, &text))
     }
 
@@ -301,8 +315,11 @@ impl Reads {
         if self.holds_nothing(o) {
             return;
         }
+        if foreign.is_none() && secrets::is_editor_for(&o.names, &path) && is_itself(&path, &parents) {
+            return;
+        }
         let packaging = || is_packaging(&parents);
-        if secrets::is_usual(kind, &path) || kind == Kind::Hashes && packaging() {
+        if secrets::is_usual_for(&o.names, kind, &path) || kind == Kind::Hashes && packaging() {
             let Some(code) = foreign.filter(|_| kind != Kind::Agent) else { return };
             let text = format!("{path}, into which {code} was loaded, read {} ({file})", kind.what());
             g.blaming(suspect, |g| {
@@ -416,4 +433,137 @@ fn tell(g: &mut Guard, root: i32, tale: Option<Tale>) {
         }),
         false => g.note(CHECK, &key, tale.text),
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Told {
+        found: Vec<String>,
+        noted: Vec<String>,
+        if_sent: bool,
+    }
+
+    fn home(name: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("rasd-home-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    fn reads(name: &str, home: &Path, program: &str, files: &[&str]) -> Told {
+        let mut g = Guard::for_test(name);
+        g.log.memory.set("state", "reading", "999999");
+        let exe = Id { device: 1, inode: 1 };
+        let suspect = Suspect { pid: i32::MAX, path: Some(program.into()), file: Some(exe), ..Default::default() };
+        let recent = Recent::from([(1, suspect)]);
+        let builds = Builds::new(&g);
+        let mut r = Reads::new(Path::new("/nonexistent"), home);
+        let open = |file: &&str| {
+            let path = home.join(file);
+            let mut parts = path.to_str().unwrap().rsplit('/');
+            let inode = fs::metadata(&path).map_or(1, |m| m.ino());
+            let names = std::array::from_fn(|_| parts.next().unwrap_or_default().to_string());
+            Open { pid: i32::MAX, start: 1, inode, exe, root: Id::of(Path::new("/")).unwrap(), names, ..Default::default() }
+        };
+        r.new = Some(files.iter().map(open).collect());
+        r.look(&mut g, None, &recent, &builds, 0);
+        let to = "9.9.9.9:443".parse().unwrap();
+        let if_sent = r.stories.quiet_ones().into_iter().any(|root| r.stories.talks(root, to, time::awake()).is_some_and(|t| t.alert));
+        Told { found: g.found(), noted: g.noted(), if_sent }
+    }
+
+    #[test]
+    fn knows_who_reads_each_file() {
+        let home = home("readers");
+        for (file, what, usual) in [
+            (".docker/config.json", "sign-in tokens", ["/usr/bin/docker", "/usr/libexec/docker/cli-plugins/docker-buildx", "/usr/bin/podman"]),
+            (".config/containers/auth.json", "sign-in tokens", ["/usr/bin/podman", "/usr/bin/buildah", "/usr/bin/skopeo"]),
+            (".config/git/credentials", "sign-in tokens", ["/usr/bin/git", "/usr/lib/git-core/git", "/usr/lib/git-core/git-credential-store"]),
+            (".pgpass", "sign-in tokens", ["/usr/bin/psql", "/usr/lib/postgresql/17/bin/pg_dump", "/usr/bin/pg_restore"]),
+            (".my.cnf", "sign-in tokens", ["/usr/bin/mariadb", "/usr/bin/mysql", "/usr/bin/mysqldump"]),
+            (".config/rclone/rclone.conf", "sign-in tokens", ["/usr/bin/rclone", "/snap/rclone/1/bin/rclone", "/usr/local/bin/rclone"]),
+            (".local/share/kwalletd/kdewallet.kwl", "stored passwords", ["/usr/bin/ksecretd", "/usr/bin/kwalletd6", "/usr/bin/kwalletd5"]),
+            (".thunderbird/x.default/logins.json", "stored passwords", ["/usr/lib64/thunderbird/thunderbird", "/usr/lib/thunderbird/thunderbird-bin", "/opt/thunderbird/thunderbird"]),
+            (".thunderbird/x.default/key4.db", "stored passwords", ["/usr/lib64/thunderbird/thunderbird", "/usr/lib/thunderbird/thunderbird-bin", "/opt/thunderbird/thunderbird"]),
+        ] {
+            for program in usual.into_iter().chain(["/usr/bin/restic", "/usr/bin/syncthing"]) {
+                let t = reads("reads-usual", &home, program, &[file]);
+                assert!(t.found.is_empty() && t.noted.is_empty() && !t.if_sent, "{program} {file}: {:?} {:?}", t.found, t.noted);
+            }
+            let borrowed = format!("/home/a/bin/{}", file_name(usual[0]));
+            for program in ["/usr/bin/python3.13", "/usr/bin/vim", "/usr/bin/curl", "/usr/bin/ssh", &borrowed] {
+                let t = reads("reads-others", &home, program, &[file]);
+                assert!(t.found.is_empty() && t.if_sent, "{program} {file}: {:?}", t.found);
+                assert!(t.noted.iter().any(|n| n.starts_with(&format!("{program} read {what} ("))), "{program} {file}: {:?}", t.noted);
+            }
+            let odd = reads("reads-odd", &home, "/tmp/x/cat", &[file]);
+            assert!(odd.found.iter().any(|f| f.contains(&format!("read {what} ("))), "{file}: {:?}", odd.found);
+            let copied = reads("reads-copied", &home, "/usr/bin/cp", &[file]);
+            assert!(copied.found.is_empty() && !copied.if_sent && copied.noted.len() == 1, "{file}: {:?}", copied.noted);
+        }
+        for (program, file) in [
+            ("/usr/bin/gh", ".docker/config.json"),
+            ("/usr/bin/podman", ".git-credentials"),
+            ("/usr/bin/psql", ".netrc"),
+            ("/usr/bin/my_print_defaults", ".my.cnf"),
+            ("/usr/bin/gpg", ".local/share/kwalletd/kdewallet.kwl"),
+            ("/usr/lib/thunderbird/thunderbird", ".local/share/keyrings/login.keyring"),
+        ] {
+            assert_eq!(reads("reads-strict", &home, program, &[file]).noted.len(), 1, "{program} {file}");
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn an_editor_is_no_cover_for_a_script() {
+        let sleeps = |env: &[(&str, &str)]| std::process::Command::new("sleep").arg("60").envs(env.iter().copied()).spawn().unwrap();
+        let (mut itself, mut script) = (sleeps(&[]), sleeps(&[("ELECTRON_RUN_AS_NODE", "1")]));
+        let ids = [itself.id() as i32, script.id() as i32];
+        let path = programs::exe(ids[0]).unwrap();
+        while ids.iter().any(|p| programs::exe(*p).as_ref() != Some(&path)) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let me = std::process::id() as i32;
+        let is = |parents: &[i32]| is_itself(&path, parents);
+        let told = [is(&[ids[0], me]), is(&[ids[1], ids[0], me]), is(&[ids[1], me, ids[0]]), is(&[ids[1]]), is(&[i32::MAX, ids[0]]), is(&[])];
+        for child in [&mut itself, &mut script] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert_eq!(told, [true, true, false, false, false, false]);
+    }
+
+    #[test]
+    fn a_copy_of_all_settings_stays_quiet() {
+        let home = home("settings");
+        let all = [".docker/config.json", ".config/containers/auth.json", ".config/git/credentials", ".config/rclone/rclone.conf", ".pgpass", ".my.cnf", ".netrc"];
+        let t = reads("reads-settings", &home, "/usr/bin/cp", &all);
+        assert!(t.found.is_empty() && !t.if_sent && t.noted.len() == 1, "{:?} {:?}", t.found, t.noted);
+        let t = reads("reads-sweep", &home, "/usr/bin/python3.13", &[".docker/config.json", ".local/share/kwalletd/kdewallet.kwl"]);
+        assert_eq!(t.found, ["/usr/bin/python3.13 read sign-in tokens (.docker/config.json) and stored passwords (kwalletd/kdewallet.kwl). If you didn't expect that, stop it and change what it read"]);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn passes_over_files_without_a_secret() {
+        let home = home("empty");
+        for d in [".docker", ".config/containers", ".codex"] {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        for (file, text, noted) in [
+            (".docker/config.json", r#"{"auths": {"a.example": {}}, "credsStore": "secretservice"}"#, 0),
+            (".docker/config.json", r#"{"auths": {"a.example": {"auth": "YTpi"}}}"#, 1),
+            (".config/containers/auth.json", r#"{"auths": {}}"#, 0),
+            (".config/containers/auth.json", r#"{"auths": {"a.example": {"auth": "YTpi"}}}"#, 1),
+            (".codex/auth.json", r#"{"OPENAI_API_KEY": "made-up"}"#, 1),
+            (".my.cnf", "[client]\nuser = a\n", 0),
+            (".my.cnf", "[client]\npassword = a\n", 1),
+        ] {
+            fs::write(home.join(file), text).unwrap();
+            assert_eq!(reads("reads-empty", &home, "/usr/bin/python3.13", &[file]).noted.len(), noted, "{file} {text}");
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
 }

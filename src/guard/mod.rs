@@ -24,7 +24,7 @@ mod nix;
 pub(crate) mod opens;
 pub(crate) mod programs;
 mod reads;
-mod secrets;
+pub(crate) mod secrets;
 mod settings;
 pub(crate) mod shell;
 pub(crate) mod starts;

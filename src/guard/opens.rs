@@ -13,9 +13,11 @@ use std::path::{Path, PathBuf};
 const FILES: &[&str] = &[
     "shadow", "gshadow", "Login Data", "Login Data For Account", "Cookies", "logins.json", "key4.db",
     "cookies.sqlite", ".git-credentials", ".netrc", "hosts.yml", "credentials.toml", ".npmrc", ".pypirc",
-    "wallet.dat", ".credentials.json", "auth.json",
+    "wallet.dat", ".credentials.json", "auth.json", "credentials", ".pgpass", ".my.cnf", "rclone.conf",
 ];
-const FOLDERS: &[&str] = &[".ssh", ".aws", ".kube", "private-keys-v1.d", ".password-store", "keyrings", "gcloud", "Local Extension Settings"];
+const FOLDERS: &[&str] = &[
+    ".ssh", ".aws", ".kube", "private-keys-v1.d", ".password-store", "keyrings", "gcloud", "Local Extension Settings", ".docker", "kwalletd",
+];
 const PREFIX: &[u8; 4] = b".env";
 
 const STARTS: &[&str] = &[
@@ -926,6 +928,12 @@ impl Rights {
     pub fn missed(&self) -> u64 {
         self.0.missed
     }
+}
+
+#[cfg(test)]
+pub(super) fn picks(names: &[String; DEPTH]) -> bool {
+    let [file, folders @ ..] = names.each_ref().map(String::as_str);
+    FILES.contains(&file) || folders.iter().any(|f| FOLDERS.contains(f)) || file.as_bytes().starts_with(PREFIX)
 }
 
 #[cfg(test)]
