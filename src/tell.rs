@@ -157,6 +157,16 @@ impl Teller {
     pub fn look(&mut self, now: f64) {
         self.read_choice();
         self.gather(now);
+        let asked = notice::take_asked(&self.dir);
+        if !asked.is_empty() {
+            let running = self.child.as_ref().map_or(&[][..], |c| &c.numbers);
+            let numbers: Vec<u64> = asked.iter().map(|a| a.0).filter(|n| !running.contains(n)).collect();
+            let found = self.findings(&numbers).into_iter().filter(|(n, f)| asked.contains(&(*n, f.ts)));
+            for (n, _) in found.collect::<Vec<_>>() {
+                let grade = self.waiting.entry(n).or_insert(Grade::Strong);
+                *grade = (*grade).max(Grade::Strong);
+            }
+        }
         self.runs.retain(|t| now - t < 86400.0);
         let holds = self.choice.holds_alerts() && self.runs.len() < PER_DAY;
         self.call_overdue(holds);
@@ -832,6 +842,29 @@ mod tests {
         assert_eq!(t.child.as_ref().map(|c| (c.mode, c.numbers.clone())), Some((Mode::Acts, vec![9, 7])), "a grave one doesn't wait for a second run");
         assert_eq!((t.waiting.keys().copied().collect::<Vec<_>>(), t.rush), (vec![8], None));
         wait(&mut t);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_alert_that_you_pass_on_is_next() {
+        let dir = std::env::temp_dir().join(format!("rasd-passed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        ["one", "two", "three"].iter().for_each(|text| add(&dir, text));
+        let command = ["/bin/sh", "-c", "echo \"$@\" >>\"$0\"/args", dir.to_str().unwrap()].map(String::from).to_vec();
+        let mut t = Teller::with(&dir, Choice::Command(command));
+        t.look(100.0);
+        assert!(t.child.is_none(), "they were there before");
+        let ts = |n: usize| guard::numbered(&dir).unwrap()[n - 1].1.ts;
+        [(2, ts(2)), (2, ts(2)), (3, ts(3) - 60), (99, 0)].into_iter().for_each(|(n, ts)| notice::ask(&dir, n, ts).unwrap());
+        t.look(101.0);
+        assert_eq!(t.child.as_ref().map(|c| c.numbers.clone()), Some(vec![2]), "no other alert that has its number now");
+        notice::ask(&dir, 2, ts(2)).unwrap();
+        t.look(101.5);
+        wait(&mut t);
+        t.look(101.0 + APART);
+        assert!(t.child.is_none() && notice::take_asked(&dir).is_empty(), "once is enough");
+        assert_eq!(fs::read_to_string(dir.join("args")).unwrap(), "2\n");
         let _ = fs::remove_dir_all(&dir);
     }
 

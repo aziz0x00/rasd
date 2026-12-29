@@ -1,4 +1,5 @@
 use super::*;
+use crate::decide::Step;
 use crate::verdict::Verdict;
 
 pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
@@ -87,6 +88,17 @@ pub fn draw(ui: &Ui, c: &mut Canvas, a: Area) {
     if let Some(f) = ui.alert_at(ui.alert).and_then(|i| alerts.all.get(i)) {
         c.bold(right.x, right.y, &cut(&f.name, right.w), if f.serious && !f.cleared { t.warn } else { t.strong });
         right = right.down(1);
+        let i = ui.alert_at(ui.alert).unwrap_or_default();
+        for (row, step) in alerts.steps(i, ui.history.recording).into_iter().take(right.tall().max(0) as usize).enumerate() {
+            let x = right.x + label;
+            c.put(right.x, right.y, if row == 0 { "You can" } else { "" }, t.dim);
+            c.bold(x, right.y, step.key().encode_utf8(&mut [0; 4]), t.strong);
+            c.put_cut(x + 3, right.y, right.w - label - 3, &alerts.told(i, step), t.text);
+            if step != Step::End {
+                c.hit(x, right.y, right.w - label, 1, Act::Press(Key::Char(step.key())));
+            }
+            right = right.down(1);
+        }
         let cause = f.cause_text().map(|c| ("Cause", c));
         let time = [Some(("Time", when::full(f.ts))), cause];
         let gone = if matches!(f.place(), Some(Err(_))) { vec![("State", "deleted".to_string())] } else { Vec::new() };
