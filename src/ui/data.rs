@@ -142,7 +142,7 @@ impl Live {
                 thread::sleep(SPACES_EVERY);
             }
         });
-        let mut machinist = Machinist::new();
+        let mut machinist = Machinist::new(Some(store.clone()));
         Live {
             store: store.clone(),
             late: Late::default(),

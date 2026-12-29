@@ -146,13 +146,13 @@ fn facts(ui: &Ui) -> Vec<(&'static str, String, Rgb)> {
         let slowed = if m.slowed { "slowed " } else { "" };
         all.push(("Temperature", format!("{slowed}{heat:.0}°C"), if m.slowed { t.warn } else { t.hot(t.strong, heat, HOT) }));
     }
-    if let Some(b) = m.battery.filter(|b| b.state == State::Draining || console::here()) {
+    if let Some(b) = m.battery.filter(|b| b.state != State::Plugged || console::here()) {
         let (state, until) = match b.state {
             State::Draining => ("", "left"),
             State::Charging => (" charging", "to go"),
             State::Plugged => (" plugged in", ""),
         };
-        let time = b.hours.map(|h| format!(" · {} {until}", span(h))).unwrap_or_default();
+        let time = b.hours.map(|h| format!(" · {} {until}", if b.rough { rough(h) } else { span(h) })).unwrap_or_default();
         let watts = b.watts.map(|w| format!(" · {w:.1} W")).unwrap_or_default();
         all.push(("Battery", format!("{:.0}%{state}{time}{watts}", b.level * 100.0), t.strong));
     }
@@ -166,6 +166,12 @@ fn span(hours: f64) -> String {
         0 => format!("{minutes}m"),
         h => format!("{h}h {:02}m", minutes % 60),
     }
+}
+
+fn rough(hours: f64) -> String {
+    let minutes = hours * 60.0;
+    let step = if minutes < 10.0 { 1.0 } else { 5.0 };
+    format!("about {}", span((minutes / step).round().max(1.0) * step / 60.0))
 }
 
 fn machine(ui: &Ui, c: &mut Canvas, a: Area) {

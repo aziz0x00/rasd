@@ -2714,12 +2714,15 @@ mod tests {
         let facts = Facts { memory: Some((5 << 20, 8 << 20)), heat: Some(71.0), watts: Some(45.27), mhz: Some(1410) };
         let gpu = |name: &str, load, facts| Gpu { name: name.into(), load, facts };
         ui.live.machine.gpus = vec![gpu("Intel GPU", Load::Asleep, Facts::default()), gpu("NVIDIA GPU", Load::Busy(0.63), facts)];
-        let battery = |state| Some(Battery { level: 0.54, state, watts: Some(12.1), hours: Some(3.5) });
+        let battery = |state| Some(Battery { level: 0.54, state, watts: Some(12.1), hours: Some(3.5), rough: false });
         ui.live.machine.battery = battery(State::Draining);
         let page = text(&mut ui);
         assert!(page.contains("asleep") && page.contains("63%  5.0/8.0 GB  71°C") && !page.contains("1410 MHz"), "{page}");
         assert!(page.contains("54% · 3h 30m left · 12.1 W"), "{page}");
-        ui.live.machine.battery = battery(State::Charging);
+        ui.live.machine.battery = battery(State::Charging).map(|b| Battery { watts: None, hours: Some(1.71), rough: true, ..b });
+        let page = text(&mut ui);
+        assert!(page.contains("54% charging · about 1h 45m to go"), "{page}");
+        ui.live.machine.battery = battery(State::Plugged);
         assert_eq!(text(&mut ui).contains("Battery"), console::here());
         ui.act(Act::Meter(Meter::Gpu(1)));
         let page = text(&mut ui);

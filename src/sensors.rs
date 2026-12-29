@@ -1,10 +1,15 @@
+use crate::forecast::{self, Forecast, Minute};
+use crate::machine::cores;
+use crate::store::Store;
+use crate::time;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
-pub const POWER_EVERY: Duration = Duration::from_secs(5);
+const POWER_EVERY: Duration = Duration::from_secs(5);
+const CALM: f64 = 600.0;
 
 fn number(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
@@ -23,17 +28,86 @@ pub struct Battery {
     pub state: State,
     pub watts: Option<f64>,
     pub hours: Option<f64>,
+    pub rough: bool,
 }
 
 pub fn watch_battery(every: Duration) -> Receiver<Option<Battery>> {
     let (send, battery) = mpsc::channel();
     let _ = thread::Builder::new().name("battery".into()).spawn(move || {
         let supplies = Path::new("/sys/class/power_supply");
-        while send.send(self::battery(supplies)).is_ok() {
+        while send.send(self::battery(supplies).map(|b| b.0)).is_ok() {
             thread::sleep(every);
         }
     });
     battery
+}
+
+pub fn foretell_battery(history: Option<Store>) -> Receiver<Option<Battery>> {
+    let (send, batteries) = mpsc::channel();
+    let _ = thread::Builder::new().name("battery".into()).spawn(move || {
+        let supplies = Path::new("/sys/class/power_supply");
+        let busy = || {
+            let cores = cores(&fs::read("/proc/stat").unwrap_or_default());
+            let sum = |i: usize| cores.iter().map(|c| c.1[i]).sum::<u64>() as f64;
+            (sum(0), sum(1) / cores.len().max(1) as f64)
+        };
+        let mut seer = Forecast::default();
+        let (mut since, mut minute, mut fresh) = (busy(), time::now().div_euclid(60), true);
+        let (mut hours, mut watts, mut looked) = (None, None, time::since_start());
+        loop {
+            let found = self::battery(supplies);
+            let Some((mut b, goal)) = found else {
+                if send.send(None).is_err() {
+                    return;
+                }
+                thread::sleep(POWER_EVERY);
+                continue;
+            };
+            let up = match b.state {
+                State::Draining => Some(false),
+                State::Charging => Some(true),
+                State::Plugged => None,
+            };
+            let mut again = seer.turn(up) || fresh;
+            if again && let Some(store) = &history {
+                let _ = send.send(Some(b));
+                let past = forecast::history(store, time::now());
+                seer.learn(&past);
+                if fresh && let Some(up) = up {
+                    seer.resume(&past, up, time::now());
+                }
+                drop(past);
+                crate::memory::release();
+            }
+            if again {
+                watts = None;
+            }
+            fresh = false;
+            let now = time::now().div_euclid(60);
+            if now != minute {
+                let seen = busy();
+                let load = forecast::load((seen.0 - since.0) / (seen.1 - since.1).max(1.0));
+                seer.add(Minute { ts: now * 60, level: (b.level * 100.0).round(), load });
+                (since, minute, again) = (seen, now, true);
+            }
+            if again {
+                hours = seer.minutes(b.level * 100.0, if b.state == State::Charging { goal } else { 0.0 }).filter(|m| *m > 0.0).map(|m| m / 60.0);
+            }
+            let secs = time::since_start() - std::mem::replace(&mut looked, time::since_start());
+            let kept = (-secs / CALM).exp();
+            watts = b.watts.map(|w| watts.map_or(w, |old: f64| old * kept + w * (1.0 - kept)));
+            if b.state == State::Draining && let (Some(now), Some(calm)) = (b.watts, watts) {
+                b.hours = b.hours.map(|h| h * now / calm);
+            } else if hours.is_some() && b.state != State::Plugged {
+                (b.hours, b.rough) = (hours, true);
+            }
+            if send.send(Some(b)).is_err() {
+                return;
+            }
+            thread::sleep(POWER_EVERY);
+        }
+    });
+    batteries
 }
 
 struct Cell {
@@ -41,9 +115,10 @@ struct Cell {
     level: f64,
     stored: Option<(f64, f64)>,
     watts: f64,
+    stops: f64,
 }
 
-fn battery(supplies: &Path) -> Option<Battery> {
+fn battery(supplies: &Path) -> Option<(Battery, f64)> {
     let supplies = fs::read_dir(supplies).into_iter().flatten().flatten().map(|s| s.path());
     let cells: Vec<Cell> = supplies.filter_map(|s| cell(&s)).collect();
     let has = |state| cells.iter().any(|c| c.state == state);
@@ -62,7 +137,8 @@ fn battery(supplies: &Path) -> Option<Battery> {
         Some(if state == State::Draining { now } else { (full - now).max(0.0) })
     }).sum();
     let hours = left.zip(watts).map(|(left, watts)| left / watts).filter(|h| (1.0 / 60.0..48.0).contains(h));
-    Some(Battery { level, state, watts, hours })
+    let goal = cells.iter().map(|c| c.stops * weight(c)).sum::<f64>() / cells.iter().map(weight).sum::<f64>();
+    Some((Battery { level, state, watts, hours, rough: false }, goal.max(level * 100.0)))
 }
 
 fn cell(supply: &Path) -> Option<Cell> {
@@ -80,14 +156,15 @@ fn cell(supply: &Path) -> Option<Cell> {
     let capacity = number(&supply.join("capacity")).map(|v| v as f64 / 100.0);
     let level = capacity.or_else(|| stored.map(|s| s.0 / s.1))?.min(1.0);
     let stops = number(&supply.join("charge_control_end_threshold")).filter(|v| (1..100).contains(v));
-    let stored = stored.map(|(now, full)| (now, full * stops.map_or(1.0, |v| v as f64 / 100.0)));
+    let stops = stops.map_or(100.0, |v| v as f64);
+    let stored = stored.map(|(now, full)| (now, full * stops / 100.0));
     let state = match text("status").as_deref() {
         Some("Discharging") => State::Draining,
         Some("Charging") => State::Charging,
         _ => State::Plugged,
     };
     let watts = of("power_now").or_else(|| Some(of("current_now")? * volts?)).unwrap_or(0.0);
-    Some(Cell { state, level, stored, watts })
+    Some(Cell { state, level, stored, watts, stops })
 }
 
 pub fn fans() -> Vec<PathBuf> {
@@ -127,15 +204,15 @@ mod tests {
         set("BAT0", "capacity", "70\n");
         set("BAT0", "energy_now", "28000000\n");
         set("BAT0", "energy_full", "40000000\n");
-        let b = battery(&dir).unwrap();
+        let b = battery(&dir).unwrap().0;
         assert_eq!((b.level, b.state, b.watts, b.hours), (0.7, State::Charging, None, None));
         set("BAT0", "power_now", "12000000\n");
-        assert_eq!(battery(&dir).unwrap().hours, Some(1.0));
+        assert_eq!(battery(&dir).unwrap().0.hours, Some(1.0));
         set("BAT0", "charge_control_end_threshold", "85\n");
-        assert_eq!(battery(&dir).unwrap().hours, Some(0.5));
+        assert_eq!(battery(&dir).unwrap().0.hours, Some(0.5));
 
         set("BAT0", "status", "Discharging\n");
-        let b = battery(&dir).unwrap();
+        let b = battery(&dir).unwrap().0;
         assert_eq!((b.state, b.watts, b.hours), (State::Draining, Some(12.0), Some(28.0 / 12.0)));
 
         set("BAT1", "type", "Battery\n");
@@ -144,12 +221,12 @@ mod tests {
         set("BAT1", "charge_full", "2000000\n");
         set("BAT1", "voltage_now", "10000000\n");
         set("BAT1", "current_now", "-500000\n");
-        let b = battery(&dir).unwrap();
+        let b = battery(&dir).unwrap().0;
         assert_eq!((b.watts, b.hours), (Some(12.0), Some(38.0 / 12.0)));
         assert!((b.level - (0.7 * 34.0 + 0.5 * 20.0) / 54.0).abs() < 1e-9);
 
         set("BAT0", "status", "Not charging\n");
-        let b = battery(&dir).unwrap();
+        let b = battery(&dir).unwrap().0;
         assert_eq!((b.state, b.watts, b.hours), (State::Plugged, None, None));
         fs::remove_dir_all(&dir).unwrap();
     }

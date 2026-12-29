@@ -1,6 +1,7 @@
 use crate::gpu::{Gpu, Gpus};
 use crate::procfs::{arc_kib, fields, page_kib, value};
 use crate::sensors::{Battery, self};
+use crate::store::Store;
 use std::sync::mpsc::Receiver;
 use std::collections::VecDeque;
 use std::fs;
@@ -52,12 +53,12 @@ pub struct Machinist {
 
 impl Default for Machinist {
     fn default() -> Self {
-        Self::new()
+        Self::new(None)
     }
 }
 
 impl Machinist {
-    pub fn new() -> Self {
+    pub fn new(history: Option<Store>) -> Self {
         let packages = matching("/sys/devices/system/cpu", "cpu", "thermal_throttle/package_throttle_total_time_ms");
         let mut m = Machinist {
             at: 0.0,
@@ -71,7 +72,7 @@ impl Machinist {
             gpus: Gpus::new(),
             fans: sensors::fans(),
             battery: None,
-            batteries: sensors::watch_battery(sensors::POWER_EVERY),
+            batteries: sensors::foretell_battery(history),
         };
         m.look();
         m
@@ -180,7 +181,7 @@ fn kinds(stat: &[u8]) -> Option<([u64; 4], u64)> {
     Some((kinds, t.iter().take(8).sum()))
 }
 
-fn cores(stat: &[u8]) -> Vec<(u32, [u64; 2])> {
+pub fn cores(stat: &[u8]) -> Vec<(u32, [u64; 2])> {
     stat.split(|b| *b == b'\n')
         .filter_map(|l| {
             let mut f = fields(l.strip_prefix(b"cpu").filter(|l| l.first() != Some(&b' '))?);
@@ -225,7 +226,7 @@ mod tests {
 
     #[test]
     fn looks_at_this_computer() {
-        let mut machinist = Machinist::new();
+        let mut machinist = Machinist::new(None);
         std::thread::sleep(std::time::Duration::from_millis(100));
         let m = machinist.look();
         assert!(!m.cores.is_empty() && m.cores.iter().all(|c| (0.0..=1.0).contains(&c.1)));
