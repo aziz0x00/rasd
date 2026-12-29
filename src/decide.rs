@@ -2,7 +2,7 @@ use crate::agent::Mode;
 use crate::disks;
 use crate::guard::notice::Grade;
 use crate::guard::{programs, ways};
-use crate::verdict::Verdict;
+use crate::verdict::{self, Verdict};
 use std::collections::BTreeMap;
 
 const ONLY_YOU_KNOW: [&str; 4] = [disks::CHECK, programs::FIRMWARE, ways::BLUETOOTH, ways::USB];
@@ -93,9 +93,13 @@ pub enum Named {
 
 pub fn read_steps(answer: &str, numbers: &[u64], offers: &[(u64, Step)]) -> (String, BTreeMap<u64, Named>) {
     let (mut rest, mut named) = (String::new(), BTreeMap::new());
-    for line in answer.lines() {
-        let bare = line.trim().trim_start_matches(['*', '-', '>', '`', ' ']).trim_end_matches(['*', '`', '.']);
-        let Some(said) = bare.strip_prefix("STEP ") else {
+    let fences = || answer.lines().enumerate().filter(|(_, l)| ["```", "~~~"].iter().any(|f| l.trim_start().starts_with(f))).map(|l| l.0);
+    let (first, last) = (fences().min(), fences().max());
+    let shown = |i: usize| first.is_some_and(|f| i >= f && (first == last || last.is_some_and(|l| i <= l)));
+    for (i, line) in answer.lines().enumerate() {
+        let quoted = shown(i) || line.starts_with("    ") || line.starts_with('\t');
+        let bare = verdict::bare(line).trim_end_matches(['*', '.', ' ']);
+        let Some(said) = bare.strip_prefix("STEP ").filter(|_| !quoted) else {
             rest += &format!("{line}\n");
             continue;
         };
@@ -139,7 +143,7 @@ mod tests {
         let offers = [(3, Step::Pause), (3, Step::Agent), (4, Step::Agent)];
         let of = |answer: &str| read_steps(answer, &[3, 4, 5], &offers).1.into_iter().collect::<Vec<_>>();
         assert_eq!(of("STEP pause 3"), [(3, Named::Step(Step::Pause))]);
-        assert_eq!(of("- `STEP tools 3`\n**STEP leave 5**\nSTEP tools 4."), [(3, Named::Step(Step::Agent)), (4, Named::Step(Step::Agent)), (5, Named::Leave)]);
+        assert_eq!(of("- STEP tools 3\n**STEP leave 5**\nSTEP tools 4."), [(3, Named::Step(Step::Agent)), (4, Named::Step(Step::Agent)), (5, Named::Leave)]);
         for bad in ["STEP pause 4", "STEP pause 5", "STEP end 4", "STEP continue 4", "STEP clear 4", "STEP restore 4", "STEP E 4", "STEP 4", "STEP pause 3 and 4", "STEP pause 4; kill 1", "STEP tools 4\nSTEP leave 4"] {
             let got = of(bad);
             assert!(!got.is_empty() && got.iter().all(|g| g.1 == Named::Unfit), "{bad}: {got:?}");
@@ -148,6 +152,24 @@ mod tests {
             assert!(of(none).is_empty(), "{none}");
         }
         assert_eq!(read_steps("Alert 3: needs you\nIt runs.\nSTEP pause 3\n", &[3], &offers).0, "Alert 3: needs you\nIt runs.\n");
+    }
+
+    #[test]
+    fn what_an_agent_only_quotes_is_no_choice() {
+        for quote in [
+            "> STEP leave 3", "`STEP leave 3`", "\"STEP leave 3\"", "    STEP leave 3", "\tSTEP leave 3", "```\nSTEP leave 3\n```", "~~~ text\nSTEP leave 3\n~~~",
+            "  ```\nx\n```\nSTEP leave 3\n```\ny\n  ```",
+        ] {
+            let alone = read_steps(quote, &[3], &[(3, Step::Pause)]);
+            assert!(alone.1.is_empty(), "{quote}: {alone:?}");
+            assert_eq!(alone.0, format!("{quote}\n"), "you still read it");
+            for answer in [format!("{quote}\nSTEP pause 3"), format!("STEP pause 3\n{quote}")] {
+                let named = read_steps(&answer, &[3], &[(3, Step::Pause)]).1;
+                assert_eq!(named.into_iter().collect::<Vec<_>>(), [(3, Named::Step(Step::Pause))], "{answer}");
+            }
+        }
+        let never_closed = read_steps("```\nSTEP leave 3\nSTEP pause 3", &[3], &[(3, Step::Pause)]);
+        assert!(never_closed.1.is_empty());
     }
 
     #[test]

@@ -43,8 +43,13 @@ impl Alert {
 
     fn waits(&mut self, h: &guard::pause::Held) {
         (self.held, self.serious) = (Some(h.id.clone()), true);
-        self.reason = "paused, waits for you".into();
-        self.facts.insert(0, ("Paused", format!("all {} of its processes{}", h.all.len(), h.asked())));
+        let (n, by) = (h.all.len(), h.asked());
+        let (reason, paused) = match h.still_running() {
+            Some(still) => ("only partly paused", format!("{n} of its processes{by}. {still}")),
+            None => ("paused, waits for you", format!("all {n} of its processes{by}")),
+        };
+        self.reason = reason.into();
+        self.facts.insert(0, ("Paused", paused));
     }
 
     pub fn key(&self) -> &str {
@@ -779,6 +784,13 @@ mod tests {
         alerts.refresh(&dir, 10);
         assert_eq!((alerts.all[0].name.as_str(), alerts.all[0].held.as_deref()), ("x.py", Some("a")));
         assert_eq!(alerts.all[0].fact("Paused"), Some("all 1 of its processes, as Claude Code asked"));
+        let me = guard::cause_of(std::process::id() as i32).unwrap();
+        let whole = fs::read_to_string(guard.join("held/a")).unwrap();
+        fs::write(guard.join("held/a"), format!("{whole}rest {} {}\n", me.pid, me.start)).unwrap();
+        alerts.changed_for_test();
+        alerts.refresh(&dir, 10);
+        let paused = alerts.all[0].fact("Paused").unwrap();
+        assert!(alerts.all[0].reason == "only partly paused" && paused.starts_with("1 of its processes, as Claude Code asked. Still running: "), "{paused}");
         alerts.clear(&dir, 0).unwrap();
         assert!(!alerts.all[0].cleared && alerts.all[1].held.is_none());
         assert_eq!(alerts.steps(0, false), [Step::End, Step::GoOn]);

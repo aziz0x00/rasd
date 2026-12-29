@@ -463,7 +463,7 @@ fn waiting(out: &mut String, dir: &std::path::Path) {
     let numbers = guard::numbered(dir).unwrap_or_default();
     for h in guard::pause::held(dir) {
         let n = numbers.iter().rev().find(|(_, f)| h.is_about(f)).map_or(h.id.clone(), |a| a.0.to_string());
-        *out += &format!("\nPaused until you answer{}: {}\n  rasd alerts continue {n}    lets it go on\n  rasd alerts end {n}    ends it\n", h.asked(), h.text);
+        *out += &format!("\nPaused until you answer{}: {}\n  rasd alerts continue {n}    lets it go on\n  rasd alerts end {n}    ends it\n", h.asked(), h.told());
     }
 }
 

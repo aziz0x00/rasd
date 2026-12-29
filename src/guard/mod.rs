@@ -122,6 +122,7 @@ pub struct Guard {
     notify: bool,
     strong: bool,
     urgent: bool,
+    doers: notice::Doers,
     verified: startup::Verified,
     reported_units: HashMap<PathBuf, Instant>,
     suspect: Option<Suspect>,
@@ -143,6 +144,7 @@ impl Guard {
         let result = look(self);
         self.suspect = None;
         self.urgent = false;
+        self.doers.clear();
         result
     }
 
@@ -218,7 +220,12 @@ impl Guard {
             _ if strong => notice::Grade::Strong,
             _ => notice::Grade::Plain,
         };
-        notice::grade(&dir, &finding, grade, self.suspect.as_ref().and_then(Suspect::runs_as));
+        let doers = match self.doers.len() {
+            0 => self.suspect.as_ref().and_then(Suspect::runs_as).into_iter().collect(),
+            n if n > pause::MOST => Vec::new(),
+            _ => self.doers.clone(),
+        };
+        notice::grade(&dir, &finding, grade, doers);
         let room = self.log.add(&finding).unwrap_or_else(|e| {
             say(&format!("can't write a finding down: {e}"));
             true
@@ -291,6 +298,7 @@ impl Guard {
             notify: false,
             strong: false,
             urgent: false,
+            doers: Vec::new(),
             verified: Default::default(),
             reported_units: HashMap::new(),
             suspect: None,
@@ -415,6 +423,7 @@ pub fn start(dir: &Path, roots: Roots, stop: &'static AtomicBool) -> io::Result<
         notify: roots.notify,
         strong: false,
         urgent: false,
+        doers: Vec::new(),
         verified: Default::default(),
         reported_units: HashMap::new(),
         suspect: None,

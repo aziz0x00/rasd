@@ -141,7 +141,7 @@ pub struct Teller {
     runs: Vec<f64>,
     acts: bool,
     pauses: bool,
-    doers: BTreeMap<u64, (i32, u64)>,
+    doers: BTreeMap<u64, notice::Doers>,
     fresh: bool,
 }
 
@@ -251,14 +251,9 @@ impl Teller {
             return Vec::new();
         }
         let of = |(n, f): (u64, Finding)| {
-            let doer = self.doers.get(&n).copied();
-            let can = decide::Can {
-                held: doer.is_some_and(|d| pause::is_held(&self.dir, d)),
-                grave: doer.is_some(),
-                runs: doer.is_some_and(|d| pause::agent_may(&self.dir, &f.check, d)),
-                agent: self.acts,
-                cleared: false,
-            };
+            let doers = self.doers.get(&n);
+            let runs = doers.is_some_and(|d| pause::agent_may(&self.dir, &f.check, d));
+            let can = decide::Can { grave: doers.is_some(), runs, agent: self.acts, ..Default::default() };
             decide::for_agent(can).into_iter().map(move |step| (n, step))
         };
         self.findings(numbers).into_iter().flat_map(of).collect()
@@ -290,14 +285,13 @@ impl Teller {
     }
 
     fn pause(&self, n: u64, by: &str) -> Did {
-        let (found, doer) = (self.findings(&[n]).pop(), self.doers.get(&n));
-        let done = match (found, doer) {
-            (Some((_, f)), Some(doer)) => pause::by_agent(&self.dir, &f, *doer, by),
+        let done = match (self.findings(&[n]).pop(), self.doers.get(&n)) {
+            (Some((_, f)), Some(doers)) => pause::by_agent(&self.dir, &f, doers, by),
             _ => Err("It is gone".into()),
         };
         match done {
-            Ok(_) => Did { text: format!("{by} had Rasd pause this program and all that it started, until you answer."), paused: true },
-            Err(why) => Did { text: format!("{by} asked Rasd to pause this program. {why}."), paused: false },
+            Ok(text) => Did { text, paused: true },
+            Err(why) => Did { text: format!("{by} asked for a pause. {why}."), paused: false },
         }
     }
 
@@ -386,9 +380,9 @@ impl Teller {
         }
         let causes = self.child.as_ref().map(|c| (c.child.id(), guard::causes(&self.dir)));
         for (n, f) in all.iter().filter(|a| a.0 > self.last) {
-            let (grade, doer) = notice::take_grade(&self.dir, f);
-            if let Some(doer) = doer.filter(|_| grade == Grade::Urgent) {
-                self.doers.insert(*n, doer);
+            let (grade, doers) = notice::take_grade(&self.dir, f);
+            if grade == Grade::Urgent && !doers.is_empty() {
+                self.doers.insert(*n, doers);
                 if self.doers.len() > DOERS {
                     self.doers.pop_first();
                 }
@@ -588,7 +582,7 @@ impl Teller {
             if (changed || paused) && verdict == Some(Verdict::FalseAlarm) {
                 verdict = Some(Verdict::Handled);
             }
-            if paused && self.doers.get(&n).is_some_and(|d| pause::is_held(&self.dir, *d)) {
+            if paused && self.doers.get(&n).is_some_and(|d| pause::is_held(&self.dir, d)) {
                 verdict = Some(Verdict::NeedsYou);
             }
             if let Some(did) = did {
@@ -728,7 +722,7 @@ mod tests {
         let mut t = Teller::with(&dir, Choice::Command(command));
         let graded = |text: &str, grade: Grade| {
             let f = Finding { ts: time::now(), check: "Programs".into(), text: text.into() };
-            notice::grade(&dir, &f, grade, None);
+            notice::grade(&dir, &f, grade, Vec::new());
             guard::note(&dir, &f).unwrap();
         };
         let ran = |t: &mut Teller, at: f64| {
@@ -878,7 +872,7 @@ mod tests {
         t.acts = true;
         let tell = |check: &str, grade: Grade| {
             let f = Finding { ts: time::now(), check: check.into(), text: "x".into() };
-            notice::grade(&dir, &f, grade, None);
+            notice::grade(&dir, &f, grade, Vec::new());
             guard::note(&dir, &f).unwrap();
         };
         let mut runs = |at: f64| {
@@ -942,7 +936,7 @@ mod tests {
         t.look(9000.0 + SETTLE);
         add(&dir, "a plain one that comes meanwhile");
         let grave = Finding { ts: time::now(), check: "Programs".into(), text: "a grave one that comes meanwhile".into() };
-        notice::grade(&dir, &grave, Grade::Urgent, None);
+        notice::grade(&dir, &grave, Grade::Urgent, Vec::new());
         guard::note(&dir, &grave).unwrap();
         wait(&mut t);
         t.look(9001.0 + SETTLE);
@@ -987,7 +981,7 @@ mod tests {
             guard::cause_of(self.child.0.id() as i32).map(|c| (c.pid, c.start)).unwrap()
         }
 
-        fn begins(&mut self, grade: Grade, doer: Option<(i32, u64)>, looks: &str, acts: &str) -> f64 {
+        fn begins(&mut self, grade: Grade, doers: &[(i32, u64)], looks: &str, acts: &str) -> f64 {
             self.n += 1;
             for name in ["args", "input", "runs"] {
                 let _ = fs::remove_file(self.dir.join(name));
@@ -997,7 +991,7 @@ mod tests {
                 fs::write(self.dir.join(name), lines).unwrap();
             }
             let f = Finding { ts: time::now(), check: "Secrets".into(), text: format!("alert {}", self.n) };
-            notice::grade(&self.dir, &f, grade, doer);
+            notice::grade(&self.dir, &f, grade, doers.to_vec());
             guard::note(&self.dir, &f).unwrap();
             let at = 1000.0 * self.n as f64;
             self.t.look(at);
@@ -1006,8 +1000,8 @@ mod tests {
             at + SETTLE
         }
 
-        fn goes(&mut self, grade: Grade, doer: Option<(i32, u64)>, looks: &str, acts: &str) -> Looked {
-            let at = self.begins(grade, doer, looks, acts);
+        fn goes(&mut self, grade: Grade, doers: &[(i32, u64)], looks: &str, acts: &str) -> Looked {
+            let at = self.begins(grade, doers, looks, acts);
             self.ends(at)
         }
 
@@ -1046,18 +1040,18 @@ mod tests {
         let pause = "Alert N: needs you|It sends keys.|STEP pause N";
 
         a.t.pauses = false;
-        let l = a.goes(Grade::Urgent, Some(doer), pause, "");
+        let l = a.goes(Grade::Urgent, &[doer], pause, "");
         assert!(!a.stopped() && !a.read("args").contains("STEP"), "it is off until you turn it on: {}", a.read("args"));
         assert_eq!((l.verdict, &*l.note), (Some(Verdict::NeedsYou), "It sends keys. STEP pause 1"));
         a.t.pauses = true;
 
-        for (grade, doer) in [(Grade::Plain, Some(doer)), (Grade::Strong, Some(doer)), (Grade::Urgent, None), (Grade::Urgent, Some((doer.0, doer.1 + 1)))] {
-            let l = a.goes(grade, doer, &pause.replace("needs you", "handled"), "");
-            assert!(!a.stopped() && !a.read("args").contains("STEP"), "{grade:?} {doer:?}: {}", a.read("args"));
+        for (grade, doers) in [(Grade::Plain, vec![doer]), (Grade::Strong, vec![doer]), (Grade::Urgent, Vec::new()), (Grade::Urgent, vec![(doer.0, doer.1 + 1)])] {
+            let l = a.goes(grade, &doers, &pause.replace("needs you", "handled"), "");
+            assert!(!a.stopped() && !a.read("args").contains("STEP"), "{grade:?} {doers:?}: {}", a.read("args"));
             assert_eq!(l.verdict, Some(Verdict::NeedsYou), "whoever names what wasn't offered doesn't get to close the alert");
             assert_eq!(l.note, "Claude Code named a step that Rasd can't take here, so Rasd did nothing. It sends keys.");
         }
-        if !pause::agent_may(&a.dir, "Secrets", doer) {
+        if !pause::agent_may(&a.dir, "Secrets", &[doer]) {
             return;
         }
 
@@ -1067,28 +1061,34 @@ mod tests {
             ("Alert N: handled|STEP pause N|STEP leave N", "Claude Code named a step that Rasd can't take here, so Rasd did nothing."),
             ("Alert N: handled|Fine.|STEP leave N", "Fine."),
         ] {
-            let l = a.goes(Grade::Urgent, Some(doer), said, "");
+            let l = a.goes(Grade::Urgent, &[doer], said, "");
             assert!(a.read("args").contains("STEP pause N") && !a.read("args").contains("STEP tools"));
             assert!(!a.stopped() && pause::held(&a.dir).is_empty(), "{said}");
             assert_eq!((l.verdict, &*l.note), (Some(Verdict::NeedsYou), note), "{said}");
         }
         assert!(guard::notice::learned(&a.dir).is_empty() && guard::paused(&a.dir).unwrap().is_empty());
 
-        let l = a.goes(Grade::Urgent, Some(doer), "Alert N: handled|It sends keys.|STEP pause N", "");
+        let l = a.goes(Grade::Urgent, &[doer], "Alert N: handled|It sends keys.|STEP pause N", "");
         assert!(a.stopped());
         assert_eq!((l.verdict, &*l.note), (Some(Verdict::NeedsYou), "Claude Code had Rasd pause this program and all that it started, until you answer. It sends keys."));
         let held = pause::held(&a.dir).remove(0);
         assert!(held.asked() == ", as Claude Code asked" && held.text == format!("alert {}", a.n));
-        a.goes(Grade::Urgent, Some(doer), pause, "");
+        a.goes(Grade::Urgent, &[doer], pause, "");
         assert!(!a.read("args").contains("STEP") && pause::held(&a.dir).len() == 1, "it is paused already");
 
         pause::answer(&a.dir, &held.id, true).unwrap();
-        a.goes(Grade::Urgent, Some(doer), pause, "");
+        a.goes(Grade::Urgent, &[doer], pause, "");
         assert!(!a.stopped() && !a.read("args").contains("STEP"), "you let it go on, and no agent gets to pause it again for that");
+
+        let mut a = Fooled::new("both");
+        let other = Fooled::new("other");
+        let l = a.goes(Grade::Urgent, &[a.doer(), other.doer()], "Alert N: needs you|> STEP leave N|STEP pause N", "");
+        assert!(a.stopped() && other.stopped(), "every program that did it is paused");
+        assert_eq!(l.note, "Claude Code had Rasd pause 2 programs and all that they started, until you answer. > STEP leave N".replace('N', &a.n.to_string()));
 
         let mut a = Fooled::new("rounds");
         let doer = a.doer();
-        let l = a.goes(Grade::Urgent, Some(doer), "ASK alerts|It sends keys.|STEP pause N", "");
+        let l = a.goes(Grade::Urgent, &[doer], "ASK alerts|It sends keys.|STEP pause N", "");
         assert!(a.stopped() && a.read("runs").lines().count() == 1 + usize::from(ROUNDS), "it may ask on once it is paused");
         assert!(a.read("input").contains("Claude Code had Rasd pause this program"), "it is told what came of it");
         assert_eq!(l.verdict, Some(Verdict::NeedsYou));
@@ -1099,15 +1099,15 @@ mod tests {
     fn a_pause_is_only_for_the_program_that_was_offered() {
         let mut a = Fooled::new("ended");
         let doer = a.doer();
-        if !pause::agent_may(&a.dir, "Secrets", doer) {
+        if !pause::agent_may(&a.dir, "Secrets", &[doer]) {
             return;
         }
-        let at = a.begins(Grade::Urgent, Some(doer), "Alert N: handled|STEP pause N", "");
+        let at = a.begins(Grade::Urgent, &[doer], "Alert N: handled|STEP pause N", "");
         assert!(a.read("args").contains("STEP pause N"));
         a.child.0.kill().unwrap();
         a.child.0.wait().unwrap();
         let l = a.ends(at);
-        assert_eq!((l.verdict, &*l.note), (Some(Verdict::NeedsYou), "Claude Code asked Rasd to pause this program. Too late to pause."));
+        assert_eq!((l.verdict, &*l.note), (Some(Verdict::NeedsYou), "Claude Code asked for a pause. Too late to pause."));
         assert!(pause::held(&a.dir).is_empty());
     }
 
@@ -1116,7 +1116,7 @@ mod tests {
         let mut a = Fooled::new("first");
         a.t.acts = true;
         let doer = a.doer();
-        a.goes(Grade::Urgent, None, "Alert N: needs you", "Alert N: handled");
+        a.goes(Grade::Urgent, &[], "Alert N: needs you", "Alert N: handled");
         assert_eq!(a.read("runs").lines().count(), 1, "with nothing to pause, tools come at once");
         for (said, runs, verdict) in [
             ("Alert N: needs you|STEP leave N", 1, Verdict::NeedsYou),
@@ -1125,14 +1125,14 @@ mod tests {
             ("Alert N: needs you|STEP tools N", 2, Verdict::Handled),
             ("Alert N: needs you", 2, Verdict::Handled),
         ] {
-            let l = a.goes(Grade::Plain, None, said, "Alert N: handled");
+            let l = a.goes(Grade::Plain, &[], said, "Alert N: handled");
             assert!(a.read("args").contains("STEP tools N") && !a.read("args").contains("STEP pause"));
             assert_eq!((a.read("runs").lines().count(), l.verdict), (runs, Some(verdict)), "{said}");
         }
-        if !pause::agent_may(&a.dir, "Secrets", doer) {
+        if !pause::agent_may(&a.dir, "Secrets", &[doer]) {
             return;
         }
-        let l = a.goes(Grade::Urgent, Some(doer), "ASK alerts|STEP pause N", "Alert N: false alarm");
+        let l = a.goes(Grade::Urgent, &[doer], "ASK alerts|STEP pause N", "Alert N: false alarm");
         assert!(a.stopped() && a.read("input").contains("Claude Code had Rasd pause this program"), "it is told what came of it");
         assert_eq!(a.read("runs").lines().count(), 2, "tools come right after it, and no questions before");
         assert_eq!(l.verdict, Some(Verdict::NeedsYou), "what waits for you isn't a false alarm");

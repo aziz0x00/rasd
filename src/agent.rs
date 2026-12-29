@@ -286,7 +286,7 @@ fn offered(offers: &[(u64, Step)], mode: Mode) -> String {
     }
     let soon = if mode == Mode::Reads { "It can stand beside your questions. " } else { "" };
     format!(
-        "You may name one step for an alert, on a line of its own, and Rasd takes it. There are only these, where N is the alert's \
+        "You may name one step for an alert, on a line of its own without quotes or code marks, and Rasd takes it. There are only these, where N is the alert's \
          number. {out}`STEP {} N`: nothing is done, and I look at it myself. Name none for a false alarm. {soon}",
         decide::LEAVE
     )
