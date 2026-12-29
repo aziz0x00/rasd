@@ -42,7 +42,7 @@ false_alarms() {
     touch "$guard/findings"
     tail -n "+$((told + 1))" "$guard/findings" >new
     told=$(wc -l <"$guard/findings")
-    while IFS='	' read -r _ check text; do
+    while IFS='	' read -r _ check text _; do
         result "$1" wrong 0 "$check: $text"
     done <new
 }

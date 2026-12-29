@@ -240,8 +240,10 @@ def network():
 
 def lines(system):
     path = WORK / f"{system}.tsv"
-    text = path.read_text(errors="replace") if path.exists() else ""
-    return [l.split("\t") for l in text.splitlines() if l.count("\t") == 4]
+    all = [l.split("\t") for l in path.read_text(errors="replace").split("\n") if l] if path.exists() else []
+    if odd := [l for l in all if len(l) != 5]:
+        sys.exit(f"{path}: {len(odd)} results can't be read, such as {odd[0]}")
+    return all
 
 
 def report(systems):
