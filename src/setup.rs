@@ -672,6 +672,28 @@ impl Place {
         }
     }
 
+    fn thieves_part(&self) -> Part {
+        let switch = pause::THIEVES_SWITCH;
+        Part {
+            id: "pause-thieves",
+            name: "Pause thieves",
+            gives: "stops what steals your keys, and asks",
+            question: "Pause a program that is caught stealing keys?",
+            what: "A program is paused with all that it started, and Rasd asks whether it may go on, when it reads a fake key, \
+                   reads keys and is online, reads keys while a package is installed, takes commands from another computer, \
+                   or runs only in memory and goes online. What it sent before is gone. System services are never paused. \
+                   It needs the network per app part.",
+            needs: &["one file, written by root"],
+            without: "The guard only warns. rasd alerts paused shows what it would have paused.",
+            root: true,
+            runs: true,
+            usual: false,
+            state: if pause::stops_thieves() { State::On } else { State::Off },
+            on: vec![Work::Write(switch.into(), pause::THIEVES_ON.into())],
+            off: vec![Work::run(&["rm", "-f", switch])],
+        }
+    }
+
     pub fn parts(&self) -> Vec<Part> {
         let mut all = vec![
             self.programs_part(),
@@ -684,6 +706,7 @@ impl Place {
             self.names_part(),
             self.vet_part(),
             self.pausing_part(),
+            self.thieves_part(),
             self.agent(),
         ];
         for part in all.iter_mut().filter(|p| matches!(p.state, State::Off | State::Old)) {
@@ -1016,6 +1039,22 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert!(lines[0].starts_with("rasd a failed ls:") && lines[0].contains("/no such/place"), "{out}");
         assert_eq!(lines[1..], ["rasd b ok"]);
+    }
+
+    #[test]
+    fn the_guard_knows_each_switch_that_setup_writes() {
+        let path = env::temp_dir().join(format!("rasd-setup-writes-{}", std::process::id()));
+        let mut switches = 0;
+        for work in Place::made_up().parts().iter().flat_map(|p| &p.on) {
+            let Work::Write(to, text) = work else { continue };
+            if to.starts_with("/etc/rasd/") && to != agent::SETTINGS {
+                switches += 1;
+                fs::write(&path, text).unwrap();
+                assert!(crate::guard::startup::is_ours(&path, None), "the guard would raise an alert for {to}");
+            }
+        }
+        assert!(switches >= 2);
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]

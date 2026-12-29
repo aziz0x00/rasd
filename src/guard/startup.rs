@@ -500,13 +500,14 @@ fn switches_on_reported(g: &mut Guard, path: &Path) -> bool {
         && fs::canonicalize(path).is_ok_and(|unit| g.reported_units.contains_key(&unit))
 }
 
-fn is_ours(path: &Path, kept: Option<&Path>) -> bool {
+pub(crate) fn is_ours(path: &Path, kept: Option<&Path>) -> bool {
     if path.ends_with(crate::agent::SETTINGS.trim_start_matches('/')) {
         let wrote = kept.and_then(|d| read(&d.join(crate::agent::WRITTEN)));
         return wrote.is_some() && wrote == read(path);
     }
     let units = [
         super::pause::ON,
+        super::pause::THIEVES_ON,
         include_str!("../../contrib/rasd-recorder.service"),
         include_str!("../../contrib/rasd-setup@.service"),
         include_str!("../../contrib/rasd-vet.service"),

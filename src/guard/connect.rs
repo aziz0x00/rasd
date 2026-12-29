@@ -209,7 +209,7 @@ fn judge(
         let in_memory = path.starts_with("/memfd:");
         return after(g.blaming(suspect, |g| {
             if in_memory {
-                g.would_pause(CHECK, &text);
+                g.pause_thief(CHECK, &text);
             }
             g.report(CHECK, &format!("odd {key}"), text)
         }));

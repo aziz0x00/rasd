@@ -215,7 +215,11 @@ impl Wired {
             let shell = f.shell.path.clone().unwrap_or_default();
             let key = format!("wired {by} {to}");
             g.blaming(f.shell, |g| match connect::is_unusual((to.ip(), to.port())) {
-                true => g.report(CHECK, &key, format!("{shell} takes its commands from {to}, through {by}: another computer may be in control of this one")),
+                true => {
+                    let text = format!("{shell} takes its commands from {to}, through {by}: another computer may be in control of this one");
+                    g.pause_thief(CHECK, &text);
+                    g.report(CHECK, &key, text)
+                }
                 false => g.note(CHECK, &format!("fed {key}"), format!("{shell} ran what {by} took from {to}")),
             });
         }
@@ -236,7 +240,7 @@ impl Wired {
                 let text = format!("{shell} takes its commands from {to}, {how} {by}: another computer may be in control of this one");
                 let key = format!("wired {by} {to}");
                 g.blaming(suspect.clone(), |g| {
-                    g.would_pause(CHECK, &text);
+                    g.pause_thief(CHECK, &text);
                     g.report(CHECK, &key, text)
                 });
             }

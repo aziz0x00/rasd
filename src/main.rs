@@ -449,7 +449,8 @@ fn paused(out: &mut String) -> Done {
     list(out, &paused, &format!("{}/guard/pauses", dir.display()));
     *out += match paused.is_empty() {
         true => "Nothing would have been paused yet.\n",
-        false if guard::pause::is_on() => "",
+        false if guard::pause::is_on() && guard::pause::stops_thieves() => "",
+        false if guard::pause::is_on() || guard::pause::stops_thieves() => "\n\"Would have paused\" is from what isn't turned on. rasd setup turns it on.\n",
         false => "\nPausing is off, so this is a record of what would have been paused. rasd setup turns it on.\n",
     };
     waiting(out, &dir);

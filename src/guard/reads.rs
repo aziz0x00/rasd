@@ -295,7 +295,7 @@ impl Reads {
                 } else {
                     g.strongly(true, |g| {
                         g.blaming(suspect, |g| {
-                            g.would_pause(CHECK, &text);
+                            g.pause_thief(CHECK, &text);
                             g.report(CHECK, &format!("bait {key}"), text)
                         })
                     });
@@ -312,7 +312,7 @@ impl Reads {
             let Some(code) = foreign.filter(|_| kind != Kind::Agent) else { return };
             let text = format!("{path}, into which {code} was loaded, read {} ({file})", kind.what());
             g.blaming(suspect, |g| {
-                g.would_pause(CHECK, &text);
+                g.pause_thief(CHECK, &text);
                 g.report(CHECK, &format!("loaded {key} {code} {}", kind.what()), text)
             });
             return;
@@ -325,7 +325,7 @@ impl Reads {
             let text = format!("{path}{why}{started} read {} ({file})", kind.what());
             g.blaming(suspect, |g| {
                 if installer.is_some() {
-                    g.would_pause(CHECK, &text);
+                    g.pause_thief(CHECK, &text);
                 }
                 g.report(CHECK, &format!("read {key} {}", kind.what()), text)
             });
@@ -419,7 +419,7 @@ fn tell(g: &mut Guard, root: i32, tale: Option<Tale>) {
         true => g.strongly(true, |g| {
             g.blaming(Suspect::of(root), |g| {
                 if tale.pause {
-                    g.would_pause(CHECK, &tale.text);
+                    g.pause_thief(CHECK, &tale.text);
                 }
                 g.report(CHECK, &key, tale.text)
             })
