@@ -179,13 +179,14 @@ pub fn holds_secret(name: &str, text: &str) -> bool {
         let split = if name == ".pypirc" { line.split_once(['=', ':']) } else { line.split_once('=') };
         let (key, value) = split.unwrap_or((line, ""));
         let key = key.trim().to_ascii_lowercase();
-        if name == ".my.cnf" {
-            return key.trim_start_matches("loose").trim_start_matches(['-', '_']).starts_with("pass") && !value.trim().is_empty();
-        }
-        let secret = ["_auth", "password", "token", "secret"].iter().any(|k| key.contains(k)) || key.ends_with("key");
+        let mysql = name == ".my.cnf";
+        let short = mysql && key.trim_start_matches("loose").trim_start_matches(['-', '_']).starts_with("pass");
+        let place = mysql && (key.ends_with("ssl-key") || key.ends_with("ssl_key"));
+        let named = ["_auth", "password", "token", "secret"].iter().any(|k| key.contains(k)) || key.ends_with("key");
+        let secret = short || named && !place;
         let value = value.trim().trim_matches(['"', '\'']);
         let elsewhere = value.starts_with("${") && value.find('}') == Some(value.len() - 1);
-        secret && (name == ".pypirc" || !value.is_empty() && !elsewhere)
+        secret && (name == ".pypirc" || !value.is_empty() && (mysql || !elsewhere))
     })
 }
 
@@ -341,6 +342,9 @@ mod tests {
             (".my.cnf", "[client]\npass = b\n", true),
             (".my.cnf", "[client]\nloose_password=${b}\n", true),
             (".my.cnf", "[client]\npassword\nssl-key = /a/b.pem\n", false),
+            (".my.cnf", "[mysqld]\nreport-password = b\n", true),
+            (".my.cnf", "[mysqld]\nwsrep_sst_auth = a:b\n", true),
+            (".my.cnf", "[mysqld]\ns3-secret-key = b\n", true),
             ("config.json", "auth = YTpi\n", true),
             ("config.json", r#"{"auths": {"a.example": {"Auth": "YTpi"}}}"#, true),
             ("config.json", r#"{"HttpHeaders": {"X-Meta-Token": "abc"}}"#, true),
