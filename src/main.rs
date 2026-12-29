@@ -458,7 +458,7 @@ fn paused(out: &mut String) -> Done {
 
 fn waiting(out: &mut String, dir: &std::path::Path) {
     let numbers = guard::numbered(dir).unwrap_or_default();
-    for h in guard::pause::held(dir) {
+    for h in guard::pause::held(dir).iter().filter(|h| h.runs()) {
         let n = numbers.iter().rev().find(|(_, f)| h.is_about(f)).map_or(h.id.clone(), |a| a.0.to_string());
         *out += &format!("\nPaused until you answer: {}\n  rasd alerts continue {n}    lets it go on\n  rasd alerts end {n}    ends it\n", h.text);
     }
@@ -469,7 +469,7 @@ fn answer(out: &mut String, number: &str, go_on: bool) -> Done {
     let number = number.trim_start_matches('#');
     let all = guard::numbered(&dir)?;
     let finding = all.iter().find(|a| a.0.to_string() == number).map(|a| &a.1);
-    let held = guard::pause::held(&dir).into_iter().find(|h| h.id == number || finding.is_some_and(|f| h.is_about(f)));
+    let held = guard::pause::held(&dir).into_iter().find(|h| h.runs() && (h.id == number || finding.is_some_and(|f| h.is_about(f))));
     let held = held.ok_or("nothing is paused for this alert")?;
     guard::pause::answer(&dir, &held.id, go_on)?;
     *out += if go_on { "It goes on.\n" } else { "It was ended.\n" };
