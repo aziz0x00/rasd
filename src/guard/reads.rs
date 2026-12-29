@@ -315,7 +315,7 @@ impl Reads {
         if self.holds_nothing(o) {
             return;
         }
-        if secrets::is_editor_for(&o.names, &path) && is_itself(&path, &parents) {
+        if foreign.is_none() && secrets::is_editor_for(&o.names, &path) && is_itself(&path, &parents) {
             return;
         }
         let packaging = || is_packaging(&parents);
