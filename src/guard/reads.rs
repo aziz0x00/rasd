@@ -50,6 +50,19 @@ pub(super) fn chain(pid: i32, known: &[i32], recent: &Recent) -> Vec<i32> {
     all
 }
 
+// Anyone can have an editor run a script as plain Node. Only the editor itself, and what it
+// started that way, counts as the editor.
+fn is_itself(path: &str, parents: &[i32]) -> bool {
+    for pid in parents {
+        let same = programs::exe(*pid).is_some_and(|p| p.trim_end_matches(" (deleted)") == path);
+        let Some(env) = fs::read(format!("/proc/{pid}/environ")).ok().filter(|e| same && !e.is_empty()) else { return false };
+        if !env.split(|b| *b == 0).any(|v| v.starts_with(b"ELECTRON_RUN_AS_NODE=")) {
+            return true;
+        }
+    }
+    false
+}
+
 fn terminal(pid: i32) -> bool {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
     stat.rsplit_once(')').and_then(|s| s.1.split_whitespace().nth(4)).is_some_and(|tty| tty != "0")
@@ -302,6 +315,9 @@ impl Reads {
         if self.holds_nothing(o) {
             return;
         }
+        if secrets::is_editor_for(&o.names, &path) && is_itself(&path, &parents) {
+            return;
+        }
         let packaging = || is_packaging(&parents);
         if secrets::is_usual_for(&o.names, kind, &path) || kind == Kind::Hashes && packaging() {
             let Some(code) = foreign.filter(|_| kind != Kind::Agent) else { return };
@@ -498,6 +514,25 @@ mod tests {
             assert_eq!(reads("reads-strict", &home, program, &[file]).noted.len(), 1, "{program} {file}");
         }
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn an_editor_is_no_cover_for_a_script() {
+        let sleeps = |env: &[(&str, &str)]| std::process::Command::new("sleep").arg("60").envs(env.iter().copied()).spawn().unwrap();
+        let (mut itself, mut script) = (sleeps(&[]), sleeps(&[("ELECTRON_RUN_AS_NODE", "1")]));
+        let ids = [itself.id() as i32, script.id() as i32];
+        let path = programs::exe(ids[0]).unwrap();
+        while ids.iter().any(|p| programs::exe(*p).as_ref() != Some(&path)) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let me = std::process::id() as i32;
+        let is = |parents: &[i32]| is_itself(&path, parents);
+        let told = [is(&[ids[0], me]), is(&[ids[1], ids[0], me]), is(&[ids[1], me, ids[0]]), is(&[ids[1]]), is(&[i32::MAX, ids[0]]), is(&[])];
+        for child in [&mut itself, &mut script] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert_eq!(told, [true, true, false, false, false, false]);
     }
 
     #[test]

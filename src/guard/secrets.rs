@@ -42,6 +42,7 @@ const CONTAINERS: &[&str] = &[
     "docker", "docker-buildx", "docker-compose", "podman", "podman-remote", "podman-desktop", "buildah", "skopeo", "nerdctl", "crane",
     "cosign", "oras", "helm", "trivy", "syft", "grype",
 ];
+const EDITORS: &[&str] = &["code", "code-insiders", "codium", "codium-insiders", "cursor", "windsurf"];
 const POSTGRES: &[&str] = &[
     "psql", "pg_dump", "pg_dumpall", "pg_restore", "pg_isready", "pg_basebackup", "pg_receivewal", "pg_recvlogical", "pgbench", "createdb",
     "dropdb", "createuser", "dropuser", "clusterdb", "reindexdb", "vacuumdb", "pgcli",
@@ -210,6 +211,10 @@ pub fn is_usual_for(names: &[String; 4], kind: Kind, path: &str) -> bool {
     }
 }
 
+pub fn is_editor_for(names: &[String; 4], path: &str) -> bool {
+    kept(names).is_some_and(|(_, _, own)| *own == CONTAINERS) && is_packaged(path) && EDITORS.contains(&file_name(path))
+}
+
 pub fn reads_all(path: &str) -> bool {
     is_packaged(path) && ANY.contains(&file_name(path))
 }
@@ -299,6 +304,17 @@ mod tests {
 
     #[test]
     fn knows_who_reads_them() {
+        for (file, path, is) in [
+            (".docker/config.json", "/usr/share/code/code", true),
+            (".config/containers/auth.json", "/usr/share/codium/codium", true),
+            (".docker/config.json", "/home/a/VSCode/code", false),
+            (".docker/config.json", "/usr/share/code/bin/cat", false),
+            (".pgpass", "/usr/share/code/code", false),
+            (".aws/credentials", "/usr/share/code/code", false),
+            (".ssh/id_rsa", "/usr/share/code/code", false),
+        ] {
+            assert_eq!(is_editor_for(&names(&format!("/home/a/{file}")), path), is, "{path} {file}");
+        }
         assert!(is_usual(Kind::Ssh, "/usr/bin/ssh"));
         assert!(!is_usual(Kind::Ssh, "/home/a/bin/ssh"));
         assert!(!is_usual(Kind::Ssh, "/usr/bin/cat"));
