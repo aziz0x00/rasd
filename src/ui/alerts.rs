@@ -43,7 +43,9 @@ impl Alert {
 
     fn waits(&mut self, h: &guard::pause::Held) {
         (self.held, self.serious) = (Some(h.id.clone()), true);
-        self.reason = format!("{} is paused, waits for you", if self.who.is_empty() { &self.name } else { &self.who });
+        let itself = self.fact("Started by").and(self.fact("Program")).map(last);
+        let who = itself.as_ref().unwrap_or(if self.who.is_empty() { &self.name } else { &self.who });
+        self.reason = format!("{who} is paused, waits for you");
         self.facts.insert(0, ("Paused", format!("all {} of its processes. Press c to let it go on, or E to end it", h.all.len())));
     }
 
@@ -405,6 +407,7 @@ fn about_system(check: &str, text: &str, a: &mut Alert) -> Option<()> {
     match check {
         "Secrets" => {
             let advice = [". If you didn't expect that, stop it and change what it read", ". If that wasn't you searching your files, stop it"];
+            let story = text.ends_with(advice[0]);
             let text = advice.iter().find_map(|end| text.strip_suffix(end)).unwrap_or(text);
             let bait = text.strip_suffix(", a fake key").and_then(|t| Some((t.rfind(" read ")?, "read a fake key".to_string())));
             let read = || Kind::ALL.iter().filter_map(|k| Some((text.rfind(&format!(" read {} (", k.what()))?, format!("read {}", k.what())))).max();
@@ -417,7 +420,7 @@ fn about_system(check: &str, text: &str, a: &mut Alert) -> Option<()> {
                 None if who.ends_with(',') => [", started by ", ", which "].iter().fold(who, |w, middle| w.rsplit_once(middle).map_or(w, |w| w.0)).trim_end_matches(','),
                 None => who,
             };
-            let started = who[path.len()..].strip_suffix(',').and_then(|w| w.rsplit_once(", started by ")).map(|s| s.1);
+            let started = who[path.len()..].strip_suffix(',').and_then(|w| w.rsplit_once(", started by ")).map(|s| s.1).filter(|_| !story);
             set(a, started.map(String::from).unwrap_or_else(|| last(loaded.map_or(path, |l| l.1))), &reason, true);
             a.facts.push(("Program", path.into()));
             a.facts.extend(started.map(|s| ("Started by", s.to_string())));
@@ -891,6 +894,11 @@ mod tests {
         assert_eq!(a.fact("Origin"), Some("x was downloaded from a.b"));
         let a = of("Secrets", "/usr/bin/cat, started by npm, read SSH keys (.ssh/id_rsa)");
         assert_eq!((a.fact("Program"), a.fact("Started by"), &*a.who), (Some("/usr/bin/cat"), Some("npm"), "npm"));
+        let a = of("Secrets", "/home/a/x, started by npm, read SSH keys (.ssh/id_rsa) and talks to 9.9.9.9:443. If you didn't expect that, stop it and change what it read");
+        assert_ne!(a.who, "npm");
+        let mut a = of("Secrets", "/usr/bin/cat, started by npm, read SSH keys (.ssh/id_rsa)");
+        a.waits(&guard::pause::Held { id: "a".into(), ts: 5, check: "Secrets".into(), text: String::new(), all: Vec::new() });
+        assert_eq!(a.reason, "cat is paused, waits for you");
         let a = of("Secrets", "/usr/bin/ssh, into which /home/a/own.so was loaded, read SSH keys (.ssh/id_rsa)");
         assert_eq!((a.fact("Program"), a.fact("Loaded"), a.fact("Origin")), (Some("/usr/bin/ssh"), Some("/home/a/own.so"), None));
         assert_eq!(a.fact("Detail"), Some("into which /home/a/own.so was loaded, read SSH keys (.ssh/id_rsa)"));

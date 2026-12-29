@@ -50,6 +50,11 @@ pub(super) fn chain(pid: i32, known: &[i32], recent: &Recent) -> Vec<i32> {
     all
 }
 
+// The Alerts page blames what comes after these words, so a file can't be allowed to bring them.
+fn unmistakable(path: &str) -> String {
+    path.replace(", started by ", ",started by ")
+}
+
 fn terminal(pid: i32) -> bool {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
     stat.rsplit_once(')').and_then(|s| s.1.split_whitespace().nth(4)).is_some_and(|tty| tty != "0")
@@ -263,7 +268,7 @@ impl Reads {
         let Some(path) = opener(o, recent) else {
             return;
         };
-        let path = path.trim_end_matches(" (deleted)").to_string();
+        let path = unmistakable(path.trim_end_matches(" (deleted)"));
         let foreign = self.foreign(o, kind);
         if (secrets::is_own(&path) || g.allowed(&path)) && foreign.is_none() {
             return;
@@ -416,4 +421,15 @@ fn tell(g: &mut Guard, root: i32, tale: Option<Tale>) {
         }),
         false => g.note(CHECK, &key, tale.text),
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_name_blames_nobody_else() {
+        assert_eq!(unmistakable("/home/a/x, started by npm,"), "/home/a/x,started by npm,");
+        assert_eq!(unmistakable("/home/a/x, y"), "/home/a/x, y");
+    }
 }
