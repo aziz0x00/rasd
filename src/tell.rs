@@ -20,6 +20,7 @@ const APART: f64 = 60.0;
 const WAIT: i64 = 180;
 const PER_DAY: usize = 24;
 const LONGEST: f64 = 900.0;
+const QUICK: f64 = 120.0;
 const ROUNDS: u8 = 6;
 const INCIDENT: f64 = 600.0;
 const OPEN: f64 = 1800.0;
@@ -191,8 +192,9 @@ impl Teller {
         let holds = self.choice.holds_alerts() && self.runs.len() < PER_DAY;
         self.call_overdue(holds);
         notice::holding(holds);
-        if let Some(Run { child, began, .. }) = &mut self.child {
-            if now - *began > LONGEST {
+        if let Some(Run { child, began, mode, round, .. }) = &mut self.child {
+            let first = *mode == Mode::Answers && *round == 0;
+            if now - *began > if first { QUICK } else { LONGEST } {
                 unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             }
             match child.try_wait() {
@@ -993,13 +995,19 @@ mod tests {
         }
 
         fn begins(&mut self, grade: Grade, doers: &[(i32, u64)], looks: &str, acts: &str) -> f64 {
+            let [looks, acts] = [looks, acts].map(|said| said.split('|').map(|l| format!("echo '{l}'\n")).collect::<String>());
+            let at = self.begins_with(grade, doers, &looks, &acts);
+            wait(&mut self.t);
+            at
+        }
+
+        fn begins_with(&mut self, grade: Grade, doers: &[(i32, u64)], looks: &str, acts: &str) -> f64 {
             self.n += 1;
             for name in ["args", "input", "runs"] {
                 let _ = fs::remove_file(self.dir.join(name));
             }
-            for (name, said) in [("looks", looks), ("acts", acts)] {
-                let lines: String = said.split('|').map(|l| format!("echo '{}'\n", l.replace('N', &self.n.to_string()))).collect();
-                fs::write(self.dir.join(name), lines).unwrap();
+            for (name, script) in [("looks", looks), ("acts", acts)] {
+                fs::write(self.dir.join(name), script.replace('N', &self.n.to_string())).unwrap();
             }
             let f = Finding { ts: time::now(), check: "Secrets".into(), text: format!("alert {}", self.n) };
             notice::grade(&self.dir, &f, grade, pause::Doers { all: doers.to_vec(), more: 0 });
@@ -1007,7 +1015,6 @@ mod tests {
             let at = 1000.0 * self.n as f64;
             self.t.look(at);
             self.t.look(at + SETTLE);
-            wait(&mut self.t);
             at + SETTLE
         }
 
@@ -1147,6 +1154,16 @@ mod tests {
         if !pause::agent_may(&a.dir, "Secrets", &[doer]) {
             return;
         }
+        let at = a.begins_with(Grade::Urgent, &[doer], "sleep 60", "echo 'Alert N: handled'");
+        a.t.look(at + QUICK - 1.0);
+        assert!((0..500).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            a.read("runs").lines().count() == 1
+        }));
+        a.t.look(at + QUICK + 1.0);
+        wait(&mut a.t);
+        assert_eq!((a.ends(at + QUICK + 1.0).verdict, a.read("runs").lines().count()), (Some(Verdict::Handled), 2), "one that hangs doesn't keep the tools away");
+
         let l = a.goes(Grade::Urgent, &[doer], "ASK alerts|STEP pause N", "Alert N: false alarm");
         assert!(a.stopped() && a.read("input").contains("Claude Code had Rasd pause this program"), "it is told what came of it");
         assert_eq!(a.read("runs").lines().count(), 2, "tools come right after it, and no questions before");
