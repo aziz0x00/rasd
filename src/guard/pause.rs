@@ -32,6 +32,22 @@ pub struct Doers {
 }
 
 impl Doers {
+    pub fn write(&self) -> String {
+        let all: Vec<String> = self.all.iter().map(|(pid, start)| format!("{pid}:{start}")).collect();
+        format!("{} {}", self.more, all.join(" "))
+    }
+
+    pub fn parse(text: &str) -> Self {
+        let mut parts = text.split(' ');
+        let more = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        let who = |p: &str| p.split_once(':').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+        Doers { all: parts.filter_map(who).take(KNOWN).collect(), more }
+    }
+
+    pub fn runs(&self) -> bool {
+        !there(&self.all).is_empty()
+    }
+
     fn of(these: &[i32]) -> Self {
         let mut all: Vec<(i32, u64)> = these.iter().filter_map(|p| Some((*p, programs::started(*p)?))).collect();
         if all.len() > KNOWN {
@@ -198,7 +214,15 @@ pub fn agent_may(dir: &Path, check: &str, whom: &[(i32, u64)]) -> bool {
     outside(&held(dir), whom).into_iter().any(|p| left_to_run(dir, check, p).is_none())
 }
 
-pub fn by_agent(dir: &Path, f: &Finding, whom: &Doers, agent: &str) -> Result<String, String> {
+struct Part {
+    still: Option<String>,
+    why: Option<&'static str>,
+    n: usize,
+    of: usize,
+}
+
+fn hold_each(dir: &Path, f: &Finding, whom: &Doers, by: &str) -> (Result<Held, String>, Part) {
+    let most = if by.is_empty() { KNOWN } else { MOST };
     let mut left = outside(&held(dir), &whom.all);
     highest_first(&mut left);
     let (mut take, mut covered, mut why) = (Vec::new(), HashSet::new(), None);
@@ -206,7 +230,11 @@ pub fn by_agent(dir: &Path, f: &Finding, whom: &Doers, agent: &str) -> Result<St
         if covered.contains(&who.0) {
             continue;
         }
-        let refused = if take.len() < MOST { left_to_run(dir, &f.check, *who) } else { Some("Rasd pauses at most 32 at once") };
+        let refused = match by.is_empty() {
+            _ if take.len() >= most => Some("Rasd pauses at most 32 at once"),
+            true => refusal(&family(&[who.0])),
+            false => left_to_run(dir, &f.check, *who),
+        };
         if refused.is_none() {
             covered.extend(family(&[who.0]));
             take.push(*who);
@@ -214,37 +242,47 @@ pub fn by_agent(dir: &Path, f: &Finding, whom: &Doers, agent: &str) -> Result<St
         why = refused.or(why);
     }
     let done = match why {
-        _ if !take.is_empty() => hold_for(dir, f, take, Some((agent, whom))),
+        _ if !take.is_empty() => hold_for(dir, f, take, Some((by, whom))),
         Some(why) => Err(why.into()),
         None if there(&whom.all).is_empty() => Err("Too late to pause".into()),
         None => Err("It was paused already".into()),
     };
     let held = held(dir);
     let still = done.as_ref().ok().and_then(|h| h.still_running(&held));
-    let what = done.as_ref().map_or_else(String::clone, |h| format!("Paused {}", count(h.all.len()))) + &still.as_ref().map_or_else(String::new, |s| format!(". {s}"));
-    let _ = log::add_pause(dir, &Finding { ts: time::now(), check: f.check.clone(), text: format!("{what}. {agent} asked for it: {}", f.text) });
     let rest = outside(&held, &whom.all);
     let paused: Vec<(i32, u64)> = there(&whom.all).into_iter().filter(|p| !rest.contains(p)).collect();
     let above = above(&paused);
     let n = paused.iter().filter(|p| above(p) == 0).count();
-    done.map(|_| match still {
-        Some(still) => {
-            let why = why.map_or_else(String::new, |w| format!(" {w}."));
-            format!("{agent} had Rasd pause only a part, until you answer: {n} of {} programs. {still}.{why}", n + rest.len() + whom.more)
-        }
-        None if n > 1 => format!("{agent} had Rasd pause {n} programs and all that they started, until you answer."),
+    (done, Part { still, why, n, of: n + rest.len() + whom.more })
+}
+
+impl Part {
+    fn rest(&self) -> Option<String> {
+        let why = self.why.map_or_else(String::new, |w| format!(" {w}."));
+        self.still.as_ref().map(|still| format!("{} of {} programs. {still}.{why}", self.n, self.of))
+    }
+
+    fn noted(&self) -> String {
+        self.still.as_ref().map_or_else(String::new, |s| format!(". {s}"))
+    }
+}
+
+pub fn by_agent(dir: &Path, f: &Finding, whom: &Doers, agent: &str) -> Result<String, String> {
+    let (done, part) = hold_each(dir, f, whom, agent);
+    let what = done.as_ref().map_or_else(String::clone, |h| format!("Paused {}", count(h.all.len()))) + &part.noted();
+    let _ = log::add_pause(dir, &Finding { ts: time::now(), check: f.check.clone(), text: format!("{what}. {agent} asked for it: {}", f.text) });
+    done.map(|_| match part.rest() {
+        Some(rest) => format!("{agent} had Rasd pause only a part, until you answer: {rest}"),
+        None if part.n > 1 => format!("{agent} had Rasd pause {} programs and all that they started, until you answer.", part.n),
         None => format!("{agent} had Rasd pause this program and all that it started, until you answer."),
     })
 }
 
-pub fn by_hand(dir: &Path, f: &Finding, cause: &Cause) -> Result<Held, String> {
-    if !cause.runs() {
-        return Err("Too late to pause".into());
-    }
-    let held = hold_for(dir, f, vec![(cause.pid, cause.start)], None)?;
-    let text = format!("You paused {}: {}", count(held.all.len()), f.text);
+pub fn by_hand(dir: &Path, f: &Finding, cause: &Cause) -> Result<String, String> {
+    let (done, part) = hold_each(dir, f, &cause.doers(), "");
+    let text = format!("You paused {}{}: {}", count(done?.all.len()), part.noted(), f.text);
     let _ = log::add_pause(dir, &Finding { ts: time::now(), check: f.check.clone(), text });
-    Ok(held)
+    Ok(part.rest().map_or_else(|| "Paused until you answer".into(), |rest| format!("Only a part is paused: {rest}")))
 }
 
 fn hold_for(dir: &Path, f: &Finding, all: Vec<(i32, u64)>, asked: Option<(&str, &Doers)>) -> Result<Held, String> {
@@ -708,6 +746,14 @@ mod tests {
         assert_eq!(by_agent(dir, &f, &these(&[gone, d]), "Codex").unwrap(), "Codex had Rasd pause this program and all that it started, until you answer.");
         assert!(stopped(d) && !is_stopped(c.0));
         answer(dir, &held(dir)[0].id, false).unwrap();
+
+        let first = super::super::cause_of(a.0).unwrap();
+        let of = |more| Cause { with: Doers { more, ..these(&[a, b]) }, ..first.clone() };
+        assert_eq!(by_hand(dir, &f, &of(0)).unwrap(), "Paused until you answer", "you may pause again what you let go on");
+        assert!(stopped(a) && stopped(b) && held(dir)[0].by.is_empty());
+        answer(dir, &held(dir)[0].id, true).unwrap();
+        assert_eq!(by_hand(dir, &f, &of(3)).unwrap(), "Only a part is paused: 2 of 5 programs. 3 more may still run.");
+        answer(dir, &held(dir)[0].id, true).unwrap();
 
         assert!(agent_may(dir, "x", &[a, c]), "one that is left to run doesn't cover the rest");
         let text = by_agent(dir, &f, &these(&[a, c]), "Codex").unwrap();

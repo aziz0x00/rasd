@@ -158,7 +158,8 @@ impl Guard {
     }
 
     fn keep_cause(&mut self, f: &Finding) {
-        let Some(cause) = self.suspect.as_ref().and_then(Cause::read) else { return };
+        let Some(mut cause) = self.suspect.as_ref().and_then(Cause::read) else { return };
+        cause.with = self.doers.clone();
         if let Err(e) = self.log.add_cause(f, &cause) {
             say(&format!("can't write down what caused a finding: {e}"));
         }

@@ -1,4 +1,5 @@
 use super::log::plain;
+use super::pause::Doers;
 use super::identity::{self, Id};
 use super::starts::Start;
 use crate::app::{self, Info};
@@ -63,6 +64,7 @@ pub struct Cause {
     pub started: i64,
     pub ended: Option<i64>,
     pub parents: Vec<Parent>,
+    pub with: Doers,
 }
 
 pub fn boot() -> &'static str {
@@ -132,11 +134,20 @@ impl Cause {
             started,
             ended: (!running && now - started <= JUST).then_some(now),
             parents,
+            with: Doers::default(),
         })
     }
 
     pub fn runs(&self) -> bool {
         self.boot == boot() && made(self.pid) == Some(self.start)
+    }
+
+    pub fn doers(&self) -> Doers {
+        match self.with.all.is_empty() {
+            _ if self.boot != boot() => Doers::default(),
+            true => Doers { all: vec![(self.pid, self.start)], more: 0 },
+            false => self.with.clone(),
+        }
     }
 
     fn write(&self) -> String {
@@ -174,11 +185,16 @@ impl Cause {
             started: started.parse().ok()?,
             ended: ended.parse().ok(),
             parents: parents.as_chunks().0.iter().filter_map(parent).collect(),
+            with: Doers::default(),
         })
     }
 
     pub fn line(&self, finding: &str) -> String {
-        format!("cause\t{finding}\t{}\n", self.write())
+        let with = match self.with.all.len() {
+            0 | 1 => String::new(),
+            _ => format!("with\t{finding}\t{}\n", self.with.write()),
+        };
+        format!("cause\t{finding}\t{}\n{with}", self.write())
     }
 
     pub fn end_line(&self, ts: i64) -> String {
@@ -189,6 +205,7 @@ impl Cause {
 pub fn causes(dir: &Path) -> HashMap<String, Cause> {
     let mut all = HashMap::new();
     let mut ends = HashMap::new();
+    let mut with = HashMap::new();
     for name in ["causes.old", FILE] {
         let text = fs::read(dir.join("guard").join(name)).unwrap_or_default();
         for line in String::from_utf8_lossy(&text).lines() {
@@ -197,9 +214,16 @@ pub fn causes(dir: &Path) -> HashMap<String, Cause> {
                 if let Some(cause) = Cause::parse(&line[at + 1..]) {
                     all.insert(line[..at].to_string(), cause);
                 }
+            } else if let Some((finding, doers)) = line.strip_prefix("with\t").and_then(|l| l.rsplit_once('\t')) {
+                with.insert(finding.to_string(), Doers::parse(doers));
             } else if let Some((process, ts)) = line.strip_prefix("end\t").and_then(|l| l.rsplit_once('\t')) {
                 ends.insert(process.to_string(), ts.parse().ok());
             }
+        }
+    }
+    for (finding, doers) in with {
+        if let Some(c) = all.get_mut(&finding) {
+            c.with = doers;
         }
     }
     for c in all.values_mut().filter(|c: &&mut Cause| c.ended.is_none()) {
@@ -236,7 +260,17 @@ mod tests {
         assert_eq!((names[0], names[1].0), ((i32::MAX, "zsh"), me));
         let old = Cause::read(&Suspect { start: Some(1), ..gone }).unwrap();
         assert_eq!((old.ended, old.runs()), (None, false));
-        assert_eq!(Cause::parse(&left.write()), Some(left));
+        assert_eq!(Cause::parse(&left.write()), Some(left.clone()));
+
+        let dir = std::env::temp_dir().join(format!("rasd-causes-{}", std::process::id()));
+        fs::create_dir_all(dir.join("guard")).unwrap();
+        let several = Cause { with: Doers { all: vec![(left.pid, left.start), (8, 9)], more: 2 }, ..left.clone() };
+        fs::write(dir.join("guard").join(FILE), left.line("1\tx\ta") + &several.line("2\tx\tb") + "with\t3\tx\tc\t0 5:5\n").unwrap();
+        let all = causes(&dir);
+        assert_eq!((all.len(), &all["1\tx\ta"], &all["2\tx\tb"]), (2, &left, &several));
+        assert_eq!((left.doers().all, several.doers().more), (vec![(left.pid, left.start)], 2));
+        assert_eq!(Cause { boot: "before".into(), ..several }.doers(), Doers::default(), "numbers of an earlier start of the computer mean nothing");
+        fs::remove_dir_all(dir).unwrap();
 
         let other = Suspect { start: Some(1), ..Suspect::of(me) };
         assert!(!Cause::read(&other).unwrap().runs());

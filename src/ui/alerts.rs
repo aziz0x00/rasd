@@ -217,17 +217,20 @@ impl Alerts {
         decide::steps(Can {
             held: a.held.is_some(),
             grave: a.serious,
-            runs: a.cause.as_ref().is_some_and(|c| c.uid == Some(user) && c.runs()),
+            runs: a.cause.as_ref().is_some_and(|c| c.uid == Some(user) && c.doers().runs()),
             agent: watched && !self.agent.is_empty() && a.fact("Number").is_some(),
             cleared: a.cleared,
         })
     }
 
     pub fn told(&self, i: usize, step: Step) -> String {
-        let cause = self.all.get(i).and_then(|a| a.cause.as_ref()).map_or("it".into(), |c| format!("{} {}", c.name, c.pid));
+        let cause = self.all.get(i).and_then(|a| a.cause.as_ref());
+        let others = cause.map_or(0, |c| (c.with.all.len() + c.with.more).saturating_sub(1));
+        let cause = cause.map_or("it".into(), |c| format!("{} {}", c.name, c.pid));
         match step {
             Step::End => "end it and all it started".into(),
             Step::GoOn => "let it go on".into(),
+            Step::Pause if others > 0 => format!("pause {cause}, {} and all they started", if others == 1 { "one more program".into() } else { format!("{others} more programs") }),
             Step::Pause => format!("pause {cause} and all it started"),
             Step::Agent => format!("pass it to {}", self.agent),
             Step::Clear => "clear it".into(),
@@ -247,8 +250,7 @@ impl Alerts {
             Step::Pause => {
                 let (check, text) = a.key().split_once('\t').and_then(|k| k.1.split_once('\t')).ok_or_else(gone)?;
                 let f = Finding { ts: a.ts, check: check.into(), text: text.into() };
-                guard::pause::by_hand(dir, &f, a.cause.as_ref().ok_or_else(gone)?)?;
-                Ok("Paused until you answer".into())
+                guard::pause::by_hand(dir, &f, a.cause.as_ref().ok_or_else(gone)?)
             }
             Step::Agent => {
                 let number = a.fact("Number").and_then(|n| n.parse().ok()).ok_or_else(gone)?;
@@ -860,6 +862,24 @@ mod tests {
         alerts.take(&dir, a, Step::Clear).unwrap();
         let (a, _, _) = look(&mut alerts);
         assert!(alerts.all[a].cleared && alerts.steps(a, false) != [Step::Clear]);
+
+        let mut both = [(); 2].map(|_| std::process::Command::new("sleep").arg("60").spawn().unwrap());
+        let [one, two] = [0, 1].map(|i: usize| guard::cause_of(both[i].id() as i32).unwrap());
+        let with = guard::pause::Doers { all: vec![(one.pid, one.start), (two.pid, two.start)], more: 0 };
+        fs::write(dir.join("guard/causes"), guard::Cause { with, ..one.clone() }.line(&new)).unwrap();
+        let (_, b, _) = look(&mut alerts);
+        assert_eq!(alerts.told(b, Step::Pause), format!("pause sleep {}, one more program and all they started", one.pid));
+        both[0].kill().unwrap();
+        both[0].wait().unwrap();
+        let (_, b, _) = look(&mut alerts);
+        assert!(alerts.steps(b, false).contains(&Step::Pause), "the other one still runs");
+        let paused = alerts.take(&dir, b, Step::Pause);
+        if !paused.as_ref().is_err_and(|e| e.contains("system service")) {
+            assert_eq!(paused.unwrap(), "Paused until you answer");
+            assert_eq!(guard::pause::held(&dir)[0].all, [(two.pid, two.start)]);
+        }
+        both[1].kill().unwrap();
+        both[1].wait().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
