@@ -943,7 +943,7 @@ impl Screen {
         let inner = w - 6;
         let name = self.offers.get(n).map_or("", |o| &o.name);
         let question = wrap(setup::ACT, inner);
-        let note = wrap("It never ends a program or deletes a file, and only you can undo what it did. Without this it only says what it would have done.", inner);
+        let note = wrap("Rasd first copies your startup and shell files, and most files that the alert names. You can undo changes to those, but to nothing else. Without this it has no tools, and only tells you what to do.", inner);
         let h = (question.len() + note.len()) as i32 + 8;
         let (x, y) = ((c.w - w) / 2, ((c.h - h) / 2).max(0));
         for row in y..(y + h).min(c.h) {
