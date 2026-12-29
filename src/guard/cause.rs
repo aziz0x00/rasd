@@ -33,6 +33,11 @@ impl Suspect {
         Suspect { pid, ..Default::default() }
     }
 
+    pub fn runs_as(&self) -> Option<(i32, u64)> {
+        let start = super::programs::started(self.pid)?;
+        self.start.is_none_or(|s| s.abs_diff(start) <= 1).then_some((self.pid, start))
+    }
+
     pub fn noted(s: &Start, path: Option<String>) -> Self {
         let start = Some(s.start / (1_000_000_000 / ticks_per_second().max(1)));
         Suspect { pid: s.pid, start, uid: Some(s.uid), path, file: Some(s.file), parent: Some((s.parent, s.parent_name.clone())), args: s.args.clone(), ..Default::default() }

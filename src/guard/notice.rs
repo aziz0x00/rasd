@@ -76,17 +76,19 @@ pub enum Grade {
     Urgent,
 }
 
-static GRADES: Mutex<VecDeque<(PathBuf, String, Grade)>> = Mutex::new(VecDeque::new());
+pub type Doer = Option<(i32, u64)>;
 
-fn grades() -> MutexGuard<'static, VecDeque<(PathBuf, String, Grade)>> {
+static GRADES: Mutex<VecDeque<(PathBuf, String, Grade, Doer)>> = Mutex::new(VecDeque::new());
+
+fn grades() -> MutexGuard<'static, VecDeque<(PathBuf, String, Grade, Doer)>> {
     GRADES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub fn grade(dir: &Path, f: &Finding, grade: Grade) {
+pub fn grade(dir: &Path, f: &Finding, grade: Grade, doer: Doer) {
     if grade == Grade::Plain {
         return;
     }
-    let entry = (dir.into(), key(f), grade);
+    let entry = (dir.into(), key(f), grade, doer);
     let mut all = grades();
     if all.len() >= KEPT {
         all.pop_front();
@@ -94,11 +96,11 @@ pub fn grade(dir: &Path, f: &Finding, grade: Grade) {
     all.push_back(entry);
 }
 
-pub fn take_grade(dir: &Path, f: &Finding) -> Grade {
+pub fn take_grade(dir: &Path, f: &Finding) -> (Grade, Doer) {
     let key = key(f);
     let mut all = grades();
     let at = all.iter().position(|g| g.0 == dir && g.1 == key);
-    at.and_then(|i| all.remove(i)).map_or(Grade::Plain, |g| g.2)
+    at.and_then(|i| all.remove(i)).map_or((Grade::Plain, None), |g| (g.2, g.3))
 }
 
 pub fn owe(dir: &Path, f: &Finding) -> io::Result<()> {

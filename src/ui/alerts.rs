@@ -44,7 +44,7 @@ impl Alert {
     fn waits(&mut self, h: &guard::pause::Held) {
         (self.held, self.serious) = (Some(h.id.clone()), true);
         self.reason = "paused, waits for you".into();
-        self.facts.insert(0, ("Paused", format!("all {} of its processes", h.all.len())));
+        self.facts.insert(0, ("Paused", format!("all {} of its processes{}", h.all.len(), h.asked())));
     }
 
     pub fn key(&self) -> &str {
@@ -774,10 +774,11 @@ mod tests {
         fs::create_dir_all(guard.join("held")).unwrap();
         let text = "/home/a/x.py deleted 150 of your files within a minute";
         fs::write(guard.join("findings"), format!("5\tLost files\t{text}\t1\n9\tDisks\tsda gave no answer for 12 s\t2\n")).unwrap();
-        fs::write(guard.join("held/a"), format!("{}\n5\nLost files\n{text}\n99999999 1\n", guard::boot())).unwrap();
+        fs::write(guard.join("held/a"), format!("{}\n5\nLost files\n{text}\n99999999 1\nby Claude Code\n", guard::boot())).unwrap();
         let mut alerts = Alerts::default();
         alerts.refresh(&dir, 10);
         assert_eq!((alerts.all[0].name.as_str(), alerts.all[0].held.as_deref()), ("x.py", Some("a")));
+        assert_eq!(alerts.all[0].fact("Paused"), Some("all 1 of its processes, as Claude Code asked"));
         alerts.clear(&dir, 0).unwrap();
         assert!(!alerts.all[0].cleared && alerts.all[1].held.is_none());
         assert_eq!(alerts.steps(0, false), [Step::End, Step::GoOn]);

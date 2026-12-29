@@ -43,6 +43,7 @@ Usage: rasd [command]
   agent                  Which AI agent looks at new alerts
   agent <name> [session] Choose it, such as: rasd agent claude. off stops it
   agent run <program>    Pass alerts to a program of your own instead
+  agent may-pause yes    Let it have Rasd pause the program behind a grave alert. no stops that
   talk <number>          Open the session in which the agent looked at this alert
   sources                Where other people's code comes from, and what is seen of it
   status                 What is recorded, and how much space it takes
@@ -85,6 +86,8 @@ fn main() {
         ["agent"] => agents(&mut out),
         ["agent", "off"] => choose(Choice::Nothing, None),
         ["agent", "run", program, args @ ..] => own_program(program, args),
+        ["agent", "may-pause", answer @ ("yes" | "no")] => may_pause(*answer == "yes"),
+        ["agent", "may-pause", ..] => Err("write rasd agent may-pause yes, or no".into()),
         ["agent", name] => agent_for(name, None),
         ["agent", name, session] => agent_for(name, Some(session)),
         ["alerts", numbers @ ..] => details(&mut out, numbers),
@@ -460,7 +463,7 @@ fn waiting(out: &mut String, dir: &std::path::Path) {
     let numbers = guard::numbered(dir).unwrap_or_default();
     for h in guard::pause::held(dir) {
         let n = numbers.iter().rev().find(|(_, f)| h.is_about(f)).map_or(h.id.clone(), |a| a.0.to_string());
-        *out += &format!("\nPaused until you answer: {}\n  rasd alerts continue {n}    lets it go on\n  rasd alerts end {n}    ends it\n", h.text);
+        *out += &format!("\nPaused until you answer{}: {}\n  rasd alerts continue {n}    lets it go on\n  rasd alerts end {n}    ends it\n", h.asked(), h.text);
     }
 }
 
@@ -482,6 +485,9 @@ fn agents(out: &mut String) -> Done {
         Choice::Nothing => "Nothing looks at new alerts yet.\n".to_string(),
         choice => format!("New alerts are passed to {}.\n", choice.text()),
     };
+    if agent::may_pause() {
+        *out += &format!("{}\n", setup::PAUSE);
+    }
     let found = agent::found(&home);
     if found.is_empty() {
         *out += "No agent that Rasd knows is installed here.\n";
@@ -494,6 +500,7 @@ fn agents(out: &mut String) -> Done {
     *out += "\n  rasd agent <name>             choose one, which starts a new session for each alert\n  \
              rasd agent <name> <session>   add to a session of it instead\n  \
              rasd agent run <program>      a program of your own: it gets the numbers of the alerts\n  \
+             rasd agent may-pause yes      let it have Rasd pause the program behind a grave alert. no stops that\n  \
              rasd agent off                pass nothing on\n";
     Ok(())
 }
@@ -515,6 +522,20 @@ fn agent_for(name: &str, session: Option<&str>) -> Done {
         false => (!matches!(Choice::current(), Choice::Agent { agent, .. } if agent.id == a.id)).then_some(false),
     };
     choose(Choice::Agent { agent: a, program, session }, act)
+}
+
+fn may_pause(yes: bool) -> Done {
+    let choice = Choice::current();
+    if !choice.holds_alerts() {
+        return Err("choose an agent first, such as: rasd agent claude".into());
+    }
+    if yes {
+        println!("{}", setup::PAUSE);
+    }
+    println!("This is kept in {}, which only root can write.", agent::SETTINGS);
+    setup::let_pause(&choice, yes)?;
+    println!("{}", if yes { "It may do that from now on." } else { "It can't do that any more." });
+    Ok(())
 }
 
 fn own_program(program: &str, args: &[&str]) -> Done {

@@ -213,11 +213,12 @@ impl Guard {
         {
             say(&format!("can't write down what made a finding: {e}"));
         }
-        notice::grade(&dir, &finding, match () {
+        let grade = match () {
             _ if self.urgent => notice::Grade::Urgent,
             _ if strong => notice::Grade::Strong,
             _ => notice::Grade::Plain,
-        });
+        };
+        notice::grade(&dir, &finding, grade, self.suspect.as_ref().and_then(Suspect::runs_as));
         let room = self.log.add(&finding).unwrap_or_else(|e| {
             say(&format!("can't write a finding down: {e}"));
             true
