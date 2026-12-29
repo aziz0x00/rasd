@@ -1,4 +1,4 @@
-use crate::guard::{self, Finding};
+use crate::guard::{self, Finding, secrets};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -17,12 +17,12 @@ const MORE_BYTES: u64 = 8192;
 const MORE_LINES: usize = 150;
 const ENTRIES: usize = 80;
 const SHELL_FILES: [&str; 8] = [".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zprofile", ".zshenv", "config.fish"];
-const CLOSED: [&str; 9] =
-    [".ssh", ".gnupg", ".aws", ".kube", ".docker", ".password-store", "gcloud", "keyrings", ".mozilla"];
+const CLOSED: [&str; 11] =
+    [".ssh", ".gnupg", ".aws", ".kube", ".docker", ".password-store", "gcloud", "keyrings", "kwalletd", ".mozilla", ".thunderbird"];
 const NAMES: [&str; 8] = ["history", "secret", "token", "password", "passwd", "credential", "shadow", ".env"];
-const WORDS: [&str; 18] = [
+const WORDS: [&str; 20] = [
     "password", "passwd", "secret", "token", "api_key", "apikey", "api-key", "authorization", "bearer", "credential",
-    "cookie", "pass=", "pwd=", "_pass", "psk", "privatekey", "private_key", "access_key",
+    "cookie", "pass=", "pass =", "\"auth\"", "pwd=", "_pass", "psk", "privatekey", "private_key", "access_key",
 ];
 
 pub fn in_time<T: Send + 'static>(seconds: u64, read: impl FnOnce() -> T + Send + 'static) -> Option<T> {
@@ -54,7 +54,7 @@ pub fn read(path: &Path) -> String {
 
 pub fn folder(path: &Path) -> String {
     let real = fs::canonicalize(path).unwrap_or_else(|_| path.into());
-    if closed(&real) || real.starts_with("/proc") {
+    if holds_keys(&real) || real.starts_with("/proc") {
         return "  Rasd doesn't list this folder, as it may hold secrets.\n".into();
     }
     let Ok(entries) = fs::read_dir(&real) else { return "  Not there, not a folder, or out of reach.\n".into() };
@@ -101,8 +101,12 @@ pub(crate) fn closed(path: &Path) -> bool {
     inside || NAMES.iter().any(|w| name.contains(w)) || [".pem", ".key"].iter().any(|e| name.ends_with(e))
 }
 
+fn holds_keys(path: &Path) -> bool {
+    closed(path) || secrets::of(path).is_some()
+}
+
 fn start(path: &Path, size: u64, lines: usize) -> Option<String> {
-    if closed(path) {
+    if holds_keys(path) {
         return None;
     }
     let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path).ok()?;
@@ -170,10 +174,23 @@ mod tests {
         for name in [".ssh/config", "bash_history", "link"] {
             assert!(!read(&dir.join(name)).contains("private"), "{name}");
         }
+        for name in [
+            ".docker/config.json", ".config/containers/auth.json", ".config/git/credentials", ".config/rclone/rclone.conf", ".pgpass", ".my.cnf",
+            ".local/share/kwalletd/kdewallet.kwl", ".thunderbird/x.default/logins.json", ".codex/auth.json", ".netrc",
+        ] {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "made-up\n").unwrap();
+            assert!(!read(&path).contains("made-up"), "{name}");
+        }
+        for name in [".thunderbird", ".thunderbird/x.default", ".local/share/kwalletd"] {
+            assert!(folder(&dir.join(name)).contains("doesn't list"), "{name}");
+        }
+        assert!(folder(&dir.join(".config/containers")).contains("auth.json"));
         assert!(read(&dir.join("gone")).contains("not there"));
         let kept = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         assert!(!read(&kept).contains("It begins"));
-        for line in ["DB_PASS=hunter2", "Environment=MYSQL_PWD=x", "key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYzEXAMPLEKEY"] {
+        for line in ["DB_PASS=hunter2", "Environment=MYSQL_PWD=x", "key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYzEXAMPLEKEY", "\"auth\": \"YTpi\"", "pass = made-up"] {
             assert!(secret(line), "{line}");
         }
         assert!(!secret("exec /usr/lib/x86_64-linux-gnu/Thing2/bin --once"));

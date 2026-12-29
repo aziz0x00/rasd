@@ -1,6 +1,7 @@
 use super::{Level, Weak, quote};
 use crate::guard::code;
 use crate::guard::programs::matches;
+use crate::guard::secrets;
 use crate::guard::shell;
 use crate::ways::firewall::{self, Firewall};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -41,10 +42,7 @@ const ROOTS_OWN: &[&str] = &[
 
 const UNITS: &[&str] = &["etc/systemd/system", "run/systemd/system", "usr/local/lib/systemd/system", "usr/lib/systemd/system", "lib/systemd/system"];
 
-const KEYS: &[&str] = &[
-    ".ssh/*", ".gnupg/private-keys-v1.d/*", ".aws/credentials", ".netrc", ".git-credentials", ".config/git/credentials", ".kube/config",
-    ".docker/config.json", ".config/gh/hosts.yml", ".pgpass", ".my.cnf", ".npmrc", ".pypirc", ".cargo/credentials.toml", ".config/rclone/rclone.conf",
-];
+const KEY_FOLDERS: &[&str] = &[".ssh/*", ".gnupg/private-keys-v1.d/*"];
 
 pub(crate) const TRUSTED: &[&str] = &["sudo", "sudoedit", "su", "doas", "pkexec", "passwd", "ssh", "ssh-add", "ssh-agent", "gpg", "gpg-agent", "login", "polkit", "cryptsetup"];
 
@@ -481,7 +479,7 @@ fn is_private_key(path: &Path) -> bool {
 
 fn keys(s: &System, out: &mut Vec<Weak>) {
     let people = People::read(s);
-    for pattern in KEYS {
+    for pattern in KEY_FOLDERS.iter().copied().chain(secrets::AT_HOME.iter().map(|k| k.0)) {
         for path in expand(&s.home, pattern) {
             if !others_can_read(s, &people, &path) || pattern.starts_with(".ssh") && !is_private_key(&path) {
                 continue;
@@ -793,6 +791,17 @@ mod tests {
         rights(&key, 0o600);
         assert!(f.found(keys).is_empty());
         assert_eq!(f.found(impostors), [format!("impostor {}", f.0.home.join(".local/bin/sudo").display())]);
+        for name in [".config/containers/auth.json", ".pgpass", ".claude/.credentials.json", ".local/share/kwalletd/kdewallet.kwl", ".thunderbird/x.default/key4.db"] {
+            let path = f.0.home.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "").unwrap();
+            for folder in path.ancestors().skip(1).take_while(|d| *d != f.0.home) {
+                rights(folder, 0o755);
+            }
+            rights(&path, 0o644);
+            assert_eq!(f.found(keys), [format!("readable {}", path.display())]);
+            rights(&path, 0o600);
+        }
     }
 
     #[test]

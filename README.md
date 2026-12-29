@@ -103,7 +103,7 @@ happened, which program did it, and what started that program. By default, the g
 | New rights: administrators, `sudo` rules, SUID | ☑️ 23/23 | rights given for a moment: quiet list |
 | Network attacks: false routers and DNS servers, port scans | ☑️ 12/12 | attacks already under way on the first visit |
 | Unknown programs online, remote shells, open ports | ☑️ 13/13 | `bash -c "$(nc …)"`, renamed tunnels, misused system tools |
-| Theft of keys, passwords, browser logins and wallets, AI sign-ins | 🟡 13/14 | renamed key files |
+| Theft of keys, passwords, browser and mail logins, wallets, AI sign-ins | 🟡 13/14 | renamed key files |
 | Hidden and disguised programs | 🟡 6/9 | programs only in a temporary or hidden folder |
 | Tampering with logs, firewall and system programs | 🟡 10/13 | new programs in system folders, emptied history and logs: quiet list |
 | Attacks on the guard | 🟡 5/7 | malware with root |
