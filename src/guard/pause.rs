@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 
 pub const SWITCH: &str = "/etc/rasd/pause";
 pub const ON: &str = "# While this is here, Rasd pauses what deletes or encrypts files in masses, and asks.\non\n";
+pub const THIEVES_SWITCH: &str = "/etc/rasd/pause-thieves";
+pub const THIEVES_ON: &str = "# While this is here, Rasd pauses what is caught stealing keys or lets in another computer, and asks.\non\n";
 pub const HELD: &str = "held";
 const LET_GO: &str = "let-go";
 const DESKTOP: &[&str] = &[
@@ -217,7 +219,14 @@ pub(super) fn can_pause(pid: i32) -> bool {
 }
 
 pub fn is_on() -> bool {
-    let path = Path::new(SWITCH);
+    says_on(Path::new(SWITCH))
+}
+
+pub fn stops_thieves() -> bool {
+    says_on(Path::new(THIEVES_SWITCH))
+}
+
+fn says_on(path: &Path) -> bool {
     programs::only_root_writes(path) && fs::read_to_string(path).is_ok_and(|t| t.lines().any(|l| l.trim() == "on"))
 }
 
@@ -228,6 +237,10 @@ pub struct Holding {
 }
 
 impl Holding {
+    pub fn holds(&self) -> bool {
+        !self.still.is_empty()
+    }
+
     pub fn slipped(&self) -> bool {
         self.still.iter().any(|p| !is_stopped(p.0) && programs::started(p.0) == Some(p.1))
     }
@@ -261,6 +274,13 @@ impl Holding {
                 ask(&dir, &h, self.asked.clone());
             }
         }
+        let owed = self.owed(g);
+        owed.iter().filter(|_| g.notify).for_each(super::notify);
+    }
+
+    fn owed(&self, g: &mut Guard) -> Vec<Finding> {
+        let asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut g.unasked).into_iter().filter(|(id, _)| !asked.contains_key(id)).map(|(_, f)| f).collect()
     }
 }
 
@@ -292,29 +312,46 @@ fn ask(dir: &Path, h: &Held, asked: Arc<Mutex<HashMap<String, f64>>>) {
 }
 
 impl Guard {
-    pub(super) fn would_pause(&mut self, check: &str, text: &str) {
+    pub(super) fn pause_thief(&mut self, check: &str, text: &str) {
         let Some(suspect) = &self.suspect else { return };
         let (pid, start) = (suspect.pid, suspect.start);
         let now = programs::started(pid);
         let runs = now.is_some() && start.is_none_or(|s| now.is_some_and(|n| n.abs_diff(s) <= 1));
         let these = if runs { vec![pid] } else { Vec::new() };
-        self.write_pause(check, text, &these, &format!("{check} {pid} {}", start.or(now).unwrap_or(0)));
+        let key = format!("{check} {pid} {}", start.or(now).unwrap_or(0));
+        match self.pauses_thieves {
+            true => self.asks = self.pause_now(check, text, &these, &key),
+            false => self.write_pause(check, text, &these, &key),
+        }
     }
 
     pub(super) fn pause(&mut self, check: &str, text: &str, these: &[i32]) -> bool {
         let first = these.iter().find_map(|p| Some((*p, programs::started(*p)?)));
         let who = first.or(self.suspect.as_ref().map(|s| (s.pid, s.start.unwrap_or(0)))).unwrap_or_default();
         let key = format!("{check} {} {}", who.0, who.1);
-        let Some(dir) = self.log.dir().parent().filter(|_| self.pauses).map(Path::to_path_buf) else {
+        if !self.pauses {
             self.write_pause(check, text, these, &key);
             return false;
-        };
+        }
+        self.pause_now(check, text, these, &key)
+    }
+
+    fn pause_now(&mut self, check: &str, text: &str, these: &[i32], key: &str) -> bool {
+        let Some(dir) = self.log.dir().parent().map(Path::to_path_buf) else { return false };
         let (held, what) = match hold(&dir, check, text, these) {
-            Ok(h) => (true, format!("Paused {}", count(h.all.len()))),
+            Ok(h) => {
+                self.unasked.push((h.id.clone(), Finding { ts: h.ts, check: h.check.clone(), text: h.text.clone() }));
+                (true, format!("Paused {}", count(h.all.len())))
+            }
             Err(why) => (false, why),
         };
-        if let Err(e) = self.log.add_pause(&Finding { ts: time::now(), check: check.into(), text: format!("{what}: {text}") }) {
-            say(&format!("can't write down what was paused: {e}"));
+        let key = format!("{} {key} {held}", boot());
+        if self.log.memory.get("paused", &key).is_some() {
+            return held;
+        }
+        match self.log.add_pause(&Finding { ts: time::now(), check: check.into(), text: format!("{what}: {text}") }) {
+            Ok(_) => self.log.memory.remember("paused", &key, time::now()),
+            Err(e) => say(&format!("can't write down what was paused: {e}")),
         }
         held
     }
@@ -352,17 +389,77 @@ mod tests {
         let pid = child.id() as i32;
         g.blaming(Suspect::of(pid), |g| {
             assert!(!g.pause("x", "a", &[pid]));
-            g.would_pause("x", "a");
+            g.pause_thief("x", "a");
         });
         assert!(!is_stopped(pid));
         child.kill().unwrap();
         child.wait().unwrap();
-        g.blaming(Suspect::of(pid), |g| g.would_pause("x", "b"));
+        g.blaming(Suspect::of(pid), |g| g.pause_thief("x", "b"));
         let all = paused(g.log.dir().parent().unwrap()).unwrap();
         assert_eq!(all.len(), 2);
         assert!(all[0].text.ends_with(": a") && !all[0].text.starts_with("Too late"));
         assert_eq!(all[1].text, "Too late to pause: b");
         assert!(g.found().is_empty());
+    }
+
+    #[test]
+    fn pauses_a_thief_only_if_that_is_on() {
+        let mut g = Guard::for_test("thief");
+        let dir = g.log.dir().parent().unwrap().to_path_buf();
+        let (mut child, all) = some();
+        let steals = |g: &mut Guard| {
+            let asks = g.blaming(Suspect::of(all[0]), |g| {
+                g.pause_thief("x", "a");
+                g.asks
+            });
+            assert!(!g.asks, "the next alert notifies as usual");
+            (asks, all.iter().filter(|p| is_stopped(**p)).count())
+        };
+        let told = || paused(&dir).unwrap().into_iter().map(|f| f.text).collect::<Vec<_>>();
+        g.pauses = true;
+        assert_eq!(steals(&mut g), (false, 0));
+        g.pauses_thieves = true;
+        assert_eq!(steals(&mut g), (true, 4));
+        assert_eq!(steals(&mut g), (true, 4));
+        assert_eq!(told(), ["Would have paused 4 processes: a", "Paused 4 processes: a"]);
+        answer(&dir, &held(&dir)[0].id, true).unwrap();
+        assert_eq!(steals(&mut g), (false, 0), "you let it go on");
+        g.pauses = false;
+        assert!(!g.pause("Lost files", "b", &all[..1]));
+        assert_eq!(told()[2..], ["Was let go on: a", "Left to run, as you let it go on before: a", "Would have paused 4 processes: b"]);
+        for p in &all {
+            unsafe { libc::kill(*p, libc::SIGKILL) };
+        }
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn tells_of_a_paused_thief_that_ended_before_the_question() {
+        let mut g = Guard::for_test("unasked");
+        g.pauses_thieves = true;
+        let mut pause = |ends: bool, asked: bool| {
+            let (mut child, all) = some();
+            g.blaming(Suspect::of(all[0]), |g| g.pause_thief("x", "a"));
+            let holding = Holding::default();
+            let end = |child: &mut Child| {
+                all.iter().for_each(|p| assert_eq!(unsafe { libc::kill(*p, libc::SIGKILL) }, 0));
+                child.wait().unwrap();
+            };
+            if ends {
+                end(&mut child);
+            }
+            if asked {
+                holding.asked.lock().unwrap().insert(g.unasked[0].0.clone(), f64::INFINITY);
+            }
+            let owed: Vec<String> = holding.owed(&mut g).into_iter().map(|f| f.text).collect();
+            if !ends {
+                end(&mut child);
+            }
+            assert!(g.unasked.is_empty());
+            owed
+        };
+        assert_eq!(pause(true, false), ["a"]);
+        assert!(pause(false, true).is_empty());
     }
 
     fn some() -> (Child, Vec<i32>) {

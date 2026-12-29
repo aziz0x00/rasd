@@ -119,6 +119,7 @@ happened, which program did it, and what started that program. By default, the g
 | Agent tells you when a real problem is resolved | 🟡 | a notification waits up to 3 minutes for the agent; a fooled agent can keep one quiet; not measured |
 | Guard stops `curl … \| bash` when the script looks bad | 🟡 off by default | fixed signs, so a careful attacker gets around it |
 | Guard freezes a program that deletes or encrypts many files, until you answer | 🟡 off by default | up to 240 of 2,000 files lost first, all of them if tiny |
+| Guard freezes a program caught stealing keys, and a shell run from another computer, until you answer | 🟡 off by default | what it sent before is gone, and one that ends at once is too late to freeze |
 
 ## Methodology
 

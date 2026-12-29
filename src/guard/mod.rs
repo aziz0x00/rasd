@@ -132,7 +132,9 @@ pub struct Guard {
     lost_before: u64,
     running: Vec<Cause>,
     pauses: bool,
+    pauses_thieves: bool,
     asks: bool,
+    unasked: Vec<(String, Finding)>,
     stop: &'static AtomicBool,
 }
 
@@ -141,6 +143,7 @@ impl Guard {
         self.suspect = Some(suspect);
         let result = look(self);
         self.suspect = None;
+        self.asks = false;
         result
     }
 
@@ -290,7 +293,9 @@ impl Guard {
             lost_before: 0,
             running: Vec::new(),
             pauses: false,
+            pauses_thieves: false,
             asks: false,
+            unasked: Vec::new(),
             stop: Box::leak(Box::default()),
         }
     }
@@ -413,7 +418,9 @@ pub fn start(dir: &Path, roots: Roots, stop: &'static AtomicBool) -> io::Result<
             lost_before: 0,
         running: causes(dir).into_values().filter(|c| c.ended.is_none() && c.runs()).collect(),
         pauses: pause::is_on(),
+        pauses_thieves: pause::stops_thieves(),
         asks: false,
+        unasked: Vec::new(),
         stop,
     };
     let watcher = Watcher::new()?;
@@ -577,7 +584,7 @@ impl Run {
             }
             self.save();
             let due = self.pending.iter().map(|p| p.due).fold(next_look, f64::min);
-            let wait = ((due - time::awake()) * 1000.0).clamp(0.0, if self.g.pauses { HURRY } else { 1000.0 }) as libc::c_int + 1;
+            let wait = ((due - time::awake()) * 1000.0).clamp(0.0, if self.g.pauses || self.holding.holds() { HURRY } else { 1000.0 }) as libc::c_int + 1;
             let mut fd = libc::pollfd { fd: self.watcher.fd(), events: libc::POLLIN, revents: 0 };
             if unsafe { libc::poll(&mut fd, 1, wait) } > 0 {
                 std::thread::sleep(Duration::from_millis(50));
@@ -585,9 +592,10 @@ impl Run {
             self.take_changes();
             self.work_off();
             let now = time::awake();
-            if now >= next_look || self.g.pauses && (self.losses.are_many() || self.holding.slipped()) {
+            if now >= next_look || self.g.pauses && self.losses.are_many() || self.holding.slipped() {
                 next_look = now + 1.0;
                 self.g.pauses = pause::is_on();
+                self.g.pauses_thieves = pause::stops_thieves();
                 self.g.look_for_ends();
                 self.reads.take();
                 let lost = self.losses.take();
