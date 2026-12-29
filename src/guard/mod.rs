@@ -632,7 +632,7 @@ impl Run {
             if now >= next_connect {
                 next_connect = now + CONNECT_EVERY;
                 self.look_at_connections();
-                self.reads.look_at_talkers(&mut self.g, &self.recent);
+                self.reads.look_at_talkers(&mut self.g, &self.recent, &self.connections.ended);
             }
             if now >= next_sweep {
                 self.look_for_hidden();

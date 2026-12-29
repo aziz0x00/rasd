@@ -25,7 +25,7 @@ const NEVER_ONLINE: &[&str] = &["sh", "bash", "dash", "zsh", "fish", "ksh", "cat
 const INTERPRETERS: &[&str] = &["python", "perl", "ruby", "node", "php", "lua", "bun", "deno"];
 const NOTE_EVERY: i64 = 600;
 
-type Process = (i32, u64);
+pub(super) type Process = (i32, u64);
 
 #[derive(Default)]
 pub struct Connections {
@@ -33,6 +33,7 @@ pub struct Connections {
     unknown: HashSet<(Process, bool)>,
     watched: i64,
     pub talking: HashMap<Process, (IpAddr, u16)>,
+    pub ended: HashMap<Process, f64>,
 }
 
 fn is_far(addr: IpAddr) -> bool {
@@ -73,7 +74,9 @@ fn parents(dir: &Path) -> HashMap<Process, ([i32; 4], String)> {
     all
 }
 
-pub(super) fn talkers(dir: &Path) -> Vec<(i32, SocketAddr, [i32; 4])> {
+pub(super) type Talker = (Process, SocketAddr, [i32; 4]);
+
+pub(super) fn talkers(dir: &Path) -> Vec<Talker> {
     let Ok(table) = open_map(&peer_pin(dir)) else { return Vec::new() };
     let above = parents(dir);
     let mut all = HashMap::new();
@@ -83,7 +86,7 @@ pub(super) fn talkers(dir: &Path) -> Vec<(i32, SocketAddr, [i32; 4])> {
             all.entry(process).or_insert(SocketAddr::from((addr, port)));
         }
     });
-    all.into_iter().map(|(p, to)| (p.0, to, above.get(&p).map(|a| a.0).unwrap_or_default())).collect()
+    all.into_iter().map(|(p, to)| (p, to, above.get(&p).map(|a| a.0).unwrap_or_default())).collect()
 }
 
 fn peer(k: &[u8; PEER_KEY]) -> (Process, IpAddr, u16, bool) {
@@ -288,6 +291,12 @@ impl Connections {
         }
         self.done.retain(|d| talking.contains_key(&d.0));
         self.talking.clone_from(&talking);
+        self.ended.retain(|p, _| talking.contains_key(p));
+        for p in talking.keys() {
+            if !self.ended.contains_key(p) && !programs::exists(p.0) {
+                self.ended.insert(*p, time::awake());
+            }
+        }
         let before_this = std::mem::take(&mut self.unknown);
         let before = g.log.memory.get("state", "connections").and_then(|t| t.parse::<i64>().ok()).unwrap_or(0);
         self.watched += passed;

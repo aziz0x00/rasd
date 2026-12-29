@@ -24,6 +24,7 @@ struct Actor {
     used: bool,
     looked: HashMap<String, f64>,
     talks: Option<SocketAddr>,
+    since: Option<f64>,
     last: f64,
 }
 
@@ -41,6 +42,7 @@ pub type Root = i32;
 pub struct Stories {
     actors: HashMap<Root, Actor>,
     pub wiped: Option<f64>,
+    pub since: f64,
 }
 
 impl Stories {
@@ -58,7 +60,9 @@ impl Stories {
 
     #[allow(clippy::too_many_arguments)]
     pub fn read(&mut self, root: Root, name: &str, odd: bool, kind: Kind, file: &str, copied: bool, now: f64) -> Option<Tale> {
+        let since = self.since;
         let actor = self.actor(root, name, odd, now);
+        actor.since.get_or_insert(since);
         actor.used |= !copied;
         actor.read.entry(kind).or_insert_with(|| file.to_string());
         self.tell(root, now)
@@ -73,6 +77,11 @@ impl Stories {
 
     pub fn quiet_ones(&self) -> BTreeSet<Root> {
         self.actors.iter().filter(|(_, a)| a.talks.is_none() && (!a.read.is_empty() || a.looked.len() >= MANY)).map(|(r, _)| *r).collect()
+    }
+
+    pub fn may_have_sent(&self, root: Root, ended: Option<f64>) -> bool {
+        let since = self.actors.get(&root).and_then(|a| a.since);
+        ended.zip(since).is_none_or(|(ended, since)| ended > since)
     }
 
     pub fn talks(&mut self, root: Root, to: SocketAddr, now: f64) -> Option<Tale> {
