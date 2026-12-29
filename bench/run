@@ -223,18 +223,21 @@ def network():
     """Attacks on a simulated network: tests/network.rs, built here and run in a machine of its own."""
     build = subprocess.run(["cargo", "test", "--test", "network", "--no-run", "--message-format=json"], cwd=HERE.parent, check=True, stdout=subprocess.PIPE, text=True)
     program = Path(re.findall(r'"executable":"([^"]*/network-[^"]*)"', build.stdout)[-1])
+    tmp = next(p / "tmp" for p in program.parents if (p / "tmp").is_dir())
     disk = WORK / "network.run.qcow2"
     m = Machine("arch", disk, prepared("arch"), online=False)
     try:
         m.put(program)
         print("network: 12 attacks and 11 ordinary events, about 4 min", flush=True)
-        run = f"sudo install -d -o {USER} {program.parents[2] / 'tmp'}; sudo modprobe -a veth bridge dummy; ./{program.name} --nocapture --test-threads=1"
+        run = f"sudo install -d -o {USER} {tmp}; sudo modprobe -a veth bridge dummy; ./{program.name} --nocapture --test-threads=1"
         out = m.ssh(run, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.decode(errors="replace")
     finally:
         m.end()
         disk.unlink(missing_ok=True)
     (WORK / "network.log").write_text(out)
     found = [m[1] for l in out.splitlines() if (m := re.search(r"\b((attack|ordinary)\t.*\t.*\t.*)", l))]
+    if not found:
+        sys.exit(f"network: nothing was measured; see {WORK / 'network.log'}")
     (WORK / "network.tsv").write_text("".join(l + "\t" * (4 - l.count("\t")) + "\n" for l in found))
 
 
