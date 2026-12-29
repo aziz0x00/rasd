@@ -115,6 +115,7 @@ happened, which program did it, and what started that program. By default, the g
 |---|:---:|---|
 | Agent investigates | ☑️ | alerts about USB, Bluetooth, firmware and disks go straight to you, as only you can judge them; not measured by the tests |
 | Agent defends | 🟡 if you allow it | it uses its own tools as you, without root, at once for a strong alert, and for others only when a first look without tools doesn't settle it; copies for undo only of startup, shell and alerted files; Claude and OpenCode each stopped a harmless stand-in for malware and moved it aside, one sandboxed run each; not measured |
+| Agent has a program paused | 🟡 off by default | `rasd agent may-pause yes` allows it; only a program that the guard itself would pause, until you answer; a fooled agent can pause one of those, or fail to; not measured |
 | Agent learns from false alarms | 🟡 | only the same files doing the same; never bait, the story of an app or lost files; not measured |
 | Agent tells you when a real problem is resolved | 🟡 | a notification waits up to 3 minutes for the agent; a fooled agent can keep one quiet; not measured |
 | You choose what to do | ☑️ on the Alerts page | pause the program, pass the alert to the agent, or clear it; what the desktop needs, system services and programs of other users can't be paused |

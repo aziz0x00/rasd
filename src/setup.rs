@@ -813,11 +813,15 @@ pub fn names_agent(work: &[Work]) -> bool {
 }
 
 pub fn acting(work: &mut [Work], yes: bool) {
+    allow(work, agent::SWITCH, yes);
+}
+
+fn allow(work: &mut [Work], what: &str, yes: bool) {
     for w in work {
         let Work::Write(_, text) = w else { continue };
-        let mut kept: String = text.lines().filter(|l| l.trim() != agent::SWITCH).map(|l| format!("{l}\n")).collect();
+        let mut kept: String = text.lines().filter(|l| l.trim() != what).map(|l| format!("{l}\n")).collect();
         if yes {
-            kept += &format!("{}\n", agent::SWITCH);
+            kept += &format!("{what}\n");
         }
         *text = kept;
     }
@@ -832,6 +836,15 @@ pub fn choose_agent(choice: &Choice, act: Option<bool>) -> Result<(), String> {
     if let Some(yes) = act {
         acting(&mut work, yes);
     }
+    work_as_root(&[("agent", &work)]).remove(0)
+}
+
+pub const PAUSE: &str = "It may have Rasd pause a program, with all that it started, until you answer. Rasd offers this only for a grave \
+                         alert, about what it would pause itself. The agent can't let the program go on or end it this way.";
+
+pub fn let_pause(choice: &Choice, yes: bool) -> Result<(), String> {
+    let mut work = keeping(choice);
+    allow(&mut work, agent::PAUSES, yes);
     work_as_root(&[("agent", &work)]).remove(0)
 }
 
@@ -1004,6 +1017,21 @@ mod tests {
         fs::write(&copy, "new").unwrap();
         assert!(place.copy_is_current("rasd-vet", &copy));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_right_is_given_and_taken_back() {
+        let settings = |text: &str| vec![Work::Write("/x".into(), text.into())];
+        let mut work = settings("agent claude /c\nmay-act\n");
+        for (what, yes, text) in [
+            (agent::PAUSES, true, "agent claude /c\nmay-act\nmay-pause\n"),
+            (agent::PAUSES, true, "agent claude /c\nmay-act\nmay-pause\n"),
+            (agent::SWITCH, false, "agent claude /c\nmay-pause\n"),
+            (agent::PAUSES, false, "agent claude /c\n"),
+        ] {
+            allow(&mut work, what, yes);
+            assert_eq!(work, settings(text));
+        }
     }
 
     #[test]

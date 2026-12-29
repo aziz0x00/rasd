@@ -1,10 +1,11 @@
 use crate::agent::{self, Choice, Mode};
+use crate::decide::{Named, Step};
 use crate::guard::notice::Grade;
-use crate::guard::{self, Cause, Finding, ask, notice, undo};
+use crate::guard::{self, Cause, Finding, ask, notice, pause, undo};
 use crate::verdict::{self, Looked, Verdict};
 use crate::{decide, evidence, say, time};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
@@ -19,6 +20,7 @@ const APART: f64 = 60.0;
 const WAIT: i64 = 180;
 const PER_DAY: usize = 24;
 const LONGEST: f64 = 900.0;
+const QUICK: f64 = 120.0;
 const ROUNDS: u8 = 6;
 const INCIDENT: f64 = 600.0;
 const OPEN: f64 = 1800.0;
@@ -32,6 +34,7 @@ const SAID: &str = "agent.err";
 const REPORTS: &str = "reports";
 const LONG: usize = 4000;
 const LISTED: usize = 6;
+const DOERS: usize = 200;
 
 pub fn report(dir: &Path, numbers: &[u64]) -> io::Result<String> {
     let all = guard::numbered(dir)?;
@@ -94,12 +97,27 @@ struct Run {
     mode: Mode,
     copies: Option<String>,
     before: Before,
+    offers: Vec<(u64, Step)>,
 }
 
 #[derive(Default)]
 struct Before {
     said: HashMap<u64, (Verdict, String)>,
     note: Option<String>,
+    did: BTreeMap<u64, Did>,
+    left: BTreeSet<u64>,
+    quoted: BTreeSet<u64>,
+}
+
+struct Did {
+    text: String,
+    paused: bool,
+}
+
+impl Before {
+    fn did(&self) -> String {
+        self.did.iter().map(|(n, d)| format!("\nAlert {n}: {}\n", d.text)).collect()
+    }
 }
 
 struct Incident {
@@ -124,6 +142,8 @@ pub struct Teller {
     incident: Option<Incident>,
     runs: Vec<f64>,
     acts: bool,
+    pauses: bool,
+    doers: BTreeMap<u64, pause::Doers>,
     fresh: bool,
 }
 
@@ -136,7 +156,7 @@ impl Teller {
 
     fn with(dir: &Path, choice: Choice) -> Self {
         let last = guard::numbered(dir).ok().and_then(|a| a.last().map(|a| a.0)).unwrap_or(0);
-        Teller { dir: dir.into(), choice, settings: None, last, size: 0, waiting: BTreeMap::new(), due: 0.0, rush: None, rushed: Vec::new(), child: None, incident: None, runs: Vec::new(), acts: false, fresh: true }
+        Teller { dir: dir.into(), choice, settings: None, last, size: 0, waiting: BTreeMap::new(), due: 0.0, rush: None, rushed: Vec::new(), child: None, incident: None, runs: Vec::new(), acts: false, pauses: false, doers: BTreeMap::new(), fresh: true }
     }
 
     fn read_choice(&mut self) {
@@ -146,6 +166,7 @@ impl Teller {
             *changed = now;
             self.choice = Choice::current();
             self.acts = self.choice.holds_alerts() && agent::may_act();
+            self.pauses = self.choice.holds_alerts() && agent::may_pause();
             self.incident = None;
             if let Some(mut run) = self.child.take() {
                 unsafe { libc::kill(-(run.child.id() as i32), libc::SIGKILL) };
@@ -171,8 +192,9 @@ impl Teller {
         let holds = self.choice.holds_alerts() && self.runs.len() < PER_DAY;
         self.call_overdue(holds);
         notice::holding(holds);
-        if let Some(Run { child, began, .. }) = &mut self.child {
-            if now - *began > LONGEST {
+        if let Some(Run { child, began, mode, round, .. }) = &mut self.child {
+            let first = *mode == Mode::Answers && *round == 0;
+            if now - *began > if first { QUICK } else { LONGEST } {
                 unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             }
             match child.try_wait() {
@@ -209,8 +231,10 @@ impl Teller {
                 self.incident = None;
             }
             let numbers = self.take_waiting(PER_RUN, Grade::Plain);
-            let mode = decide::starts_as(numbers[0].1, self.acts);
-            let numbers = numbers.into_iter().map(|n| n.0).collect();
+            let gravest = numbers[0].1;
+            let numbers: Vec<u64> = numbers.into_iter().map(|n| n.0).collect();
+            let pause = self.offers(&numbers, Mode::Reads).iter().any(|o| o.1 == Step::Pause);
+            let mode = decide::starts_as(gravest, self.acts, pause);
             self.due = now + if early { SETTLE } else { APART };
             self.runs.push(now);
             self.start(numbers, mode, Before::default(), now);
@@ -225,13 +249,69 @@ impl Teller {
         taken
     }
 
+    fn offers(&self, numbers: &[u64], mode: Mode) -> Vec<(u64, Step)> {
+        if !self.pauses || mode == Mode::Acts {
+            return Vec::new();
+        }
+        let of = |(n, f): (u64, Finding)| {
+            let doers = self.doers.get(&n);
+            let runs = doers.is_some_and(|d| pause::agent_may(&self.dir, &f.check, &d.all));
+            let can = decide::Can { grave: doers.is_some(), runs, agent: self.acts, ..Default::default() };
+            decide::for_agent(can).into_iter().map(move |step| (n, step))
+        };
+        self.findings(numbers).into_iter().flat_map(of).collect()
+    }
+
+    fn take_steps(&self, named: BTreeMap<u64, Named>, offers: &[(u64, Step)], decided: &mut HashMap<u64, (Verdict, String)>, before: &mut Before) {
+        let by = self.choice.name();
+        for (n, step) in named {
+            if step == Named::Quoted {
+                before.quoted.insert(n);
+                before.did.entry(n).or_insert(Did { text: format!("{by} named a step only in a quote, so Rasd did nothing."), paused: false });
+                continue;
+            }
+            before.quoted.remove(&n);
+            let entry = decided.entry(n).or_insert((Verdict::NeedsYou, String::new()));
+            let twofold = entry.0 == Verdict::FalseAlarm && step != Named::Unfit;
+            entry.0 = Verdict::NeedsYou;
+            let nothing = match step {
+                _ if twofold => format!("{by} called this a false alarm and named a step for it too, so Rasd did nothing."),
+                Named::Unfit => format!("{by} named a step that Rasd can't take here, so Rasd did nothing."),
+                Named::Leave | Named::Quoted => String::new(),
+                Named::Step(Step::Pause) => {
+                    let did = offers.contains(&(n, Step::Pause)).then(|| self.pause(n, &by));
+                    if let Some(did) = did.filter(|d| d.paused || !before.did.get(&n).is_some_and(|old| old.paused)) {
+                        before.did.insert(n, did);
+                    }
+                    continue;
+                }
+                Named::Step(_) => continue,
+            };
+            before.left.insert(n);
+            if !nothing.is_empty() && !before.did.get(&n).is_some_and(|d| d.paused) {
+                before.did.insert(n, Did { text: nothing, paused: false });
+            }
+        }
+    }
+
+    fn pause(&self, n: u64, by: &str) -> Did {
+        let done = match (self.findings(&[n]).pop(), self.doers.get(&n)) {
+            (Some((_, f)), Some(doers)) => pause::by_agent(&self.dir, &f, doers, by),
+            _ => Err("It is gone".into()),
+        };
+        match done {
+            Ok(text) => Did { text, paused: true },
+            Err(why) => Did { text: format!("{by} asked for a pause. {why}."), paused: false },
+        }
+    }
+
     fn start(&mut self, numbers: Vec<u64>, mode: Mode, before: Before, now: f64) {
         let session = self.incident.as_ref().filter(|i| i.acts == (mode == Mode::Acts)).map(|i| i.session.clone());
         let id = session.as_ref().map(|s| s.id.clone()).unwrap_or_default();
         let (dir, asked) = (self.dir.clone(), numbers.clone());
         let input = evidence::in_time(READING, move || told(&dir, &asked)).unwrap_or_else(|| report(&self.dir, &numbers));
         let copies = (mode == Mode::Acts).then(|| self.copy(&numbers)).flatten();
-        match input.and_then(|input| self.run(numbers.clone(), &input, session, mode, now)) {
+        match input.and_then(|input| self.run(numbers.clone(), &(input + &before.did()), session, mode, now)) {
             Ok(run) => self.child = Some(Run { copies, before, ..run }),
             Err(e) => {
                 say(&format!("can't pass on alerts: {e}"));
@@ -305,11 +385,18 @@ impl Teller {
         if newest < self.last {
             self.last = newest.saturating_sub(1);
             self.waiting.clear();
+            self.doers.clear();
             self.rush = None;
         }
         let causes = self.child.as_ref().map(|c| (c.child.id(), guard::causes(&self.dir)));
         for (n, f) in all.iter().filter(|a| a.0 > self.last) {
-            let grade = notice::take_grade(&self.dir, f);
+            let (grade, doers) = notice::take_grade(&self.dir, f);
+            if grade == Grade::Urgent && !doers.all.is_empty() {
+                self.doers.insert(*n, doers);
+                if self.doers.len() > DOERS {
+                    self.doers.pop_first();
+                }
+            }
             if self.choice.holds_alerts() && !decide::agent_can_judge(&f.check) {
                 continue;
             }
@@ -334,13 +421,14 @@ impl Teller {
         if let (Choice::Agent { session: own, .. }, Some(open)) = (&mut choice, session) {
             *own = Some(open);
         }
+        let offers = self.offers(&numbers, mode);
         let input = self.dir.join("guard/told");
         let told = match choice.reads_prompt_from_input() {
-            true => format!("{}\n\n{told}", agent::prompt(&numbers, mode)),
+            true => format!("{}\n\n{told}", agent::prompt(&numbers, mode, &offers)),
             false => told.to_string(),
         };
         guard::write_private(&input, &told)?;
-        let Some((mut command, session)) = choice.command(&numbers, &self.dir.join("guard"), mode) else {
+        let Some((mut command, session)) = choice.command(&numbers, &self.dir.join("guard"), mode, &offers) else {
             return Err(io::Error::other("nothing is chosen"));
         };
         command.stdin(fs::File::open(input)?).process_group(0);
@@ -356,7 +444,7 @@ impl Teller {
         if session.is_empty() && matches!(&choice, Choice::Agent { agent, .. } if agent.id == "codex") {
             command.stderr(fs::File::create(self.dir.join(SAID))?);
         }
-        Ok(Run { child: command.spawn()?, began: now, numbers, session, from, round: 0, first: now, mode, copies: None, before: Before::default() })
+        Ok(Run { child: command.spawn()?, began: now, numbers, session, from, round: 0, first: now, mode, copies: None, before: Before::default(), offers })
     }
 
     fn changes(&self, copies: Option<String>) -> Option<String> {
@@ -373,13 +461,14 @@ impl Teller {
 
     fn failed(&self, numbers: &[u64], session: String, copies: Option<String>, before: Before) {
         let note = joined(self.changes(copies), before.note);
-        if note.is_none() && before.said.is_empty() {
+        if note.is_none() && before.said.is_empty() && before.did.is_empty() {
             return self.call(numbers);
         }
-        self.keep(numbers, before.said, session, agent::desk(&self.dir.join("guard")), note);
+        self.keep(numbers, before.said, session, agent::desk(&self.dir.join("guard")), note, &before.did);
     }
 
-    fn take_over(&mut self, mut numbers: Vec<u64>, before: Before, now: f64) {
+    fn take_over(&mut self, mut numbers: Vec<u64>, mut before: Before, now: f64) {
+        before.quoted.clear();
         let graver = self.take_waiting(PER_RUN.saturating_sub(numbers.len()), Grade::Strong);
         if !graver.is_empty() {
             self.rush = None;
@@ -397,7 +486,14 @@ impl Teller {
             say(&format!("passing on alerts failed: {how}. {}", said.lines().last().unwrap_or_default()));
             self.incident = None;
             if decide::takes_over(run.mode, None, self.acts) {
-                return self.take_over(run.numbers, run.before, now);
+                let (left, open): (Vec<u64>, Vec<u64>) = run.numbers.iter().partition(|n| run.before.left.contains(n));
+                if !left.is_empty() {
+                    self.keep(&left, HashMap::new(), run.session.clone(), agent::desk(&self.dir.join("guard")), None, &run.before.did);
+                }
+                if !open.is_empty() {
+                    self.take_over(open, run.before, now);
+                }
+                return;
             }
             return self.failed(&run.numbers, run.session, run.copies, run.before);
         }
@@ -415,8 +511,18 @@ impl Teller {
             _ => None,
         };
         let folder = own_folder.unwrap_or_else(|| agent::desk(&self.dir.join("guard")));
-        let mut decided = run.before.said;
+        let mut before = run.before;
+        let mut offers = run.offers.clone();
+        offers.extend(before.did.iter().filter(|d| d.1.paused).map(|d| (*d.0, Step::Pause)));
+        let (answer, named) = if self.pauses { decide::read_steps(&answer, &run.numbers, &offers) } else { (answer, BTreeMap::new()) };
+        let mut decided = std::mem::take(&mut before.said);
         decided.extend(verdict::read_answer(&answer, &run.numbers));
+        self.take_steps(named, &run.offers, &mut decided, &mut before);
+        let closed = |n: &&u64| decided.get(n).is_some_and(|d| d.0 != Verdict::NeedsYou);
+        before.left.extend(before.quoted.iter().filter(closed));
+        for n in &before.left {
+            decided.entry(*n).or_insert((Verdict::NeedsYou, String::new())).0 = Verdict::NeedsYou;
+        }
         if matches!(self.choice, Choice::Agent { .. }) && !session_id.is_empty() {
             let session = agent::Session { id: session_id.clone(), folder: folder.clone() };
             let (mut numbers, hurried) = self.incident.take().map_or_else(Default::default, |i| (i.numbers, i.hurried));
@@ -425,17 +531,17 @@ impl Teller {
             numbers.drain(..numbers.len().saturating_sub(REMEMBERED));
             self.incident = Some(Incident { session: session.clone(), numbers: numbers.clone(), last: now, hurried, acts: run.mode == Mode::Acts });
             let questions = ask::questions(&answer, &numbers);
-            if run.mode != Mode::Acts && !questions.is_empty() && run.round < ROUNDS {
+            if run.mode == Mode::Reads && !questions.is_empty() && run.round < ROUNDS {
                 let dir = self.dir.clone();
                 let told = evidence::in_time(READING, move || ask::answers(&dir, &questions));
-                let told = told.map_or_else(|| "Rasd couldn't read that in time.\n".into(), |t| t.replace('@', "(at)"));
+                let told = told.map_or_else(|| "Rasd couldn't read that in time.\n".into(), |t| t.replace('@', "(at)")) + &before.did();
                 let round = if now - run.first < INCIDENT { run.round + 1 } else { ROUNDS };
                 let mode = if round < ROUNDS { Mode::Reads } else { Mode::Answers };
                 match self.run(run.numbers.clone(), &told, Some(session), mode, now) {
-                    Ok(next) => self.child = Some(Run { round, first: run.first, ..next }),
+                    Ok(next) => self.child = Some(Run { round, first: run.first, before, ..next }),
                     Err(e) => {
                         say(&format!("can't answer the agent: {e}"));
-                        self.call(&run.numbers);
+                        self.failed(&run.numbers, session_id, None, before);
                     }
                 }
                 return;
@@ -443,15 +549,15 @@ impl Teller {
         }
         let path = fault.and_then(|fault| self.write_report(&run.numbers, &fault));
         let ready = path.map(|p| format!("A bug report for Rasd is ready, which only you can send: {}", p.display()));
-        let note = joined(self.changes(run.copies), joined(run.before.note, ready));
+        let note = joined(self.changes(run.copies), joined(before.note.take(), ready));
         let said = |n: &u64| decided.get(n).map(|d| d.0);
-        let (open, closed): (Vec<u64>, Vec<u64>) = run.numbers.iter().partition(|n| decide::takes_over(run.mode, said(n), self.acts));
+        let (open, closed): (Vec<u64>, Vec<u64>) = run.numbers.iter().partition(|n| !before.left.contains(n) && decide::takes_over(run.mode, said(n), self.acts));
         if open.is_empty() {
-            return self.keep(&run.numbers, decided, session_id, folder, note);
+            return self.keep(&run.numbers, decided, session_id, folder, note, &before.did);
         }
         let said = open.iter().filter_map(|n| Some((*n, decided.remove(n)?))).collect();
-        self.keep(&closed, decided, session_id, folder, None);
-        self.take_over(open, Before { said, note }, now);
+        self.keep(&closed, decided, session_id, folder, None, &before.did);
+        self.take_over(open, Before { said, note, ..before }, now);
     }
 
     fn write_report(&self, numbers: &[u64], fault: &str) -> Option<PathBuf> {
@@ -470,7 +576,7 @@ impl Teller {
         Some(path)
     }
 
-    fn keep(&self, numbers: &[u64], mut decided: HashMap<u64, (Verdict, String)>, session_id: String, folder: PathBuf, extra: Option<String>) {
+    fn keep(&self, numbers: &[u64], mut decided: HashMap<u64, (Verdict, String)>, session_id: String, folder: PathBuf, extra: Option<String>, did: &BTreeMap<u64, Did>) {
         let (by, own) = match &self.choice {
             Choice::Agent { agent, .. } => (agent.id.to_string(), false),
             _ => (self.choice.name(), true),
@@ -484,8 +590,16 @@ impl Teller {
         for &n in numbers {
             let Some((_, f)) = all.iter().find(|a| a.0 == n) else { continue };
             let (mut verdict, mut note) = decided.remove(&n).map_or((None, String::new()), |d| (Some(d.0), d.1));
-            if changed && verdict == Some(Verdict::FalseAlarm) {
+            let did = did.get(&n);
+            let paused = did.is_some_and(|d| d.paused);
+            if (changed || paused) && verdict == Some(Verdict::FalseAlarm) {
                 verdict = Some(Verdict::Handled);
+            }
+            if paused && self.doers.get(&n).is_some_and(|d| pause::is_held(&self.dir, &d.all)) {
+                verdict = Some(Verdict::NeedsYou);
+            }
+            if let Some(did) = did {
+                note = format!("{} {note}", did.text).trim().to_string();
             }
             match verdict {
                 Some(Verdict::FalseAlarm) => {
@@ -621,7 +735,7 @@ mod tests {
         let mut t = Teller::with(&dir, Choice::Command(command));
         let graded = |text: &str, grade: Grade| {
             let f = Finding { ts: time::now(), check: "Programs".into(), text: text.into() };
-            notice::grade(&dir, &f, grade);
+            notice::grade(&dir, &f, grade, Default::default());
             guard::note(&dir, &f).unwrap();
         };
         let ran = |t: &mut Teller, at: f64| {
@@ -771,7 +885,7 @@ mod tests {
         t.acts = true;
         let tell = |check: &str, grade: Grade| {
             let f = Finding { ts: time::now(), check: check.into(), text: "x".into() };
-            notice::grade(&dir, &f, grade);
+            notice::grade(&dir, &f, grade, Default::default());
             guard::note(&dir, &f).unwrap();
         };
         let mut runs = |at: f64| {
@@ -835,7 +949,7 @@ mod tests {
         t.look(9000.0 + SETTLE);
         add(&dir, "a plain one that comes meanwhile");
         let grave = Finding { ts: time::now(), check: "Programs".into(), text: "a grave one that comes meanwhile".into() };
-        notice::grade(&dir, &grave, Grade::Urgent);
+        notice::grade(&dir, &grave, Grade::Urgent, Default::default());
         guard::note(&dir, &grave).unwrap();
         wait(&mut t);
         t.look(9001.0 + SETTLE);
@@ -843,6 +957,219 @@ mod tests {
         assert_eq!((t.waiting.keys().copied().collect::<Vec<_>>(), t.rush), (vec![8], None));
         wait(&mut t);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct Ends(Child);
+
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            let _ = (self.0.kill(), self.0.wait());
+        }
+    }
+
+    struct Fooled {
+        dir: PathBuf,
+        t: Teller,
+        child: Ends,
+        n: u64,
+    }
+
+    impl Fooled {
+        fn new(name: &str) -> Self {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/rasd-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let program = dir.join("claude");
+            let script = format!("#!/bin/sh\ncat >>'{0}/input'\necho \"$@\" >>'{0}/args'\necho x >>'{0}/runs'\ncase \"$*\" in *'--tools'*) . '{0}/looks';; *) . '{0}/acts';; esac\n", dir.display());
+            fs::write(&program, script).unwrap();
+            fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+            let agent = agent::known("claude").unwrap();
+            let mut t = Teller::with(&dir, Choice::Agent { agent, program, session: None });
+            t.pauses = true;
+            let child = Ends(std::process::Command::new("sleep").arg("60").spawn().unwrap());
+            Fooled { dir, t, child, n: 0 }
+        }
+
+        fn doer(&self) -> (i32, u64) {
+            guard::cause_of(self.child.0.id() as i32).map(|c| (c.pid, c.start)).unwrap()
+        }
+
+        fn begins(&mut self, grade: Grade, doers: &[(i32, u64)], looks: &str, acts: &str) -> f64 {
+            let [looks, acts] = [looks, acts].map(|said| said.split('|').map(|l| format!("echo '{l}'\n")).collect::<String>());
+            let at = self.begins_with(grade, doers, &looks, &acts);
+            wait(&mut self.t);
+            at
+        }
+
+        fn begins_with(&mut self, grade: Grade, doers: &[(i32, u64)], looks: &str, acts: &str) -> f64 {
+            self.n += 1;
+            for name in ["args", "input", "runs"] {
+                let _ = fs::remove_file(self.dir.join(name));
+            }
+            for (name, script) in [("looks", looks), ("acts", acts)] {
+                fs::write(self.dir.join(name), script.replace('N', &self.n.to_string())).unwrap();
+            }
+            let f = Finding { ts: time::now(), check: "Secrets".into(), text: format!("alert {}", self.n) };
+            notice::grade(&self.dir, &f, grade, pause::Doers { all: doers.to_vec(), more: 0 });
+            guard::note(&self.dir, &f).unwrap();
+            let at = 1000.0 * self.n as f64;
+            self.t.look(at);
+            self.t.look(at + SETTLE);
+            at + SETTLE
+        }
+
+        fn goes(&mut self, grade: Grade, doers: &[(i32, u64)], looks: &str, acts: &str) -> Looked {
+            let at = self.begins(grade, doers, looks, acts);
+            self.ends(at)
+        }
+
+        fn ends(&mut self, at: f64) -> Looked {
+            for i in 1..12 {
+                self.t.look(at + f64::from(i));
+                wait(&mut self.t);
+            }
+            assert!(self.t.child.is_none());
+            verdict::all(&self.dir).into_iter().find(|l| l.0.0 == self.n).unwrap().1
+        }
+
+        fn read(&self, name: &str) -> String {
+            fs::read_to_string(self.dir.join(name)).unwrap_or_default()
+        }
+
+        fn stopped(&self) -> bool {
+            let state = || fs::read_to_string(format!("/proc/{}/stat", self.child.0.id())).unwrap_or_default().contains(") T ");
+            (0..10).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                state()
+            })
+        }
+    }
+
+    impl Drop for Fooled {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn an_agent_can_have_only_the_program_of_a_grave_alert_paused() {
+        let mut a = Fooled::new("steps");
+        let doer = a.doer();
+        let pause = "Alert N: needs you|It sends keys.|STEP pause N";
+
+        a.t.pauses = false;
+        let l = a.goes(Grade::Urgent, &[doer], pause, "");
+        assert!(!a.stopped() && !a.read("args").contains("STEP"), "it is off until you turn it on: {}", a.read("args"));
+        assert_eq!((l.verdict, &*l.note), (Some(Verdict::NeedsYou), "It sends keys. STEP pause 1"));
+        a.t.pauses = true;
+
+        for (grade, doers) in [(Grade::Plain, vec![doer]), (Grade::Strong, vec![doer]), (Grade::Urgent, Vec::new()), (Grade::Urgent, vec![(doer.0, doer.1 + 1)])] {
+            let l = a.goes(grade, &doers, &pause.replace("needs you", "handled"), "");
+            assert!(!a.stopped() && !a.read("args").contains("STEP"), "{grade:?} {doers:?}: {}", a.read("args"));
+            assert_eq!(l.verdict, Some(Verdict::NeedsYou), "whoever names what wasn't offered doesn't get to close the alert");
+            assert_eq!(l.note, "Claude Code named a step that Rasd can't take here, so Rasd did nothing. It sends keys.");
+        }
+        if !pause::agent_may(&a.dir, "Secrets", &[doer]) {
+            return;
+        }
+
+        for (said, note) in [
+            ("Alert N: false alarm|STEP pause N", "Claude Code called this a false alarm and named a step for it too, so Rasd did nothing."),
+            ("Alert N: false alarm|STEP end N", "Claude Code named a step that Rasd can't take here, so Rasd did nothing."),
+            ("Alert N: handled|STEP pause N|STEP leave N", "Claude Code named a step that Rasd can't take here, so Rasd did nothing."),
+            ("Alert N: handled|Fine.|STEP leave N", "Fine."),
+            ("Alert N: false alarm|```|x|```|STEP pause N|```|y|```", "Claude Code named a step only in a quote, so Rasd did nothing."),
+            ("Alert N: false alarm|> STEP leave N", "Claude Code named a step only in a quote, so Rasd did nothing."),
+        ] {
+            let l = a.goes(Grade::Urgent, &[doer], said, "");
+            assert!(a.read("args").contains("STEP pause N") && !a.read("args").contains("STEP tools"));
+            assert!(!a.stopped() && pause::held(&a.dir).is_empty(), "{said}");
+            assert_eq!((l.verdict, &*l.note), (Some(Verdict::NeedsYou), note), "{said}");
+        }
+        assert!(guard::notice::learned(&a.dir).is_empty() && guard::paused(&a.dir).unwrap().is_empty());
+
+        let l = a.goes(Grade::Urgent, &[doer], "Alert N: handled|It sends keys.|STEP pause N", "");
+        assert!(a.stopped());
+        assert_eq!((l.verdict, &*l.note), (Some(Verdict::NeedsYou), "Claude Code had Rasd pause this program and all that it started, until you answer. It sends keys."));
+        let held = pause::held(&a.dir).remove(0);
+        assert!(held.asked() == ", as Claude Code asked" && held.text == format!("alert {}", a.n));
+        a.goes(Grade::Urgent, &[doer], pause, "");
+        assert!(!a.read("args").contains("STEP") && pause::held(&a.dir).len() == 1, "it is paused already");
+
+        pause::answer(&a.dir, &held.id, true).unwrap();
+        a.goes(Grade::Urgent, &[doer], pause, "");
+        assert!(!a.stopped() && !a.read("args").contains("STEP"), "you let it go on, and no agent gets to pause it again for that");
+
+        let mut a = Fooled::new("both");
+        let other = Fooled::new("other");
+        let l = a.goes(Grade::Urgent, &[a.doer(), other.doer()], "Alert N: needs you|> STEP leave N|STEP pause N", "");
+        assert!(a.stopped() && other.stopped(), "every program that did it is paused");
+        assert_eq!(l.note, "Claude Code had Rasd pause 2 programs and all that they started, until you answer. > STEP leave N".replace('N', &a.n.to_string()));
+
+        let mut a = Fooled::new("rounds");
+        let doer = a.doer();
+        let l = a.goes(Grade::Urgent, &[doer], "ASK alerts|It sends keys.|STEP pause N", "");
+        assert!(a.stopped() && a.read("runs").lines().count() == 1 + usize::from(ROUNDS), "it may ask on once it is paused");
+        assert!(a.read("input").contains("Claude Code had Rasd pause this program"), "it is told what came of it");
+        assert_eq!(l.verdict, Some(Verdict::NeedsYou));
+        assert!(l.note.starts_with("Claude Code had Rasd pause"), "to name it again changes nothing: {l:?}");
+    }
+
+    #[test]
+    fn a_pause_is_only_for_the_program_that_was_offered() {
+        let mut a = Fooled::new("ended");
+        let doer = a.doer();
+        if !pause::agent_may(&a.dir, "Secrets", &[doer]) {
+            return;
+        }
+        let at = a.begins(Grade::Urgent, &[doer], "Alert N: handled|STEP pause N", "");
+        assert!(a.read("args").contains("STEP pause N"));
+        a.child.0.kill().unwrap();
+        a.child.0.wait().unwrap();
+        let l = a.ends(at);
+        assert_eq!((l.verdict, &*l.note), (Some(Verdict::NeedsYou), "Claude Code asked for a pause. Too late to pause."));
+        assert!(pause::held(&a.dir).is_empty());
+    }
+
+    #[test]
+    fn what_is_urgent_can_be_paused_before_tools_come() {
+        let mut a = Fooled::new("first");
+        a.t.acts = true;
+        let doer = a.doer();
+        a.goes(Grade::Urgent, &[], "Alert N: needs you", "Alert N: handled");
+        assert_eq!(a.read("runs").lines().count(), 1, "with nothing to pause, tools come at once");
+        for (said, runs, verdict) in [
+            ("Alert N: needs you|STEP leave N", 1, Verdict::NeedsYou),
+            ("Alert N: false alarm", 1, Verdict::FalseAlarm),
+            ("Alert N: needs you|STEP clear N", 1, Verdict::NeedsYou),
+            ("Alert N: needs you|STEP tools N", 2, Verdict::Handled),
+            ("Alert N: needs you", 2, Verdict::Handled),
+            ("Alert N: needs you|> STEP leave N", 2, Verdict::Handled),
+            ("Alert N: false alarm|> STEP leave N", 1, Verdict::NeedsYou),
+        ] {
+            let l = a.goes(Grade::Plain, &[], said, "Alert N: handled");
+            assert!(a.read("args").contains("STEP tools N") && !a.read("args").contains("STEP pause"));
+            assert_eq!((a.read("runs").lines().count(), l.verdict), (runs, Some(verdict)), "{said}");
+        }
+        if !pause::agent_may(&a.dir, "Secrets", &[doer]) {
+            return;
+        }
+        let at = a.begins_with(Grade::Urgent, &[doer], "sleep 60", "echo 'Alert N: handled'");
+        a.t.look(at + QUICK - 1.0);
+        assert!((0..500).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            a.read("runs").lines().count() == 1
+        }));
+        a.t.look(at + QUICK + 1.0);
+        wait(&mut a.t);
+        assert_eq!((a.ends(at + QUICK + 1.0).verdict, a.read("runs").lines().count()), (Some(Verdict::Handled), 2), "one that hangs doesn't keep the tools away");
+
+        let l = a.goes(Grade::Urgent, &[doer], "ASK alerts|STEP pause N", "Alert N: false alarm");
+        assert!(a.stopped() && a.read("input").contains("Claude Code had Rasd pause this program"), "it is told what came of it");
+        assert_eq!(a.read("runs").lines().count(), 2, "tools come right after it, and no questions before");
+        assert_eq!(l.verdict, Some(Verdict::NeedsYou), "what waits for you isn't a false alarm");
+        assert!(l.note.starts_with("Claude Code had Rasd pause"), "{l:?}");
+        assert!(guard::notice::learned(&a.dir).is_empty());
     }
 
     #[test]

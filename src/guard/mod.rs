@@ -122,6 +122,7 @@ pub struct Guard {
     notify: bool,
     strong: bool,
     urgent: bool,
+    doers: pause::Doers,
     verified: startup::Verified,
     reported_units: HashMap<PathBuf, Instant>,
     suspect: Option<Suspect>,
@@ -143,6 +144,7 @@ impl Guard {
         let result = look(self);
         self.suspect = None;
         self.urgent = false;
+        self.doers = Default::default();
         result
     }
 
@@ -156,7 +158,8 @@ impl Guard {
     }
 
     fn keep_cause(&mut self, f: &Finding) {
-        let Some(cause) = self.suspect.as_ref().and_then(Cause::read) else { return };
+        let Some(mut cause) = self.suspect.as_ref().and_then(Cause::read) else { return };
+        cause.with = self.doers.clone();
         if let Err(e) = self.log.add_cause(f, &cause) {
             say(&format!("can't write down what caused a finding: {e}"));
         }
@@ -213,11 +216,16 @@ impl Guard {
         {
             say(&format!("can't write down what made a finding: {e}"));
         }
-        notice::grade(&dir, &finding, match () {
+        let grade = match () {
             _ if self.urgent => notice::Grade::Urgent,
             _ if strong => notice::Grade::Strong,
             _ => notice::Grade::Plain,
-        });
+        };
+        let doers = match self.doers.all.is_empty() {
+            true => pause::Doers { all: self.suspect.as_ref().and_then(Suspect::runs_as).into_iter().collect(), more: 0 },
+            false => self.doers.clone(),
+        };
+        notice::grade(&dir, &finding, grade, doers);
         let room = self.log.add(&finding).unwrap_or_else(|e| {
             say(&format!("can't write a finding down: {e}"));
             true
@@ -290,6 +298,7 @@ impl Guard {
             notify: false,
             strong: false,
             urgent: false,
+            doers: Default::default(),
             verified: Default::default(),
             reported_units: HashMap::new(),
             suspect: None,
@@ -414,6 +423,7 @@ pub fn start(dir: &Path, roots: Roots, stop: &'static AtomicBool) -> io::Result<
         notify: roots.notify,
         strong: false,
         urgent: false,
+        doers: Default::default(),
         verified: Default::default(),
         reported_units: HashMap::new(),
         suspect: None,

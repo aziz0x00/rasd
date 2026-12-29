@@ -41,10 +41,15 @@ impl Alert {
         self.facts.iter().find(|f| f.0 == name).map(|f| &*f.1)
     }
 
-    fn waits(&mut self, h: &guard::pause::Held) {
+    fn waits(&mut self, h: &guard::pause::Held, held: &[guard::pause::Held]) {
         (self.held, self.serious) = (Some(h.id.clone()), true);
-        self.reason = "paused, waits for you".into();
-        self.facts.insert(0, ("Paused", format!("all {} of its processes", h.all.len())));
+        let (n, by) = (h.all.len(), h.asked());
+        let (reason, paused) = match h.still_running(held) {
+            Some(still) => ("only partly paused", format!("{n} of its processes{by}. {still}")),
+            None => ("paused, waits for you", format!("all {n} of its processes{by}")),
+        };
+        self.reason = reason.into();
+        self.facts.insert(0, ("Paused", paused));
     }
 
     pub fn key(&self) -> &str {
@@ -134,15 +139,15 @@ impl Alerts {
                 a.cleared |= decided.as_ref().is_some_and(|d| d.1.verdict == Some(Verdict::FalseAlarm));
                 a.looked = decided;
                 if let Some(at) = held.iter().position(|h| h.is_about(&f)) {
-                    a.waits(&held.remove(at));
+                    a.waits(&held.remove(at), &paused);
                 } else if let Some(h) = paused.iter().find(|h| a.cause.as_ref().is_some_and(|c| h.has(c))) {
-                    a.waits(h);
+                    a.waits(h, &paused);
                 }
             }
         }
         for h in held {
             let mut a = read(&Finding { ts: h.ts, check: h.check.clone(), text: h.text.clone() });
-            a.waits(&h);
+            a.waits(&h, &paused);
             self.all.push(a);
         }
         self.sort();
@@ -212,17 +217,20 @@ impl Alerts {
         decide::steps(Can {
             held: a.held.is_some(),
             grave: a.serious,
-            runs: a.cause.as_ref().is_some_and(|c| c.uid == Some(user) && c.runs()),
+            runs: a.cause.as_ref().is_some_and(|c| c.uid == Some(user) && c.doers().runs()),
             agent: watched && !self.agent.is_empty() && a.fact("Number").is_some(),
             cleared: a.cleared,
         })
     }
 
     pub fn told(&self, i: usize, step: Step) -> String {
-        let cause = self.all.get(i).and_then(|a| a.cause.as_ref()).map_or("it".into(), |c| format!("{} {}", c.name, c.pid));
+        let cause = self.all.get(i).and_then(|a| a.cause.as_ref());
+        let others = cause.map_or(0, |c| (c.with.all.len() + c.with.more).saturating_sub(1));
+        let cause = cause.map_or("it".into(), |c| format!("{} {}", c.name, c.pid));
         match step {
             Step::End => "end it and all it started".into(),
             Step::GoOn => "let it go on".into(),
+            Step::Pause if others > 0 => format!("pause {cause}, {} and all they started", if others == 1 { "one more program".into() } else { format!("{others} more programs") }),
             Step::Pause => format!("pause {cause} and all it started"),
             Step::Agent => format!("pass it to {}", self.agent),
             Step::Clear => "clear it".into(),
@@ -242,8 +250,7 @@ impl Alerts {
             Step::Pause => {
                 let (check, text) = a.key().split_once('\t').and_then(|k| k.1.split_once('\t')).ok_or_else(gone)?;
                 let f = Finding { ts: a.ts, check: check.into(), text: text.into() };
-                guard::pause::by_hand(dir, &f, a.cause.as_ref().ok_or_else(gone)?)?;
-                Ok("Paused until you answer".into())
+                guard::pause::by_hand(dir, &f, a.cause.as_ref().ok_or_else(gone)?)
             }
             Step::Agent => {
                 let number = a.fact("Number").and_then(|n| n.parse().ok()).ok_or_else(gone)?;
@@ -774,10 +781,18 @@ mod tests {
         fs::create_dir_all(guard.join("held")).unwrap();
         let text = "/home/a/x.py deleted 150 of your files within a minute";
         fs::write(guard.join("findings"), format!("5\tLost files\t{text}\t1\n9\tDisks\tsda gave no answer for 12 s\t2\n")).unwrap();
-        fs::write(guard.join("held/a"), format!("{}\n5\nLost files\n{text}\n99999999 1\n", guard::boot())).unwrap();
+        fs::write(guard.join("held/a"), format!("{}\n5\nLost files\n{text}\n99999999 1\nby Claude Code\n", guard::boot())).unwrap();
         let mut alerts = Alerts::default();
         alerts.refresh(&dir, 10);
         assert_eq!((alerts.all[0].name.as_str(), alerts.all[0].held.as_deref()), ("x.py", Some("a")));
+        assert_eq!(alerts.all[0].fact("Paused"), Some("all 1 of its processes, as Claude Code asked"));
+        let me = guard::cause_of(std::process::id() as i32).unwrap();
+        let whole = fs::read_to_string(guard.join("held/a")).unwrap();
+        fs::write(guard.join("held/a"), format!("{whole}rest {} {}\n", me.pid, me.start)).unwrap();
+        alerts.changed_for_test();
+        alerts.refresh(&dir, 10);
+        let paused = alerts.all[0].fact("Paused").unwrap();
+        assert!(alerts.all[0].reason == "only partly paused" && paused.starts_with("1 of its processes, as Claude Code asked. Still running: "), "{paused}");
         alerts.clear(&dir, 0).unwrap();
         assert!(!alerts.all[0].cleared && alerts.all[1].held.is_none());
         assert_eq!(alerts.steps(0, false), [Step::End, Step::GoOn]);
@@ -847,6 +862,24 @@ mod tests {
         alerts.take(&dir, a, Step::Clear).unwrap();
         let (a, _, _) = look(&mut alerts);
         assert!(alerts.all[a].cleared && alerts.steps(a, false) != [Step::Clear]);
+
+        let mut both = [(); 2].map(|_| std::process::Command::new("sleep").arg("60").spawn().unwrap());
+        let [one, two] = [0, 1].map(|i: usize| guard::cause_of(both[i].id() as i32).unwrap());
+        let with = guard::pause::Doers { all: vec![(one.pid, one.start), (two.pid, two.start)], more: 0 };
+        fs::write(dir.join("guard/causes"), guard::Cause { with, ..one.clone() }.line(&new)).unwrap();
+        let (_, b, _) = look(&mut alerts);
+        assert_eq!(alerts.told(b, Step::Pause), format!("pause sleep {}, one more program and all they started", one.pid));
+        both[0].kill().unwrap();
+        both[0].wait().unwrap();
+        let (_, b, _) = look(&mut alerts);
+        assert!(alerts.steps(b, false).contains(&Step::Pause), "the other one still runs");
+        let paused = alerts.take(&dir, b, Step::Pause);
+        if !paused.as_ref().is_err_and(|e| e.contains("system service")) {
+            assert_eq!(paused.unwrap(), "Paused until you answer");
+            assert_eq!(guard::pause::held(&dir)[0].all, [(two.pid, two.start)]);
+        }
+        both[1].kill().unwrap();
+        both[1].wait().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
