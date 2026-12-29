@@ -19,7 +19,7 @@ pub struct Agent {
     traces: &'static [&'static str],
 }
 
-pub const MAY: &str = "It looks into each alert. If you let it, it also acts on what it finds, with its own tools.";
+pub const MAY: &str = "It looks into alerts. If you let it, it also acts on what it finds, with its own tools.";
 
 pub fn may_act() -> bool {
     read_settings().lines().any(|l| l.trim() == SWITCH)
@@ -32,7 +32,7 @@ macro_rules! agent {
             name: $name,
             question: concat!("Let ", $name, " look at alerts?"),
             what: concat!(
-                "When there is an alert, ", $name, " investigates it and says whether it is a false alarm, handled or needs \
+                $name, " investigates alerts and says of each whether it is a false alarm, handled or needs \
                  you. If you let it, it also deals with real threats itself. What it reads goes to the company behind \
                  its model, and uses your plan there."
             ),

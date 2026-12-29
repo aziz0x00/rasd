@@ -737,9 +737,9 @@ impl Place {
         Part {
             id: "agent",
             name: "Your agent",
-            gives: "investigates each alert for you",
+            gives: "investigates alerts for you",
             question: "Let an agent look at alerts?",
-            what: "Your agent investigates each alert and, if you allow it, deals with real \
+            what: "Your agent investigates alerts and, if you allow it, deals with real \
                    threats on its own: it can end programs, and change or remove files. Rasd keeps a record, and copies \
                    of startup, shell and alerted files that you can restore. What it looks at goes to the company behind \
                    its model.",
