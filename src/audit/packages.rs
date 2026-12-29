@@ -226,6 +226,11 @@ impl Packages {
         self.files.values().any(|w| w.mode.is_none()).then_some(some)
     }
 
+    #[cfg(test)]
+    pub fn none_installed() -> Self {
+        Packages { known: true, ..Packages::default() }
+    }
+
     pub fn known(&self) -> bool {
         self.known
     }

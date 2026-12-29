@@ -20,12 +20,16 @@ const PREFIX: &[u8; 4] = b".env";
 
 const STARTS: &[&str] = &[
     ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases", ".profile", ".zshrc", ".zshenv",
-    ".zprofile", ".zlogin", "config.fish", ".xprofile", ".xinitrc", "bash.bashrc", "profile", "authorized_keys",
+    ".zprofile", ".zlogin", ".zlogout", "config.fish", ".xprofile", ".xinitrc", ".xsession", ".xsessionrc", "bash.bashrc",
+    "bashrc", "zshrc", "zshenv", "zprofile", "zlogin", "zlogout", "profile", "authorized_keys",
     "crontab", "rc.local", "ld.so.preload", "rc.common", "randomize_va_space", "sudoers", "environment",
+    "inittab", "run", "finish", "check",
 ];
 const START_FOLDERS: &[&str] = &[
     "autostart", "systemd", "conf.d", "cron.d", "profile.d", ".ssh", "cron", "crontabs", "cron.hourly", "cron.daily",
-    "cron.weekly", "cron.monthly", "sudoers.d", "pam.d", "environment.d", "rules.d", "security",
+    "cron.weekly", "cron.monthly", "sudoers.d", "pam.d", "environment.d", "rules.d", "security", "dispatcher.d", "dbus-1",
+    "plasma-workspace", "init.d", "runlevels", "runit", "runsvdir", "local.d",
+    "control",
 ];
 
 const FLEETING: &[&str] = &[
@@ -1178,6 +1182,22 @@ mod tests {
         assert!(lost("b", true, &replace));
         assert!(!lost("c", false, &|at| fs::remove_file(at).unwrap()));
         crate::kernel::stop(dir).unwrap();
+    }
+
+    #[test]
+    fn knows_who_wrote_a_service_without_systemd() {
+        let noted = |path: &str| {
+            let names: Vec<&str> = path.rsplit('/').take(DEPTH).collect();
+            STARTS.contains(&names[0]) || names[1..].iter().any(|n| START_FOLDERS.contains(n))
+        };
+        for path in [
+            "/etc/inittab", "/etc/init.d/x", "/etc/runlevels/default/x", "/etc/sv/x/run", "/etc/sv/x/log/run", "/etc/sv/x/finish",
+            "/etc/sv/x/check", "/etc/sv/x/control/t", "/etc/local.d/x.start", "/etc/runit/1",
+            "/etc/runit/core-services/x.sh", "/etc/runit/runsvdir/default/x/run", "/usr/lib/systemd/system-sleep/x",
+        ] {
+            assert!(noted(path), "{path}");
+        }
+        assert!(!noted("/usr/share/locale/sv/LC_MESSAGES/x.mo"), "every package with a Swedish translation");
     }
 
     #[test]

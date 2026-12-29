@@ -167,6 +167,23 @@ fn catches_new_startup_entries() {
 }
 
 #[test]
+fn catches_new_services_without_systemd() {
+    let mut s = Staged::new("runit");
+    fs::create_dir_all(s.dir.join("root/etc/runit/runsvdir/default")).unwrap();
+    s.start();
+    s.write("root/etc/sv/new/run", "#!/bin/sh\n");
+    s.wait_for("New service script");
+    symlink(s.dir.join("root/etc/sv/new"), s.dir.join("root/etc/runit/runsvdir/default/new")).unwrap();
+    s.write("root/etc/sv/new/supervise/status", "up");
+    s.write("root/usr/lib/systemd/system-sleep/new", "#!/bin/sh\n");
+    s.wait_for("New script run at sleep");
+    s.write("root/opt/far/run", "#!/bin/sh\n");
+    symlink(s.dir.join("root/opt/far"), s.dir.join("root/etc/runit/runsvdir/default/far")).unwrap();
+    s.wait_for("New service switched on");
+    assert_eq!((s.found("runsvdir").len(), s.found("/etc/sv/").len()), (1, 1));
+}
+
+#[test]
 fn catches_new_ways_to_become_root() {
     use std::os::unix::fs::PermissionsExt;
     let mut s = Staged::new("rights");

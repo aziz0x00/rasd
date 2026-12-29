@@ -17,6 +17,12 @@ const LOGIN_KEYS: &str = "list of keys that can log in";
 const MADE_TIMER: &str = "timer made on the fly";
 const STARTERS: &[&str] = &[".timer", ".path", ".socket"];
 const SHELL_FILE: &str = "shell startup file";
+pub const SWITCHED_ON: &str = "service switched on";
+const SERVICES: &[&str] = &["init.d", "sv", "runit/sv"];
+const RUNS_ALL: &[&str] = &[
+    "usr/lib/systemd/system-sleep", "usr/lib/systemd/system-shutdown", "usr/lib/NetworkManager/dispatcher.d", "plasma-workspace/shutdown",
+];
+const XBPS: &str = "/var/db/xbps";
 const MAX_FILE: u64 = 1 << 20;
 const MAX_DEPTH: usize = 3;
 const SAME_CHANGE: Duration = Duration::from_secs(600);
@@ -29,6 +35,35 @@ pub struct Place {
     pub what: &'static str,
 }
 
+pub const AT_HOME: &[(&str, &str)] = &[
+    (".config/systemd/user", "service of yours"),
+    (".local/share/systemd/user", "service of yours"),
+    (".local/share/dbus-1/services", "service of yours"),
+    (".config/autostart", "program started at login"),
+    (".config/environment.d", "login settings file"),
+    (".config/plasma-workspace/env", "shell startup file"),
+    (".config/plasma-workspace/shutdown", "script run at logout"),
+    (".bashrc", "shell startup file"),
+    (".bash_profile", "shell startup file"),
+    (".bash_login", "shell startup file"),
+    (".bash_logout", "shell startup file"),
+    (".profile", "shell startup file"),
+    (".zshrc", "shell startup file"),
+    (".zshenv", "shell startup file"),
+    (".zprofile", "shell startup file"),
+    (".zlogin", "shell startup file"),
+    (".zlogout", "shell startup file"),
+    (".bash_aliases", "shell startup file"),
+    (".config/fish/config.fish", "shell startup file"),
+    (".config/fish/conf.d", "shell startup file"),
+    (".xprofile", "shell startup file"),
+    (".xinitrc", "shell startup file"),
+    (".xsession", "shell startup file"),
+    (".xsessionrc", "shell startup file"),
+    (".ssh/authorized_keys", LOGIN_KEYS),
+    (".ssh/rc", "shell startup file"),
+];
+
 pub fn places(root: &Path, home: &Path) -> Vec<Place> {
     let system = [
         ("etc/systemd/system", "system service"),
@@ -38,6 +73,10 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
         ("usr/lib/systemd/user", "service for every user"),
         ("usr/lib/systemd/system-generators", "systemd generator"),
         ("etc/systemd/system-generators", "systemd generator"),
+        ("usr/lib/systemd/user-generators", "systemd generator"),
+        ("etc/systemd/user-generators", "systemd generator"),
+        ("usr/lib/systemd/system-sleep", "script run at sleep"),
+        ("usr/lib/systemd/system-shutdown", "script run at shutdown"),
         ("etc/cron.d", "scheduled job"),
         ("etc/cron.hourly", "scheduled job"),
         ("etc/cron.daily", "scheduled job"),
@@ -55,10 +94,18 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
         ("etc/profile", "shell startup file"),
         ("etc/profile.d", "shell startup file"),
         ("etc/bash.bashrc", "shell startup file"),
+        ("etc/bashrc", "shell startup file"),
         ("etc/zsh", "shell startup file"),
+        ("etc/zshrc", "shell startup file"),
+        ("etc/zshenv", "shell startup file"),
+        ("etc/zprofile", "shell startup file"),
+        ("etc/zlogin", "shell startup file"),
+        ("etc/zlogout", "shell startup file"),
         ("etc/fish", "shell startup file"),
         ("etc/environment", "login settings file"),
         ("etc/xdg/autostart", "program started at login"),
+        ("etc/xdg/plasma-workspace/env", "shell startup file"),
+        ("etc/xdg/plasma-workspace/shutdown", "script run at logout"),
         ("etc/ld.so.preload", "library loaded into every program"),
         ("etc/modules-load.d", "list of kernel modules to load"),
         ("etc/modprobe.d", "rule for loading kernel modules"),
@@ -67,10 +114,23 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
         ("etc/rc.local", "script run at start"),
         ("etc/local.d", "script run at start"),
         ("etc/rc.common", "script run at start"),
+        ("etc/inittab", "list of programs run at start"),
         ("etc/init.d", "service script"),
+        ("etc/conf.d", "shell startup file"),
+        ("etc/runlevels", SWITCHED_ON),
+        ("etc/sv", "service script"),
+        ("etc/runit/sv", "service script"),
+        ("etc/runit/runsvdir", SWITCHED_ON),
+        ("etc/runit/1", "script run at start"),
+        ("etc/runit/2", "script run at start"),
+        ("etc/runit/core-services", "script run at start"),
+        ("etc/runit/3", "script run at shutdown"),
+        ("etc/runit/ctrlaltdel", "script run at shutdown"),
+        ("etc/runit/shutdown.d", "script run at shutdown"),
         ("var/spool/at", "job to run later"),
         ("run/systemd/system", "system service until the next restart"),
         ("etc/NetworkManager/dispatcher.d", "script run when the network changes"),
+        ("usr/lib/NetworkManager/dispatcher.d", "script run when the network changes"),
         ("etc/update-motd.d", "script run at login"),
         ("etc/dnf/libdnf5-plugins/actions.d", "package manager hook"),
         ("etc/apt/apt.conf.d", "package manager setting"),
@@ -84,6 +144,8 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
         ("etc/apt/sources.list", "list of package sources"),
         ("etc/apt/sources.list.d", "list of package sources"),
         ("etc/udev/rules.d", "device rule"),
+        ("usr/local/lib/udev/rules.d", "device rule"),
+        ("usr/lib/udev/rules.d", "device rule"),
         ("etc/rasd", "guard setting"),
         ("etc/sudoers", "sudo rule"),
         ("etc/sudoers.d", "sudo rule"),
@@ -95,28 +157,6 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
         ("usr/lib64/security", "login module (PAM)"),
         ("usr/lib/x86_64-linux-gnu/security", "login module (PAM)"),
     ];
-    let user = [
-        (".config/systemd/user", "service of yours"),
-        (".local/share/systemd/user", "service of yours"),
-        (".config/autostart", "program started at login"),
-        (".config/environment.d", "login settings file"),
-        (".bashrc", "shell startup file"),
-        (".bash_profile", "shell startup file"),
-        (".bash_login", "shell startup file"),
-        (".bash_logout", "shell startup file"),
-        (".profile", "shell startup file"),
-        (".zshrc", "shell startup file"),
-        (".zshenv", "shell startup file"),
-        (".zprofile", "shell startup file"),
-        (".zlogin", "shell startup file"),
-        (".bash_aliases", "shell startup file"),
-        (".config/fish/config.fish", "shell startup file"),
-        (".config/fish/conf.d", "shell startup file"),
-        (".xprofile", "shell startup file"),
-        (".xinitrc", "shell startup file"),
-        (".ssh/authorized_keys", LOGIN_KEYS),
-        (".ssh/rc", "shell startup file"),
-    ];
     let at = |base: &Path, list: &[(&str, &'static str)]| -> Vec<Place> {
         list.iter().map(|(p, what)| Place { path: base.join(p), what }).collect()
     };
@@ -125,7 +165,8 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
     for made in ["run/systemd/transient".to_string(), format!("run/user/{uid}/systemd/transient")] {
         all.push(Place { path: root.join(made), what: MADE_TIMER });
     }
-    all.extend(at(home, &user));
+    all.extend(at(home, AT_HOME));
+    all.retain(|p| !p.path.ends_with("etc/conf.d") || root.join("etc/runlevels").exists());
     all.retain(|p| !(p.path.ends_with("spool/cron/crontabs") && p.path.is_symlink()));
     let mut there = HashSet::new();
     all.retain(|p| fs::canonicalize(&p.path).map_or(true, |real| there.insert((real, p.what))));
@@ -181,14 +222,23 @@ impl Reach {
 
 fn is_leftover(path: &Path) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
-    let endings = ["~", ".swp", ".pacnew", ".pacsave", ".pacorig", ".dpkg-new", ".dpkg-tmp", ".dpkg-dist", ".dpkg-old"];
-    let unit = path.components().any(|c| c.as_os_str() == "systemd")
-        && !path.to_string_lossy().contains("-generators/");
+    let below = |dirs: &[&str]| path.ancestors().skip(1).any(|p| dirs.iter().any(|d| p.ends_with(d)));
+    if below(&["etc/runlevels", "etc/runit/runsvdir"]) {
+        return name.starts_with('.');
+    }
+    if below(RUNS_ALL) || path.parent().is_some_and(|p| p.to_string_lossy().ends_with("-generators")) {
+        return name.starts_with('.') || name.ends_with('~');
+    }
+    let endings = ["~", ".swp", ".pacnew", ".pacsave", ".pacorig", ".dpkg-new", ".dpkg-tmp", ".dpkg-dist", ".dpkg-old", ".apk-new"];
+    let unit = path.components().any(|c| c.as_os_str() == "systemd");
     let units = ["service", "socket", "timer", "path", "mount", "automount", "target", "slice", "swap", "conf"];
     let unfinished = name.rsplit_once(';').is_some_and(|(_, n)| n.len() == 8 && n.bytes().all(|b| b.is_ascii_hexdigit()));
     let unread = path.parent().is_some_and(|d| d.ends_with("sudoers.d")) && name.contains('.');
+    let in_service = |p: &Path| p.ancestors().skip(2).any(|d| d.ends_with("etc/sv") || d.ends_with("etc/runit/sv"));
+    let state = path.ancestors().any(|p| (p.ends_with("supervise") || p.ends_with("down")) && in_service(p));
     name.starts_with('.')
         || unread
+        || state
         || unfinished
         || endings.iter().any(|e| name.ends_with(e))
         || unit && !path.extension().is_some_and(|e| units.iter().any(|u| *u == e))
@@ -298,7 +348,7 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
                 later = true;
                 continue;
             }
-            if !switches_on_reported(g, path) && !from_package(g, path) {
+            if !switches_on_reported(g, place, path) && !from_package(g, place, path) {
                 let verb = if old.is_some() { "Changed" } else { "New" };
                 let mut text = format!("{verb} {}: {name}", place.what);
                 let unit = if place.what == MADE_TIMER { path.with_extension("service") } else { path.clone() };
@@ -338,7 +388,7 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
         }
     }
     let names: BTreeSet<String> = now.keys().map(|p| plain(&p.to_string_lossy())).collect();
-    for name in g.log.memory.names("file") {
+    for name in g.log.memory.names_in("file", &place.path.to_string_lossy()) {
         let own_folder = Path::new(&name) != place.path && g.log.memory.get("file", &name).is_some_and(|v| v.starts_with("closed folder "));
         if Path::new(&name).starts_with(&place.path) && !names.contains(&name) && !own_folder {
             g.log.memory.remove("file", &name);
@@ -472,6 +522,7 @@ pub fn packages_busy() -> bool {
         || ["/usr/lib/sysimage/rpm/.rpm.lock", "/var/lib/rpm/.rpm.lock"].iter().any(|f| locked(f))
         || Path::new("/var/lib/dpkg").exists() && runs_as_root(&["dpkg", "apt-get", "apt"])
         || Path::new("/lib/apk").exists() && runs_as_root(&["apk"])
+        || Path::new(XBPS).exists() && runs_as_root(&["xbps-install", "xbps-remove", "xbps-reconfigur"])
 }
 
 fn runs_as_root(names: &[&str]) -> bool {
@@ -492,12 +543,21 @@ fn is_urgent(path: &Path) -> bool {
     path.starts_with("/etc/systemd") || path.starts_with("/etc/ld.so.preload") || path.starts_with("/etc/rasd")
 }
 
-fn switches_on_reported(g: &mut Guard, path: &Path) -> bool {
+fn switched_on(place: &Place, path: &Path) -> Option<PathBuf> {
+    let target = fs::read_link(path).ok().filter(|_| place.what == SWITCHED_ON)?;
+    let target = path.parent()?.join(target);
+    let target = fs::canonicalize(&target).unwrap_or(target);
+    let etc = place.path.ancestors().find(|d| d.ends_with("etc"))?;
+    let known = SERVICES.iter().any(|d| target.parent() == Some(&etc.join(d)));
+    known.then(|| if target.is_dir() { target.join("run") } else { target })
+}
+
+fn switches_on_reported(g: &mut Guard, place: &Place, path: &Path) -> bool {
     g.reported_units.retain(|_, at| at.elapsed() < SAME_CHANGE);
     let folder = path.parent().and_then(Path::extension);
-    folder.is_some_and(|e| e == "wants" || e == "requires")
-        && path.is_symlink()
-        && fs::canonicalize(path).is_ok_and(|unit| g.reported_units.contains_key(&unit))
+    let wanted = folder.is_some_and(|e| e == "wants" || e == "requires") && path.is_symlink();
+    let unit = if wanted { fs::canonicalize(path).ok() } else { switched_on(place, path) };
+    unit.is_some_and(|unit| g.reported_units.contains_key(&unit))
 }
 
 fn is_ours(path: &Path, kept: Option<&Path>) -> bool {
@@ -518,7 +578,11 @@ fn is_ours(path: &Path, kept: Option<&Path>) -> bool {
     text.is_some_and(|t| units.iter().any(|u| u.as_bytes() == t))
 }
 
-fn from_package(g: &mut Guard, path: &Path) -> bool {
+fn from_package(g: &mut Guard, place: &Place, path: &Path) -> bool {
+    if let Some(service) = switched_on(place, path) {
+        let gone = matches!(service.try_exists(), Ok(false)) && !is_leftover(&service);
+        return gone || verified(g, &service);
+    }
     if let Ok(target) = fs::read_link(path) {
         let target = path.parent().unwrap_or(path).join(target);
         let target = fs::canonicalize(&target).unwrap_or(target);
@@ -565,6 +629,16 @@ pub fn owner_of(real: &Path) -> Owned {
     if real.starts_with("/gnu/store/") {
         return Owned::By("guix".into());
     }
+    let mut answer = Owned::Nobody;
+    if Path::new(XBPS).exists()
+        && let Some((ok, text)) = run("xbps-query", &["-o", real])
+    {
+        match xbps_owner(&text, real) {
+            Some(name) => return Owned::By(name.to_string()),
+            None if ok => answer = Owned::No,
+            None => return Owned::Unclear,
+        }
+    }
     if let Some((ok, text)) = run("pacman", &["-Qoq", real]) {
         return match text.lines().next().map(str::trim) {
             Some(name) if ok && !name.is_empty() => Owned::By(name.to_string()),
@@ -572,7 +646,6 @@ pub fn owner_of(real: &Path) -> Owned {
             _ => Owned::Unclear,
         };
     }
-    let mut answer = Owned::Nobody;
     for path in [Some(real), real.strip_prefix("/usr")].into_iter().flatten() {
         match run("dpkg", &["-S", path]) {
             Some((true, text)) => {
@@ -614,6 +687,10 @@ fn verified(g: &mut Guard, path: &Path) -> bool {
 
 pub(super) fn is_whole(g: &mut Guard, path: &Path, owner: &str) -> bool {
     let Some(name) = path.to_str() else { return false };
+    if let Ok(list) = fs::read_to_string(format!("{XBPS}/.{owner}-files.plist")) {
+        let real = fs::canonicalize(path).unwrap_or_default();
+        return xbps_sum(&list, &real.to_string_lossy()).is_some_and(|sum| fs::read(&real).is_ok_and(|d| hash(&d) == sum));
+    }
     let folder = path.parent().filter(|_| Path::new("/lib/apk").exists() || Path::new("/usr/lib/apk").exists());
     let key = folder.map_or_else(|| owner.to_string(), |f| f.to_string_lossy().into_owned());
     g.verified.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(5));
@@ -637,6 +714,22 @@ fn names(differences: &str, path: &str) -> bool {
     })
 }
 
+fn xbps_owner<'a>(text: &'a str, path: &str) -> Option<&'a str> {
+    let ours = |rest: &str| rest.strip_prefix(path).is_some_and(|r| r.starts_with(" (") || r.starts_with(" -> "));
+    let (package, _) = text.lines().filter_map(|l| l.split_once(": ")).find(|(_, rest)| ours(rest))?;
+    package.rsplit_once('-').map(|(name, _)| name)
+}
+
+fn xbps_sum<'a>(list: &'a str, path: &str) -> Option<&'a str> {
+    let path = path.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let value = |entry: &'a str, key: &str| {
+        let (_, rest) = entry.split_once(&format!("<key>{key}</key>"))?;
+        rest.trim_start().strip_prefix("<string>")?.split_once("</string>").map(|(v, _)| v)
+    };
+    let entries = list.split("<dict>").filter_map(|e| e.split("</dict>").next());
+    entries.filter(|e| value(e, "file") == Some(&path)).find_map(|e| value(e, "sha256"))
+}
+
 fn apk_changes(folder: &Path) -> Option<(bool, String)> {
     let folder = folder.to_str()?.trim_start_matches('/');
     let lists = [run("apk", &["audit", "--system", folder])?, run("apk", &["audit", folder])?];
@@ -648,6 +741,10 @@ const STRONG: &[&str] = &[
     "system service", "service for every user", "system service until the next restart", "systemd generator", "scheduled job",
     "library loaded into every program", "sudo rule", "rule for rights (polkit)", "login rule (PAM)", "login module (PAM)",
 ];
+pub const SCRIPTS: &[&str] = &[
+    "service script", SWITCHED_ON, "list of programs run at start", "script run at start", "script run at sleep",
+    "script run at shutdown", "script run when the network changes",
+];
 
 pub fn tell_gone(g: &mut Guard, place: &Place, path: &Path, by: &str) {
     let plain = path.file_name().is_some_and(|n| n.as_encoded_bytes().iter().all(u8::is_ascii_digit));
@@ -655,7 +752,7 @@ pub fn tell_gone(g: &mut Guard, place: &Place, path: &Path, by: &str) {
         return;
     }
     let text = format!("A {} came and went within a moment: {}{by}", place.what, path.display());
-    match STRONG.contains(&place.what) && !plain {
+    match SCRIPTS.contains(&place.what) || STRONG.contains(&place.what) && !plain {
         true => g.report_again(CHECK, text),
         false => g.note(CHECK, &format!("gone {}", path.display()), text),
     };
@@ -663,14 +760,14 @@ pub fn tell_gone(g: &mut Guard, place: &Place, path: &Path, by: &str) {
 
 fn tell_undone(g: &mut Guard, place: &Place, path: &Path, changes: bool) {
     let twice = g.touched.get(path).is_some_and(|n| *n > 1);
-    if packages_busy() || !twice && from_package(g, path) || is_ours(path, g.log.dir().parent()) {
+    if packages_busy() || !twice && from_package(g, place, path) || is_ours(path, g.log.dir().parent()) {
         return;
     }
     let writer = g.writer(path);
     let by = written(writer.as_ref().map(|w| (&w.0, w.1.as_str())));
     let text = format!("The {} {} was written to and holds what it held before{by}", place.what, path.display());
     let key = format!("undone {} {}", path.display(), writer.as_ref().and_then(|w| w.0.start).unwrap_or_default());
-    let keys = changes && (place.what == LOGIN_KEYS || twice && STRONG.contains(&place.what));
+    let keys = changes && (place.what == LOGIN_KEYS || twice && (STRONG.contains(&place.what) || SCRIPTS.contains(&place.what)));
     match writer {
         Some(w) if keys => g.blaming(w.0, |g| g.report(CHECK, &key, text)),
         _ => g.note(CHECK, &key, text),
@@ -707,6 +804,20 @@ mod tests {
         let dpkg = "??5??????   /bin/ls\n";
         assert!(names(pacman, "/usr/bin/tac") && !names(pacman, "/usr/bin/ta") && !names(pacman, "/usr/bin/tac2"));
         assert!(names(dpkg, "/usr/bin/ls") && !names(dpkg, "/usr/bin/l") && !names(dpkg, "/usr/sbin/ls"));
+    }
+
+    #[test]
+    fn reads_what_void_says() {
+        let text = "openssh-9.9p2_1: /etc/sv/sshd/run (regular file)\nrunit-void-20250212_1: /etc/sv/x -> /etc/y (link)\n";
+        assert_eq!(xbps_owner(text, "/etc/sv/sshd/run"), Some("openssh"));
+        assert_eq!(xbps_owner(text, "/etc/sv/x"), Some("runit-void"));
+        assert_eq!((xbps_owner(text, "/etc/sv/sshd"), xbps_owner(text, "/etc/sv/*/run"), xbps_owner("", "/etc/sv/x")), (None, None, None));
+        let entry = |file: &str, more: &str| format!("\t\t<dict>\n\t\t\t<key>file</key>\n\t\t\t<string>{file}</string>\n{more}\t\t</dict>\n");
+        let sum = |sum: &str| format!("\t\t\t<key>sha256</key>\n\t\t\t<string>{sum}</string>\n\t\t\t<key>size</key>\n\t\t\t<integer>1</integer>\n");
+        let all = [entry("/etc/sv/sshd/supervise", ""), entry("/etc/sv/sshd/run", &sum("ab")), entry("/etc/a&amp;b", &sum("cd"))].concat();
+        let list = format!("<plist version=\"1.0\">\n<dict>\n\t<key>files</key>\n\t<array>\n{all}\t</array>\n</dict>\n</plist>\n");
+        assert_eq!((xbps_sum(&list, "/etc/sv/sshd/run"), xbps_sum(&list, "/etc/a&b")), (Some("ab"), Some("cd")));
+        assert_eq!((xbps_sum(&list, "/etc/sv/sshd/supervise"), xbps_sum(&list, "/etc/sv/sshd/finish")), (None, None));
     }
 
     #[test]
@@ -833,8 +944,201 @@ mod tests {
             ("/etc/systemd/system-generators/x", false),
             ("/etc/profile.d/x.sh.pacnew", true),
             ("/etc/cron.d/job", false),
+            ("/usr/lib/systemd/system-sleep/x", false),
+            ("/usr/lib/systemd/system-sleep/x.pacnew", false),
+            ("/usr/lib/systemd/system-sleep/x~", true),
+            ("/usr/lib/systemd/system-shutdown/x.shutdown", false),
+            ("/usr/local/lib/systemd/system-sleep/x", true),
+            ("/usr/lib/systemd/user-generators/x", false),
+            ("/usr/lib/NetworkManager/dispatcher.d/pre-up.d/x.pacsave", false),
+            ("/home/a/.config/plasma-workspace/shutdown/x.pacnew", false),
+            ("/etc/conf.d/sshd.apk-new", true),
+            ("/etc/runlevels/default/x.pacnew", false),
+            ("/etc/runlevels/default/x~", false),
+            ("/etc/runlevels/default/.x", true),
+            ("/etc/sv/x/run", false),
+            ("/etc/sv/x/log/run", false),
+            ("/etc/sv/x/down", true),
+            ("/etc/sv/x/supervise", true),
+            ("/etc/sv/x/supervise/status", true),
+            ("/etc/runit/sv/x/log/supervise/pid", true),
+            ("/etc/sv/supervise/run", false),
+            ("/etc/sv/down/run", false),
+            ("/etc/init.d/supervise", false),
         ] {
             assert_eq!(is_leftover(Path::new(path)), want, "{path}");
         }
+    }
+
+    fn put(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn made_up(name: &str) -> (Guard, [PathBuf; 2]) {
+        let g = Guard::for_test(name);
+        let top = g.log.dir().parent().unwrap().to_path_buf();
+        fs::create_dir_all(top.join("root/etc/runlevels")).unwrap();
+        (g, [top.join("root"), top.join("home")])
+    }
+
+    fn look(g: &mut Guard, [root, home]: &[PathBuf; 2]) -> Vec<String> {
+        let before = g.found().len();
+        for p in places(root, home) {
+            while matches!(check(g, &p, false), Outcome::Later) {}
+        }
+        let near = |f: &String| f.replace(&format!("{}/", root.display()), "/").replace(&format!("{}/", home.display()), "~/");
+        g.found()[before..].iter().map(near).collect()
+    }
+
+    #[test]
+    fn tells_of_every_startup_place() {
+        let (mut g, tops) = made_up("every-place");
+        let all = [
+            ("systemd generator", "/usr/lib/systemd/user-generators/new"),
+            ("systemd generator", "/etc/systemd/user-generators/new"),
+            ("system service", "/usr/local/lib/systemd/system-generators/new"),
+            ("system service", "/usr/local/lib/systemd/user-generators/new"),
+            ("script run at sleep", "/usr/lib/systemd/system-sleep/new"),
+            ("script run at shutdown", "/usr/lib/systemd/system-shutdown/new"),
+            ("shell startup file", "/etc/bashrc"),
+            ("shell startup file", "/etc/zshrc"),
+            ("shell startup file", "/etc/zshenv"),
+            ("shell startup file", "/etc/zprofile"),
+            ("shell startup file", "/etc/zlogin"),
+            ("shell startup file", "/etc/zlogout"),
+            ("shell startup file", "/etc/xdg/plasma-workspace/env/new.sh"),
+            ("script run at logout", "/etc/xdg/plasma-workspace/shutdown/new"),
+            ("script run when the network changes", "/usr/lib/NetworkManager/dispatcher.d/new"),
+            ("device rule", "/usr/lib/udev/rules.d/new.rules"),
+            ("device rule", "/usr/local/lib/udev/rules.d/new.rules"),
+            ("list of programs run at start", "/etc/inittab"),
+            ("shell startup file", "/etc/conf.d/new"),
+            ("service script", "/etc/sv/new/run"),
+            ("service script", "/etc/runit/sv/new/log/run"),
+            ("script run at start", "/etc/runit/1"),
+            ("script run at start", "/etc/runit/2"),
+            ("script run at start", "/etc/runit/core-services/new.sh"),
+            ("script run at shutdown", "/etc/runit/3"),
+            ("script run at shutdown", "/etc/runit/ctrlaltdel"),
+            ("script run at shutdown", "/etc/runit/shutdown.d/new.sh"),
+            ("service switched on", "/etc/runit/runsvdir/default/new/run"),
+            ("shell startup file", "~/.zlogout"),
+            ("shell startup file", "~/.xsession"),
+            ("shell startup file", "~/.xsessionrc"),
+            ("shell startup file", "~/.config/plasma-workspace/env/new.sh"),
+            ("script run at logout", "~/.config/plasma-workspace/shutdown/new"),
+            ("service of yours", "~/.local/share/dbus-1/services/new.service"),
+        ];
+        let at = |path: &str| match path.strip_prefix("~/") {
+            Some(rest) => tops[1].join(rest),
+            None => tops[0].join(&path[1..]),
+        };
+        for (_, path) in all.iter().filter(|a| a.1.contains("new")) {
+            put(&at(&path.replace("new", "old")), "Exec=/old");
+        }
+        assert_eq!(look(&mut g, &tops), [""; 0]);
+        for (_, path) in all {
+            put(&at(path), "Exec=/new");
+        }
+        let mut found = look(&mut g, &tops);
+        let mut want: Vec<String> = all.iter().map(|(what, path)| format!("New {what}: {path}")).collect();
+        want.iter_mut().filter(|w| w.ends_with(".service")).for_each(|w| *w += ", which starts /new");
+        found.sort();
+        want.sort();
+        assert_eq!(found, want);
+        assert_eq!(look(&mut g, &tops), [""; 0]);
+    }
+
+    #[test]
+    fn tells_of_a_service_once() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (mut g, tops) = made_up("switched-on");
+        let etc = tops[0].join("etc");
+        let (level, set) = (etc.join("runlevels/default"), etc.join("runit/runsvdir/default"));
+        for d in [&level, &set] {
+            fs::create_dir_all(d).unwrap();
+        }
+        put(&etc.join("init.d/old"), "a");
+        put(&etc.join("sv/old/run"), "a");
+        symlink(etc.join("init.d/old"), level.join("old")).unwrap();
+        symlink(etc.join("sv/old"), set.join("old")).unwrap();
+        symlink(tops[0].join("run/runit/supervise.old"), etc.join("sv/old/supervise")).unwrap();
+        assert_eq!(look(&mut g, &tops), [""; 0]);
+
+        put(&etc.join("init.d/new"), "a");
+        symlink(etc.join("init.d/new"), level.join("new")).unwrap();
+        put(&etc.join("sv/other/run"), "a");
+        symlink(etc.join("sv/other"), set.join("other")).unwrap();
+        assert_eq!(look(&mut g, &tops), ["New service script: /etc/init.d/new", "New service script: /etc/sv/other/run"]);
+
+        fs::create_dir_all(tops[0].join("run/runit/supervise.old")).unwrap();
+        put(&etc.join("sv/other/supervise/status"), "up");
+        put(&etc.join("sv/other/down"), "");
+        assert_eq!(look(&mut g, &tops), [""; 0]);
+
+        fs::remove_file(etc.join("init.d/old")).unwrap();
+        fs::remove_dir_all(etc.join("sv/old")).unwrap();
+        assert_eq!(look(&mut g, &tops), [""; 0]);
+        put(&etc.join("init.d/old"), "b");
+        put(&etc.join("sv/old/run"), "b");
+        assert_eq!(look(&mut g, &tops), ["New service script: /etc/init.d/old", "New service script: /etc/sv/old/run"]);
+
+        put(&tops[0].join("opt/x/run"), "a");
+        symlink(tops[0].join("opt/x/run"), level.join("far")).unwrap();
+        symlink(tops[0].join("opt/x"), set.join("far")).unwrap();
+        symlink(tops[0].join("opt/none"), level.join("none")).unwrap();
+        symlink(etc.join("init.d/../../opt/none"), level.join("turn")).unwrap();
+        symlink(etc.join("init.d/x~"), level.join("x~")).unwrap();
+        let far = ["runlevels/default/far", "runlevels/default/none", "runlevels/default/turn", "runlevels/default/x~", "runit/runsvdir/default/far"];
+        assert_eq!(look(&mut g, &tops), far.map(|f| format!("New service switched on: /etc/{f}")));
+
+        put(&etc.join("sv/shut/run"), "a");
+        fs::set_permissions(etc.join("sv/shut"), fs::Permissions::from_mode(0o000)).unwrap();
+        symlink(etc.join("sv/shut"), set.join("shut")).unwrap();
+        let found = look(&mut g, &tops);
+        fs::set_permissions(etc.join("sv/shut"), fs::Permissions::from_mode(0o755)).unwrap();
+        if unsafe { libc::getuid() } != 0 {
+            assert_eq!(found, ["New service switched on: /etc/runit/runsvdir/default/shut"]);
+        }
+    }
+
+    #[test]
+    fn a_service_for_a_moment_is_an_alert() {
+        let (mut g, [root, home]) = made_up("moment");
+        let all = places(&root, &home);
+        for (at, file, alert) in [
+            ("etc/init.d", "x", true),
+            ("etc/sv", "x/run", true),
+            ("etc/runlevels", "default/x", true),
+            ("usr/lib/systemd/system-sleep", "x", true),
+            ("etc/runit/shutdown.d", "x.sh", true),
+            ("etc/local.d", "x.start", true),
+            ("etc/inittab", "", true),
+            ("usr/lib/NetworkManager/dispatcher.d", "x", true),
+            ("etc/init.d", "4913", true),
+            ("etc/cron.d", "4913", false),
+            ("etc/conf.d", "x", false),
+        ] {
+            let before = g.found().len();
+            let place = all.iter().find(|p| p.path == root.join(at)).unwrap();
+            tell_gone(&mut g, place, &place.path.join(file), "");
+            assert_eq!(g.found().len() > before, alert, "{at}/{file}");
+        }
+    }
+
+    #[test]
+    fn stays_quiet_about_what_nothing_runs() {
+        let (mut g, tops) = made_up("unread");
+        fs::remove_dir(tops[0].join("etc/runlevels")).unwrap();
+        assert!(!places(&tops[0], &tops[1]).iter().any(|p| p.path.ends_with("etc/conf.d")));
+        fs::create_dir(tops[0].join("etc/runlevels")).unwrap();
+        assert_eq!(look(&mut g, &tops), [""; 0]);
+        put(&tops[0].join("etc/runit/stopit"), "");
+        put(&tops[0].join("etc/runit/reboot"), "");
+        put(&tops[0].join("etc/conf.d/sshd.apk-new"), "x");
+        put(&tops[1].join(".config/plasma-workspace/env/editor.sh"), "export EDITOR=nano\n");
+        assert_eq!(look(&mut g, &tops), [""; 0]);
+        assert!(g.noted().iter().any(|n| n.starts_with("New shell startup file: ") && n.contains("env/editor.sh")), "{:?}", g.noted());
     }
 }

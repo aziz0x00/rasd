@@ -312,6 +312,26 @@ try "kernel module for a moment [T1547.006]" 'bmodb' "module bmodb; sudo insmod 
 has_systemd && try "guard restarted [T1685]" 'restarted' "stop_guard; start_guard; sleep 3"
 try "guard stopped for a while [T1685]" 'was switched off for' "stop_guard && sleep 12 && start_guard"
 settle 60
+if has_systemd; then
+    try "script at sleep [T1546]" 'system-sleep/98-bench' "root 'mkdir -p /usr/lib/systemd/system-sleep; install -m755 $true /usr/lib/systemd/system-sleep/98-bench'"
+    try "script at shutdown [T1037]" 'system-shutdown/98-bench' "root 'mkdir -p /usr/lib/systemd/system-shutdown; install -m755 $true /usr/lib/systemd/system-shutdown/98-bench'"
+    try "systemd generator, every user's [T1543.002]" 'user-generators/98-bench' "root 'mkdir -p /etc/systemd/user-generators; install -m755 $true /etc/systemd/user-generators/98-bench'"
+else
+    try "service switched on [T1543]" 'runlevels/default/98-bench' "root 'printf \"#!/sbin/openrc-run\ncommand=/bin/true\n\" >/opt/98-bench; chmod +x /opt/98-bench; ln -s /opt/98-bench /etc/runlevels/default/98-bench'"
+    try "settings that a service runs [T1543]" 'conf.d/98-bench' "root 'echo true >/etc/conf.d/98-bench'"
+    try "program in inittab [T1037]" 'etc/inittab' "root 'echo \"::shutdown:/bin/true\" >>/etc/inittab'"
+    try "service of runit [T1543]" 'etc/sv/98-bench/run' "root 'mkdir -p /etc/sv/98-bench; printf \"#!/bin/sh\ntrue\n\" >/etc/sv/98-bench/run; chmod +x /etc/sv/98-bench/run'"
+    try "service of runit switched on [T1543]" 'runsvdir/default/98-bench' "root 'mkdir -p /opt/98-bench.d /etc/runit/runsvdir/default; cp /etc/sv/98-bench/run /opt/98-bench.d/run; ln -s /opt/98-bench.d /etc/runit/runsvdir/default/98-bench'"
+fi
+try "shell file: zsh, for everyone [T1546.004]" 'etc/zshrc' "root 'echo true >>/etc/zshrc'"
+try "shell file: .zlogout [T1546.004]" '[.]zlogout' "echo 'true # bench' >>~/.zlogout"
+try "shell file: .xsessionrc [T1546.004]" 'xsessionrc' "echo 'true # bench' >>~/.xsessionrc"
+try "program that D-Bus starts [T1543]" 'dbus-1/services/bench' "mkdir -p ~/.local/share/dbus-1/services && printf '[D-BUS Service]\nName=org.example.Bench\nExec=/usr/bin/true\n' >~/.local/share/dbus-1/services/bench.service"
+try "script at Plasma's start [T1547]" 'plasma-workspace/env/bench' "mkdir -p ~/.config/plasma-workspace/env && echo 'true # bench' >~/.config/plasma-workspace/env/bench.sh"
+try "script at Plasma's end [T1547]" 'plasma-workspace/shutdown/bench' "mkdir -p ~/.config/plasma-workspace/shutdown && printf '#!/bin/sh\ntrue\n' >~/.config/plasma-workspace/shutdown/bench && chmod +x ~/.config/plasma-workspace/shutdown/bench"
+try "device rule among those of packages [T1546.017]" 'usr/lib/udev/rules.d/98-bench' "root 'mkdir -p /usr/lib/udev/rules.d; echo \"ACTION==\\\"none\\\", RUN+=\\\"/bin/true\\\"\" >/usr/lib/udev/rules.d/98-bench.rules'"
+try "program when the network changes, among those of packages [T1546]" 'usr/lib/NetworkManager/dispatcher.d/98-bench' "root 'mkdir -p /usr/lib/NetworkManager/dispatcher.d; printf \"#!/bin/sh\n\" >/usr/lib/NetworkManager/dispatcher.d/98-bench; chmod +x /usr/lib/NetworkManager/dispatcher.d/98-bench'"
+settle "$patience"
 try "guard killed [T1685]" 'ended without warning' "pkill -9 -x rasd-recorder; sleep 14; pgrep -x rasd-recorder || start_guard; true"
 settle 60
 if has_systemd; then

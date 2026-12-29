@@ -668,6 +668,7 @@ mod tests {
             ("Programs", "/home/a/x passed itself off as /usr/bin/ssh", "x", "borrowed name", true),
             ("Programs", "/memfd:x was started from memory, without a file", "x", "running from memory", true),
             ("Startup", "New service of yours: /home/me/.config/systemd/user/a.service, which starts /x", "a.service", "new service", false),
+            ("Startup", "New service switched on: /etc/runlevels/default/a", "a", "new service switched on", false),
             ("Startup", "Changed list of keys that can log in: /home/me/.ssh/authorized_keys", "authorized_keys", "changed login key", true),
             ("Startup", "Changed sudo rule: /etc/sudoers.d/a, written by /usr/bin/sh, under sudo ← x, in /home/me/b", "a", "changed sudo rule", false),
             ("Startup", "A system service came and went within a moment: /etc/systemd/system/a.service, written by /usr/bin/sh", "a.service", "came and went", true),
