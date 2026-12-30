@@ -435,7 +435,8 @@ mod tests {
         g.log.memory.set("state", "since", &(time::now() + 100).to_string());
         let to = ("9.9.9.9".parse().unwrap(), 443);
         for path in [&file, &link] {
-            let me = Suspect::of(std::process::id() as i32);
+            let now = (time::since_start() * crate::procfs::ticks_per_second() as f64) as u64;
+            let me = Suspect { start: Some(now), ..Suspect::of(std::process::id() as i32) };
             judge(&mut g, me, path.to_str().unwrap(), None, to, false, |_| Owned::No);
         }
         assert_eq!((g.found().len(), g.noted().len()), (0, 1));
