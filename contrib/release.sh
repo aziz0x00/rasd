@@ -1,8 +1,9 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-name=rasd-x86_64-linux
-target=x86_64-unknown-linux-gnu
+arch=${1:-x86_64}
+name=rasd-$arch-linux
+target=$arch-unknown-linux-gnu
 RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=$HOME=/build" cargo build --release --locked --bins --target $target
 built="${CARGO_TARGET_DIR:-target}/$target/release"
 out="${CARGO_TARGET_DIR:-target}/dist"
@@ -21,9 +22,10 @@ cargo metadata --locked --format-version 1 --filter-platform $target | grep -o '
             cp "$file" "$licenses/$(basename "$from")-$(basename "$file")"
         done
     done
+from=$PWD/Cargo.toml
 cd "$out"
 (cd home && find .local -type f | sort) | tar --owner=0 --group=0 -C home -czf $name.tar.gz -T -
 sha256sum $name.tar.gz > $name.tar.gz.sha256
 tar tzf $name.tar.gz | grep -v /licenses/.
 ls -lh $name.tar.gz
-echo "In $out. To publish it as a draft: gh release create v$(./home/.local/bin/rasd --version | cut -d' ' -f2) --draft $name.tar.gz $name.tar.gz.sha256"
+echo "In $out. To publish it as a draft: gh release create v$(sed -n 's/^version = "\(.*\)"/\1/p' "$from") --draft $name.tar.gz $name.tar.gz.sha256"

@@ -26,9 +26,9 @@ The name, رصد, is Arabic for observing.
 See the GitHub releases page, or run:
 
 ```sh
-# For x86-64 Linux, this unpacks the programs into `~/.local/bin`.
+# For Linux on x86-64 and ARM64, this unpacks the programs into `~/.local/bin`.
 
-curl -L https://github.com/aziz0x00/rasd/releases/latest/download/rasd-x86_64-linux.tar.gz |
+curl -L https://github.com/aziz0x00/rasd/releases/latest/download/rasd-$(uname -m)-linux.tar.gz |
   tar xz -C ~
 
 # To build instead:

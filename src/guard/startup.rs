@@ -1,4 +1,5 @@
 use super::cause::Suspect;
+use super::identity::Id;
 use super::{Guard, identity, nix, settings};
 use super::log::{plain, short};
 use sha2::{Digest, Sha256};
@@ -15,6 +16,8 @@ use std::time::{Duration, Instant};
 pub const CHECK: &str = "Startup";
 const LOGIN_KEYS: &str = "list of keys that can log in";
 const MADE_TIMER: &str = "timer made on the fly";
+const UNTIL_RESTART: &str = "system service until the next restart";
+const GENERATORS: &str = "/usr/lib/systemd/system-generators";
 const STARTERS: &[&str] = &[".timer", ".path", ".socket"];
 const SHELL_FILE: &str = "shell startup file";
 const MAX_FILE: u64 = 1 << 20;
@@ -69,7 +72,7 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
         ("etc/rc.common", "script run at start"),
         ("etc/init.d", "service script"),
         ("var/spool/at", "job to run later"),
-        ("run/systemd/system", "system service until the next restart"),
+        ("run/systemd/system", UNTIL_RESTART),
         ("etc/NetworkManager/dispatcher.d", "script run when the network changes"),
         ("etc/update-motd.d", "script run at login"),
         ("etc/dnf/libdnf5-plugins/actions.d", "package manager hook"),
@@ -93,7 +96,6 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
         ("usr/lib/pam.d", "login rule (PAM)"),
         ("usr/lib/security", "login module (PAM)"),
         ("usr/lib64/security", "login module (PAM)"),
-        ("usr/lib/x86_64-linux-gnu/security", "login module (PAM)"),
     ];
     let user = [
         (".config/systemd/user", "service of yours"),
@@ -121,6 +123,8 @@ pub fn places(root: &Path, home: &Path) -> Vec<Place> {
         list.iter().map(|(p, what)| Place { path: base.join(p), what }).collect()
     };
     let mut all = at(root, &system);
+    let modules = format!("usr/lib/{}-linux-gnu/security", std::env::consts::ARCH);
+    all.push(Place { path: root.join(modules), what: "login module (PAM)" });
     let uid = unsafe { libc::getuid() };
     for made in ["run/systemd/transient".to_string(), format!("run/user/{uid}/systemd/transient")] {
         all.push(Place { path: root.join(made), what: MADE_TIMER });
@@ -316,7 +320,8 @@ pub fn check(g: &mut Guard, place: &Place, wait: bool) -> Outcome {
                 text += &written(writer.as_ref().map(|w| (&w.0, w.1.as_str())));
                 let settings_only = shell && only_settings(g, path, &name);
                 let ours = place.what == "guard setting";
-                let told = match is_ours(path, g.log.dir().parent()) || settings_only || health {
+                let generated = by_generator(g, place, writer.as_ref().map(|w| &w.0));
+                let told = match is_ours(path, g.log.dir().parent()) || settings_only || health || generated {
                     true => g.note(CHECK, &format!("{name} {print}"), text),
                     false => g.strongly(ours, |g| match writer {
                         Some(w) => g.blaming(w.0, |g| g.report_again(CHECK, text)),
@@ -649,13 +654,20 @@ const STRONG: &[&str] = &[
     "library loaded into every program", "sudo rule", "rule for rights (polkit)", "login rule (PAM)", "login module (PAM)",
 ];
 
+fn by_generator(g: &mut Guard, place: &Place, writer: Option<&Suspect>) -> bool {
+    let Some(ran) = writer.and_then(|w| w.file).filter(|_| place.what == UNTIL_RESTART) else { return false };
+    let found = fs::read_dir(GENERATORS).into_iter().flatten().flatten().map(|e| e.path()).find(|p| Id::of(p) == Some(ran));
+    found.is_some_and(|p| verified(g, &p) && fs::canonicalize(&p).is_ok_and(|real| verified(g, &real)))
+}
+
 pub fn tell_gone(g: &mut Guard, place: &Place, path: &Path, by: &str) {
     let plain = path.file_name().is_some_and(|n| n.as_encoded_bytes().iter().all(u8::is_ascii_digit));
     if is_leftover(path) || is_ours(path, g.log.dir().parent()) {
         return;
     }
     let text = format!("A {} came and went within a moment: {}{by}", place.what, path.display());
-    match STRONG.contains(&place.what) && !plain {
+    let writer = g.suspect.clone();
+    match STRONG.contains(&place.what) && !plain && !by_generator(g, place, writer.as_ref()) {
         true => g.report_again(CHECK, text),
         false => g.note(CHECK, &format!("gone {}", path.display()), text),
     };
@@ -670,7 +682,8 @@ fn tell_undone(g: &mut Guard, place: &Place, path: &Path, changes: bool) {
     let by = written(writer.as_ref().map(|w| (&w.0, w.1.as_str())));
     let text = format!("The {} {} was written to and holds what it held before{by}", place.what, path.display());
     let key = format!("undone {} {}", path.display(), writer.as_ref().and_then(|w| w.0.start).unwrap_or_default());
-    let keys = changes && (place.what == LOGIN_KEYS || twice && STRONG.contains(&place.what));
+    let generated = by_generator(g, place, writer.as_ref().map(|w| &w.0));
+    let keys = changes && !generated && (place.what == LOGIN_KEYS || twice && STRONG.contains(&place.what));
     match writer {
         Some(w) if keys => g.blaming(w.0, |g| g.report(CHECK, &key, text)),
         _ => g.note(CHECK, &key, text),

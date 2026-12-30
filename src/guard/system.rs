@@ -197,7 +197,7 @@ pub fn suspect(o: &Open, recent: &super::reads::Recent) -> (Suspect, String) {
     let trail = super::writers::trail(o, recent);
     let mut above = trail.above.into_iter();
     let parent = above.next().or(Some((o.parents[0], String::new())));
-    let who = Suspect { start, uid: Some(o.uid), path, parent, above: above.collect(), ..Suspect::of(o.pid) };
+    let who = Suspect { start, uid: Some(o.uid), path, file: Some(o.exe), parent, above: above.collect(), ..Suspect::of(o.pid) };
     (who, trail.told)
 }
 

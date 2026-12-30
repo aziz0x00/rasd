@@ -317,6 +317,7 @@ fn program(btf: &Btf, hook: Hook, [names, seen, ring, count, open]: [&OwnedFd; 5
     const TIME: i16 = NAMES_AT - 56;
     const FILE: i16 = NAMES_AT - 64;
     const STATE: i16 = NAMES_AT - 88;
+    const FILE_KEY: i16 = NAMES_AT - 96;
     const CUTS_OR_ADDS: i32 = 0o3000;
     const IS_NEW: i32 = 1 << 20;
     const READS: i32 = 1;
@@ -619,9 +620,12 @@ fn program(btf: &Btf, hook: Hook, [names, seen, ring, count, open]: [&OwnedFd; 5
         a.store(U64, FP, STATE + 8, R1);
         a.load(U32, R1, R8, changed_part.ok_or_else(no_age)?);
         a.store(U64, FP, STATE + 16, R1);
+        // Some kernels, such as 6.12, forget that a key was an address, so the key is a copy.
+        a.load(U64, R1, FP, FILE);
+        a.store(U64, FP, FILE_KEY, R1);
         a.map(R1, open.as_raw_fd());
         a.copy(R2, FP);
-        a.add(R2, FILE as i32);
+        a.add(R2, FILE_KEY as i32);
         a.copy(R3, FP);
         a.add(R3, STATE as i32);
         a.set(R4, 0);

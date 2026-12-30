@@ -12,7 +12,7 @@ pub struct Login {
 
 pub fn from_outside(run: &Path) -> Option<Vec<Login>> {
     let all = fs::read_dir(run.join("systemd/sessions")).ok()?;
-    Some(all.flatten().filter_map(|e| read(e.file_name().to_str()?, &text(e.path()))).collect())
+    Some(all.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).filter_map(|e| read(e.file_name().to_str()?, &text(e.path()))).collect())
 }
 
 fn read(id: &str, session: &str) -> Option<Login> {
