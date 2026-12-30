@@ -582,7 +582,7 @@ impl Run {
             }
             self.save();
             let due = self.pending.iter().map(|p| p.due).fold(next_look, f64::min);
-            let wait = ((due - time::awake()) * 1000.0).clamp(0.0, if self.g.pauses { HURRY } else { 1000.0 }) as libc::c_int + 1;
+            let wait = ((due - time::awake()) * 1000.0).clamp(0.0, if self.g.pauses || self.holding.holds() { HURRY } else { 1000.0 }) as libc::c_int + 1;
             let mut fd = libc::pollfd { fd: self.watcher.fd(), events: libc::POLLIN, revents: 0 };
             if unsafe { libc::poll(&mut fd, 1, wait) } > 0 {
                 std::thread::sleep(Duration::from_millis(50));
@@ -590,7 +590,7 @@ impl Run {
             self.take_changes();
             self.work_off();
             let now = time::awake();
-            if now >= next_look || self.g.pauses && (self.losses.are_many() || self.holding.slipped()) {
+            if now >= next_look || self.g.pauses && self.losses.are_many() || self.holding.slipped() {
                 next_look = now + 1.0;
                 self.g.pauses = pause::is_on();
                 self.g.look_for_ends();

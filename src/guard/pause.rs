@@ -8,6 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub const SWITCH: &str = "/etc/rasd/pause";
 pub const ON: &str = "# While this is here, Rasd pauses what deletes or encrypts files in masses, and asks.\non\n";
@@ -20,6 +21,7 @@ const DESKTOP: &[&str] = &[
 ];
 const ASK_AGAIN: f64 = 600.0;
 const ROUNDS: usize = 20;
+const STOPS_WITHIN: usize = 100;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held {
@@ -61,6 +63,25 @@ impl Held {
                 break;
             }
         }
+        let runs = |p: &(i32, u64)| !is_stopped(p.0) && programs::started(p.0) == Some(p.1);
+        for _ in 0..STOPS_WITHIN {
+            if !self.all.iter().any(runs) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    // An answer writes down what may go on before it takes the record away, so one that came
+    // while this was being stopped or saved is seen here.
+    fn was_answered(&self, dir: &Path) -> bool {
+        let known = let_go(dir);
+        let answered = Held::read(dir, &self.id).is_none() || self.all.iter().any(|p| known.contains(p));
+        if answered {
+            let _ = fs::remove_file(dir.join("guard").join(HELD).join(&self.id));
+            self.family().iter().rev().for_each(|(pid, start)| drop(signal(*pid, *start, libc::SIGCONT)));
+        }
+        answered
     }
 
     fn family(&self) -> Vec<(i32, u64)> {
@@ -103,6 +124,9 @@ pub fn hold(dir: &Path, check: &str, text: &str, these: &[i32]) -> Result<Held, 
     h.save(dir).map_err(|e| format!("Couldn't pause, as that can't be written down: {e}"))?;
     h.stop();
     let _ = h.save(dir);
+    if h.was_answered(dir) {
+        return Err("Left to run, as you let it go on".into());
+    }
     Ok(h)
 }
 
@@ -228,6 +252,10 @@ pub struct Holding {
 }
 
 impl Holding {
+    pub fn holds(&self) -> bool {
+        !self.still.is_empty()
+    }
+
     pub fn slipped(&self) -> bool {
         self.still.iter().any(|p| !is_stopped(p.0) && programs::started(p.0) == Some(p.1))
     }
@@ -243,11 +271,12 @@ impl Holding {
             let known = h.all.len();
             if h.family().iter().any(|p| !is_stopped(p.0)) {
                 h.stop();
-                if Held::read(&dir, &h.id).is_none() {
-                    h.family().iter().rev().for_each(|(pid, start)| drop(signal(*pid, *start, libc::SIGCONT)));
+                if h.all.len() > known && Held::read(&dir, &h.id).is_some() {
+                    let _ = h.save(&dir);
+                }
+                if h.was_answered(&dir) {
                     continue;
                 }
-                let _ = (h.all.len() > known).then(|| h.save(&dir));
                 let slipped = h.all.iter().any(|p| before.contains(p) && programs::started(p.0) == Some(p.1));
                 let text = format!("Something let a paused program go on without your answer, and it was paused again: {}", h.text);
                 if slipped {
@@ -416,6 +445,40 @@ mod tests {
         assert!(all.iter().all(|p| programs::started(*p).is_none()));
         let said: Vec<String> = paused(&dir).unwrap().into_iter().map(|f| f.text).collect();
         assert_eq!(said, ["Was let go on: t", "Was ended: t"]);
+    }
+
+    #[test]
+    fn an_answer_counts_while_it_is_being_paused() {
+        let g = Guard::for_test("answered");
+        let dir = g.log.dir().parent().unwrap();
+        for _ in 0..10 {
+            let (mut child, all) = some();
+            let id = format!("{}-{}", all[0], programs::started(all[0]).unwrap());
+            std::thread::scope(|s| {
+                s.spawn(|| while answer(dir, &id, true).is_err() {});
+                let _ = hold(dir, "x", "t", &all[..1]);
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            let stopped = all.iter().filter(|p| is_stopped(**p)).count();
+            let kept = held(dir).len();
+            all.iter().for_each(|p| assert_eq!(unsafe { libc::kill(*p, libc::SIGKILL) }, 0));
+            child.wait().unwrap();
+            assert_eq!((stopped, kept), (0, 0));
+        }
+    }
+
+    #[test]
+    fn is_stopped_once_stop_returns() {
+        let (mut child, all) = some();
+        let mut h = Held { id: "a".into(), ts: 1, check: "x".into(), text: "t".into(), all: vec![(all[0], programs::started(all[0]).unwrap())] };
+        for _ in 0..20 {
+            h.stop();
+            let runs = all.iter().filter(|p| !is_stopped(**p)).count();
+            h.all.iter().for_each(|p| signal(p.0, p.1, libc::SIGCONT).unwrap());
+            assert_eq!(runs, 0);
+        }
+        all.iter().for_each(|p| assert_eq!(unsafe { libc::kill(*p, libc::SIGKILL) }, 0));
+        child.wait().unwrap();
     }
 
     #[test]
