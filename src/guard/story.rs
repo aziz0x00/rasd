@@ -85,7 +85,9 @@ impl Stories {
         let mut tools: Vec<&str> = a.looked.iter().filter(|t| now - *t.1 < AT_ONCE).map(|t| t.0.as_str()).collect();
         tools.sort_unstable();
         let looked = tools.len() >= MANY;
-        let alert = a.used && a.talks.is_some() || a.read.len() >= 2 || looked && (!a.read.is_empty() || a.odd);
+        let pause = a.used && a.talks.is_some();
+        let bad = a.read.len() >= 2 || looked && (!a.read.is_empty() || a.odd);
+        let alert = pause || bad;
         let wiped = !alert && a.used && !a.read.is_empty() && self.wiped.is_some_and(|at| now - at < FORGET);
         let alert = alert || wiped;
         if !alert && !looked {
@@ -106,12 +108,11 @@ impl Stories {
             did.push("logs or shell history were emptied meanwhile".into());
         }
         let kinds: Vec<&str> = a.read.keys().map(|k| k.what()).collect();
-        let marks = [(looked, " looked"), (wiped, " wiped")].iter().filter(|m| m.0).map(|m| m.1).collect::<String>();
+        let marks = [(looked, " looked"), (wiped, " wiped"), (bad && pause, " sent")].iter().filter(|m| m.0).map(|m| m.1).collect::<String>();
         let key = format!("{} {}{marks}", a.name, kinds.join(","));
         let advice = if alert { ". If you didn't expect that, stop it and change what it read" } else { "" };
         let last = did.pop().unwrap_or_default();
         let did = if did.is_empty() { last } else { format!("{} and {last}", did.join(", ")) };
-        let pause = a.used && a.talks.is_some();
         Some(Tale { key, text: format!("{} {did}{advice}", a.name), alert, pause })
     }
 }
@@ -148,6 +149,23 @@ mod tests {
         assert!(!s.talks(8, TO.parse().unwrap(), 4.0).is_some_and(|t| t.alert));
         assert_eq!(s.read(7, "x", false, Kind::Ssh, "a", false, 5.0), None);
         assert_eq!(s.read(7, "x", false, Kind::Cloud, "b", false, 5.0 + FORGET), None);
+    }
+
+    #[test]
+    fn tells_again_once_what_was_read_may_be_sent() {
+        let to = || TO.parse().unwrap();
+        let mut s = Stories::default();
+        s.read(5, "x", false, Kind::Ssh, "a", false, 0.0);
+        let read = s.read(5, "x", false, Kind::Cloud, "b", false, 0.0).unwrap();
+        let sent = s.talks(5, to(), 1.0).unwrap();
+        assert!(read.alert && !read.pause && sent.alert && sent.pause);
+        assert_ne!(sent.key, read.key);
+        assert_eq!(s.talks(5, to(), 2.0).unwrap().key, sent.key);
+        s.read(6, "cp", false, Kind::Ssh, "a", true, 0.0);
+        let copied = s.read(6, "cp", false, Kind::Cloud, "b", true, 0.0).unwrap();
+        assert_eq!(s.talks(6, to(), 1.0).unwrap().key, copied.key);
+        s.read(7, "y", false, Kind::Ssh, "a", false, 0.0);
+        assert_eq!(s.talks(7, to(), 1.0).unwrap().key, "y SSH keys");
     }
 
     #[test]
