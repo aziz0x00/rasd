@@ -1,4 +1,4 @@
-mod alerts;
+pub(crate) mod alerts;
 mod brand;
 mod canvas;
 mod cause;
@@ -104,9 +104,9 @@ struct Place {
     map: (Option<i64>, Option<Left>),
     meter: (Meter, bool),
     inside: (Option<i32>, Option<Option<i32>>, usize, Option<usize>),
-    alert: Option<(i64, String)>,
+    alert: Option<String>,
     cleared: bool,
-    origin: Option<(i64, String, bool)>,
+    origin: Option<(String, bool)>,
     filter: (String, Option<(usize, Filter)>),
 }
 
@@ -321,7 +321,7 @@ struct Ui {
     alerts: Alerts,
     alert: usize,
     cleared: bool,
-    origin: Option<(i64, String, bool)>,
+    origin: Option<(String, bool)>,
     leads: Vec<cause::Lead>,
     led: Instant,
 
@@ -1542,7 +1542,7 @@ impl Ui {
             map: (self.cell, self.left),
             meter: (self.meter, self.picked),
             inside: (self.kin, self.fd, self.var, self.tab),
-            alert: alert.map(|a| (a.ts, a.name.clone())),
+            alert: alert.map(|a| a.key().to_string()),
             cleared: self.cleared,
             origin: self.origin.clone(),
             filter: (self.filter.clone(), self.sieve.clone()),
@@ -1595,17 +1595,14 @@ impl Ui {
         (self.kin, self.fd, self.var, self.tab) = p.inside;
         (self.cleared, self.origin) = (p.cleared, p.origin);
         (self.filter, self.sieve) = p.filter;
-        if let Some((ts, name)) = p.alert {
-            self.find_alert(ts, &name);
+        if let Some(key) = p.alert {
+            self.find_alert(&key);
         }
         self.only_home_has_swap();
     }
 
-    fn find_alert(&mut self, ts: i64, name: &str) {
-        let same = |r: &usize| self.alert_at(*r).is_some_and(|i| {
-            let a = &self.alerts.all[i];
-            a.ts == ts && a.name == name
-        });
+    fn find_alert(&mut self, key: &str) {
+        let same = |r: &usize| self.alert_at(*r).is_some_and(|i| self.alerts.all[i].key() == key);
         self.alert = (0..self.alert_rows()).find(same).unwrap_or(0);
     }
 
@@ -2162,10 +2159,10 @@ impl Ui {
             self.unsift();
         } else if self.in_tasks() && !self.tags.is_empty() {
             self.tags.clear();
-        } else if let Some((ts, name, cleared)) = self.origin.take_if(|_| self.open.is_empty()) {
+        } else if let Some((key, cleared)) = self.origin.take_if(|_| self.open.is_empty()) {
             self.show(View::Alerts as usize);
             self.cleared = cleared;
-            self.find_alert(ts, &name);
+            self.find_alert(&key);
         } else if self.focus > 0 {
             self.focus = 0;
         } else if !self.open.is_empty() {
@@ -2966,6 +2963,32 @@ mod tests {
         assert_eq!((ui.page(), ui.alert), (Some(View::Alerts), 1));
         ui.press(Key::Char('1'));
         assert_eq!(ui.alerts.news().0, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn comes_back_to_the_same_of_two_alerts() {
+        let (dir, store) = history("twins", 5);
+        let ts = hour_of(time::now()) - 2 * HOUR;
+        let mut ui = ui(store);
+        ui.size = (120, 30);
+        std::fs::create_dir_all(dir.join("guard")).unwrap();
+        let line = |program: &str| format!("{ts}\tSecrets\t/a/{program} read SSH keys (.ssh/id_rsa)\n");
+        std::fs::write(dir.join("guard/findings"), line("one") + &line("two")).unwrap();
+        ui.history.recording = true;
+        ui.press(Key::Char('5'));
+        ui.alerts.changed_for_test();
+        ui.alerts.refresh(&dir, ui.clock);
+        let page = text(&mut ui);
+        let row = page.lines().find(|l| l.contains("one read SSH keys")).unwrap();
+        assert!(row.contains("Secrets   one read SSH keys"), "{page}");
+        for at in [0, 1] {
+            ui.alert = at;
+            let place = ui.here();
+            ui.alert = 1 - at;
+            ui.restore(place);
+            assert_eq!(ui.alert, at);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

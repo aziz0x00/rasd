@@ -16,7 +16,7 @@ pub(crate) mod wired;
 mod writers;
 pub(crate) mod managers;
 mod network;
-mod origin;
+pub(crate) mod origin;
 mod own;
 pub mod pause;
 mod identity;
@@ -24,7 +24,7 @@ mod nix;
 pub(crate) mod opens;
 pub(crate) mod programs;
 mod reads;
-mod secrets;
+pub(crate) mod secrets;
 mod settings;
 pub(crate) mod shell;
 pub(crate) mod starts;
@@ -301,6 +301,11 @@ impl Guard {
 
     fn found(&self) -> Vec<String> {
         findings(self.log.dir().parent().unwrap()).unwrap().into_iter().map(|f| f.text).collect()
+    }
+
+    fn unnamed(&self) -> Vec<String> {
+        let all = findings(self.log.dir().parent().unwrap()).unwrap();
+        all.into_iter().filter(|f| !crate::ui::alerts::is_named(f)).map(|f| f.text).collect()
     }
 }
 

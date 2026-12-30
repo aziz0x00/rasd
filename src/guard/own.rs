@@ -191,6 +191,7 @@ mod tests {
         own.kernel(&mut g, false);
         own.kernel(&mut g, false);
         assert_eq!(g.found().len(), 2);
+        assert_eq!(g.unnamed(), [""; 0]);
         let _ = fs::remove_dir_all(g.log.dir().parent().unwrap());
     }
 }

@@ -7,6 +7,11 @@ use std::path::Path;
 
 const MAX_FILE: u64 = 1 << 20;
 const MAX_NAME: usize = 80;
+const DOWNLOADED: &str = "was downloaded from ";
+const CARGO: &str = "has the name of a program that cargo installed from ";
+const NPM: &str = "lies in the folder of the npm package ";
+const PYTHON: &str = "lies in the folder of the Python package ";
+const COPY: &str = "lies in a copy of ";
 
 pub fn note<'a>(files: impl IntoIterator<Item = &'a str>, text: &'a str) -> Option<String> {
     let named = text.split_whitespace().map(|w| w.trim_end_matches([',', ':', ';', '.', ')'])).filter(|w| w.starts_with('/'));
@@ -17,9 +22,15 @@ pub fn note<'a>(files: impl IntoIterator<Item = &'a str>, text: &'a str) -> Opti
     })
 }
 
+pub fn apart(text: &str) -> (&str, Option<&str>) {
+    let split = text.strip_suffix(')').and_then(|t| t.rsplit_once(" ("));
+    let is_note = |note: &str| note.split_once(' ').is_some_and(|(name, said)| !name.contains('/') && [DOWNLOADED, CARGO, NPM, PYTHON, COPY].iter().any(|s| said.starts_with(s)));
+    split.filter(|s| is_note(s.1)).map_or((text, None), |(text, note)| (text, Some(note)))
+}
+
 fn of(path: &Path) -> Option<String> {
     if let Some(url) = attribute(path, c"user.xdg.origin.url") {
-        return Some(format!("was downloaded from {}", host(&url)));
+        return Some(format!("{DOWNLOADED}{}", host(&url)));
     }
     let text = path.to_str()?;
     if let Some((cargo, name)) = text.split_once("/.cargo/bin/") {
@@ -29,18 +40,18 @@ fn of(path: &Path) -> Option<String> {
         let mut parts = rest.split('/').filter(|p| !p.starts_with('.'));
         let first = parts.next()?;
         let name = if first.starts_with('@') { format!("{first}/{}", parts.next()?) } else { first.into() };
-        return Some(format!("lies in the folder of the npm package {}", clean(&name)));
+        return Some(format!("{NPM}{}", clean(&name)));
     }
     if let Some((_, rest)) = text.rsplit_once("/site-packages/") {
         let name = rest.split('/').next()?.trim_end_matches(".py");
-        return Some(format!("lies in the folder of the Python package {}", clean(name)));
+        return Some(format!("{PYTHON}{}", clean(name)));
     }
     let home = |d: &Path| d == Path::new("/root") || d.parent() == Some(Path::new("/home"));
     let dir = path.ancestors().skip(1).take(12).take_while(|d| !home(d)).find(|d| d.join(".git").exists())?;
     let config = read(&dir.join(".git/config"))?;
     let url = config.split_once("[remote \"origin\"]")?.1.split('[').next()?.lines().find_map(|l| l.trim().strip_prefix("url"))?;
     let url = url.trim_start().strip_prefix('=')?.trim();
-    Some(format!("lies in a copy of {}", repository(url)))
+    Some(format!("{COPY}{}", repository(url)))
 }
 
 fn crate_of(list: &str, program: &str) -> Option<String> {
@@ -62,7 +73,7 @@ fn crate_of(list: &str, program: &str) -> Option<String> {
         Some(("git", url)) => repository(url),
         _ => "a folder on this computer".into(),
     };
-    Some(format!("has the name of a program that cargo installed from {from}"))
+    Some(format!("{CARGO}{from}"))
 }
 
 fn host(url: &str) -> String {
@@ -110,6 +121,11 @@ mod tests {
         let tool = tool.to_str().unwrap();
         let text = format!("{tool}, which no package installed, ran");
         assert_eq!(note([], &text).unwrap(), " (tool lies in a copy of github.com/a/b)");
+        let whole = format!("{text}{}", note([], &text).unwrap());
+        assert_eq!(apart(&whole), (&*text, Some("tool lies in a copy of github.com/a/b")));
+        for plain in ["x read SSH keys (.ssh/id_rsa)", "x read an .env file (a/b was downloaded from c.d/.env)"] {
+            assert_eq!(apart(plain), (plain, None));
+        }
         fs::remove_dir_all(dir).unwrap();
 
         assert_eq!(note(["/h/p/node_modules/@a/b/bin/x"], "").unwrap(), " (x lies in the folder of the npm package @a/b)");
