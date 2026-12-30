@@ -1,6 +1,6 @@
 # For coding agents
 
-Rasd is a system monitor for the Linux terminal and a guard for personal laptops, in Rust. [CONTRIBUTING.md](CONTRIBUTING.md) has the
+rasd is a system monitor for the Linux terminal and a guard for personal laptops, in Rust. [CONTRIBUTING.md](CONTRIBUTING.md) has the
 commands, where things are, and the first tasks.
 
 ## Rules

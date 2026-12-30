@@ -3,7 +3,7 @@
 Most useful, in this order:
 
 1. **False alarms** and **missed attacks.**
-2. **Your system.** Rasd is used daily only on Arch so far. Add yours: run it, then report or fix what breaks.
+2. **Your system.** rasd is used daily only on Arch so far. Add yours: run it, then report or fix what breaks.
 3. **Code.** Take a [first task](#first-tasks). For anything larger, open an issue first.
 
 [Report a bug](https://github.com/aziz0x00/rasd/issues/new/choose) · With a coding agent, start it in the clone: it reads
