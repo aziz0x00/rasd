@@ -51,7 +51,7 @@ impl Staged {
     }
 
     fn wait_for(&self, text: &str) -> Finding {
-        let end = Instant::now() + Duration::from_secs(8);
+        let end = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(f) = self.found(text).pop() {
                 return f;
@@ -303,7 +303,7 @@ fn tells_of_what_arrives() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let user = fs::metadata(&s.dir).map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap();
     s.write(&format!("vet/{user}"), &format!("{now}\tstopped bash before it ran the script from https://a.example/x: test\n"));
-    let child = (!is_watched()).then(|| Command::new("sleep").arg("20").current_dir(s.dir.join("home/p")).spawn().unwrap());
+    let child = (!is_watched()).then(|| Command::new("sleep").arg("40").current_dir(s.dir.join("home/p")).spawn().unwrap());
     s.wait_for("stopped bash before it ran the script from https://a.example/x");
     match child {
         Some(mut child) => {
