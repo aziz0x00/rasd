@@ -1,8 +1,10 @@
 use crate::agent::{self, Choice, Mode};
+use crate::guard::notice::Grade;
 use crate::guard::{self, Cause, Finding, ask, notice, undo};
 use crate::verdict::{self, Looked, Verdict};
 use crate::{evidence, say, time};
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
@@ -12,6 +14,7 @@ use std::process::{Child, ExitStatus, Stdio};
 use std::time::SystemTime;
 
 const SETTLE: f64 = 20.0;
+const RUSH: f64 = 2.0;
 const APART: f64 = 60.0;
 const WAIT: i64 = 180;
 const PER_DAY: usize = 24;
@@ -104,8 +107,10 @@ pub struct Teller {
     settings: Option<(PathBuf, Option<SystemTime>)>,
     last: u64,
     size: u64,
-    waiting: BTreeSet<u64>,
+    waiting: BTreeMap<u64, Grade>,
     due: f64,
+    rush: Option<f64>,
+    rushed: Vec<f64>,
     child: Option<Run>,
     incident: Option<Incident>,
     runs: Vec<f64>,
@@ -122,7 +127,7 @@ impl Teller {
 
     fn with(dir: &Path, choice: Choice) -> Self {
         let last = guard::numbered(dir).ok().and_then(|a| a.last().map(|a| a.0)).unwrap_or(0);
-        Teller { dir: dir.into(), choice, settings: None, last, size: 0, waiting: BTreeSet::new(), due: 0.0, child: None, incident: None, runs: Vec::new(), acts: false, fresh: true }
+        Teller { dir: dir.into(), choice, settings: None, last, size: 0, waiting: BTreeMap::new(), due: 0.0, rush: None, rushed: Vec::new(), child: None, incident: None, runs: Vec::new(), acts: false, fresh: true }
     }
 
     fn read_choice(&mut self) {
@@ -166,20 +171,30 @@ impl Teller {
         }
         if matches!(self.choice, Choice::Nothing) {
             self.waiting.clear();
+            self.rush = None;
             return;
         }
         let related = self.incident.as_ref().is_some_and(|i| now - i.last < OPEN && self.related(&i.numbers));
-        let hurry = related && now >= self.due - APART + SETTLE && self.incident.as_ref().is_some_and(|i| i.hurried < HURRIED);
-        if !self.waiting.is_empty() && (now >= self.due || hurry) && self.runs.len() < PER_DAY {
+        let hurry = related && self.runs.last().is_none_or(|r| now >= r + SETTLE) && self.incident.as_ref().is_some_and(|i| i.hurried < HURRIED);
+        self.rushed.retain(|t| now - t < INCIDENT);
+        let rush = self.rush.is_some_and(|at| now >= at) && self.rushed.len() < usize::from(HURRIED);
+        if !self.waiting.is_empty() && (now >= self.due || hurry || rush) && self.runs.len() < PER_DAY {
+            let early = rush && now < self.due;
+            if early {
+                self.rushed.push(now);
+            }
+            self.rush = None;
             if let Some(i) = self.incident.as_mut().filter(|_| related) {
-                i.hurried += u8::from(now < self.due);
+                i.hurried += u8::from(now < self.due && !early);
             } else {
                 self.incident = None;
             }
-            let numbers: Vec<u64> = self.waiting.iter().copied().take(PER_RUN).collect();
-            self.waiting.retain(|n| !numbers.contains(n));
+            let mut numbers: Vec<u64> = self.waiting.keys().copied().collect();
+            numbers.sort_by_key(|n| Reverse(self.waiting[n]));
+            numbers.truncate(PER_RUN);
+            self.waiting.retain(|n, _| !numbers.contains(n));
             self.runs.push(now);
-            self.due = now + APART;
+            self.due = now + if early { SETTLE } else { APART };
             let session = self.incident.as_ref().map(|i| i.session.clone());
             let (dir, asked) = (self.dir.clone(), numbers.clone());
             let input = evidence::in_time(READING, move || told(&dir, &asked)).unwrap_or_else(|| report(&self.dir, &numbers));
@@ -246,7 +261,7 @@ impl Teller {
             all.iter().filter(|a| wanted(a.0)).filter_map(|a| causes.get(&ask::cause_line(&a.1))).collect()
         };
         let before = of(&|n| numbers.contains(&n));
-        of(&|n| self.waiting.contains(&n)).iter().any(|new| before.iter().any(|old| ask::related(old, new)))
+        of(&|n| self.waiting.contains_key(&n)).iter().any(|new| before.iter().any(|old| ask::related(old, new)))
     }
 
     fn gather(&mut self, now: f64) {
@@ -260,9 +275,11 @@ impl Teller {
         if newest < self.last {
             self.last = newest.saturating_sub(1);
             self.waiting.clear();
+            self.rush = None;
         }
         let causes = self.child.as_ref().map(|c| (c.child.id(), guard::causes(&self.dir)));
         for (n, f) in all.iter().filter(|a| a.0 > self.last) {
+            let grade = notice::take_grade(&self.dir, f);
             let own = causes.as_ref().is_some_and(|(pid, c)| c.get(&ask::cause_line(f)).is_some_and(|c| comes_from(c, *pid)));
             if own {
                 self.settle(f);
@@ -270,7 +287,10 @@ impl Teller {
                 if self.waiting.is_empty() {
                     self.due = self.due.max(now + SETTLE);
                 }
-                self.waiting.insert(*n);
+                if grade == Grade::Urgent {
+                    self.rush.get_or_insert(now + RUSH);
+                }
+                self.waiting.insert(*n, grade);
             }
         }
         self.last = newest;
@@ -529,6 +549,47 @@ mod tests {
         t.look(100.0 + SETTLE + APART);
         wait(&mut t);
         assert_eq!(fs::read_to_string(dir.join("args")).unwrap(), "2 3\n4\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn urgent_alerts_go_first_and_soon() {
+        let dir = std::env::temp_dir().join(format!("rasd-rush-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let command = ["/bin/sh", "-c", "echo \"$@\" >>\"$0\"/args", dir.to_str().unwrap()].map(String::from).to_vec();
+        let mut t = Teller::with(&dir, Choice::Command(command));
+        let graded = |text: &str, grade: Grade| {
+            let f = Finding { ts: time::now(), check: "Programs".into(), text: text.into() };
+            notice::grade(&dir, &f, grade);
+            guard::note(&dir, &f).unwrap();
+        };
+        let ran = |t: &mut Teller, at: f64| {
+            t.look(at);
+            wait(t);
+            fs::read_to_string(dir.join("args")).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>()
+        };
+        add(&dir, "plain");
+        graded("strong", Grade::Strong);
+        assert_eq!(ran(&mut t, 100.0), [""; 0]);
+        assert_eq!(ran(&mut t, 100.0 + RUSH), [""; 0], "a strong one waits for more, like the rest");
+        graded("urgent", Grade::Urgent);
+        assert_eq!(ran(&mut t, 105.0), [""; 0]);
+        assert_eq!(ran(&mut t, 105.0 + RUSH), ["3 2 1"]);
+        add(&dir, "plain again");
+        assert_eq!(ran(&mut t, 110.0).len(), 1);
+        assert_eq!(ran(&mut t, 110.0 + RUSH).len(), 1);
+        for (i, at) in [120.0, 130.0, 140.0].into_iter().enumerate() {
+            graded(&format!("urgent {i}"), Grade::Urgent);
+            ran(&mut t, at);
+            assert_eq!(ran(&mut t, at + RUSH).len(), (i + 2).min(3), "at most 3 in a row");
+        }
+        assert_eq!(ran(&mut t, 139.0 + SETTLE).len(), 3);
+        assert_eq!(ran(&mut t, 140.0 + SETTLE), ["3 2 1", "5 4", "6", "7"], "a hurried run holds up the next one no longer than an alert waits");
+        add(&dir, "after a run at its time");
+        ran(&mut t, 141.0 + SETTLE);
+        assert_eq!(ran(&mut t, 139.0 + SETTLE + APART).len(), 4);
+        assert_eq!(ran(&mut t, 140.0 + SETTLE + APART).len(), 5);
         let _ = fs::remove_dir_all(&dir);
     }
 

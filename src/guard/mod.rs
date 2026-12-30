@@ -121,6 +121,7 @@ pub struct Guard {
     shown: VecDeque<f64>,
     notify: bool,
     strong: bool,
+    urgent: bool,
     verified: startup::Verified,
     reported_units: HashMap<PathBuf, Instant>,
     suspect: Option<Suspect>,
@@ -141,6 +142,7 @@ impl Guard {
         self.suspect = Some(suspect);
         let result = look(self);
         self.suspect = None;
+        self.urgent = false;
         result
     }
 
@@ -211,12 +213,19 @@ impl Guard {
         {
             say(&format!("can't write down what made a finding: {e}"));
         }
+        notice::grade(&dir, &finding, match () {
+            _ if self.urgent => notice::Grade::Urgent,
+            _ if strong => notice::Grade::Strong,
+            _ => notice::Grade::Plain,
+        });
         let room = self.log.add(&finding).unwrap_or_else(|e| {
             say(&format!("can't write a finding down: {e}"));
             true
         });
         if room {
             self.keep_cause(&finding);
+        } else {
+            notice::take_grade(&dir, &finding);
         }
         let now = time::awake();
         self.shown.retain(|t| now - t < 60.0);
@@ -279,6 +288,7 @@ impl Guard {
             shown: VecDeque::new(),
             notify: false,
             strong: false,
+            urgent: false,
             verified: Default::default(),
             reported_units: HashMap::new(),
             suspect: None,
@@ -407,6 +417,7 @@ pub fn start(dir: &Path, roots: Roots, stop: &'static AtomicBool) -> io::Result<
         shown: VecDeque::new(),
         notify: roots.notify,
         strong: false,
+        urgent: false,
         verified: Default::default(),
         reported_units: HashMap::new(),
         suspect: None,

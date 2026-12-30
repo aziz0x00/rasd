@@ -1,5 +1,6 @@
 use super::cause::{Cause, Suspect};
 use super::{Finding, connect, log, plain, say, secrets, shell, write_private};
+use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -52,6 +53,38 @@ static KEPT_HERE: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
 
 fn here() -> MutexGuard<'static, Vec<(PathBuf, String)>> {
     KEPT_HERE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Grade {
+    Plain,
+    Strong,
+    Urgent,
+}
+
+static GRADES: Mutex<VecDeque<(PathBuf, String, Grade)>> = Mutex::new(VecDeque::new());
+
+fn grades() -> MutexGuard<'static, VecDeque<(PathBuf, String, Grade)>> {
+    GRADES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn grade(dir: &Path, f: &Finding, grade: Grade) {
+    if grade == Grade::Plain {
+        return;
+    }
+    let entry = (dir.into(), key(f), grade);
+    let mut all = grades();
+    if all.len() >= KEPT {
+        all.pop_front();
+    }
+    all.push_back(entry);
+}
+
+pub fn take_grade(dir: &Path, f: &Finding) -> Grade {
+    let key = key(f);
+    let mut all = grades();
+    let at = all.iter().position(|g| g.0 == dir && g.1 == key);
+    at.and_then(|i| all.remove(i)).map_or(Grade::Plain, |g| g.2)
 }
 
 pub fn owe(dir: &Path, f: &Finding) -> io::Result<()> {
